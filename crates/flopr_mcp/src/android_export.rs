@@ -479,11 +479,20 @@ fn find_workspace_root() -> Option<PathBuf> {
             cur = dir.parent().map(Path::to_path_buf);
         }
     }
-    let manifest_ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    manifest_ws
-        .join("crates/flopr_player/Cargo.toml")
-        .is_file()
-        .then_some(manifest_ws)
+    if let Some(ws) = std::env::var_os("FLOPR_WORKSPACE") {
+        let p = PathBuf::from(ws);
+        if p.join("crates/flopr_player/Cargo.toml").is_file() {
+            return Some(p);
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let manifest_ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if manifest_ws.join("crates/flopr_player/Cargo.toml").is_file() {
+            return Some(manifest_ws);
+        }
+    }
+    None
 }
 
 fn find_prebuilt_android_so(workspace_root: Option<&Path>) -> Option<PathBuf> {

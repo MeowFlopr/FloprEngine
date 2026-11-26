@@ -1,5 +1,16 @@
 $ErrorActionPreference = "Stop"
 
+$wsRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$remapFlags = "--remap-path-prefix=$wsRoot=/flopr_engine"
+if ($env:USERPROFILE) {
+    $remapFlags = "$remapFlags --remap-path-prefix=$($env:USERPROFILE)=/user"
+}
+if ($env:RUSTFLAGS) {
+    $env:RUSTFLAGS = "$($env:RUSTFLAGS) $remapFlags"
+} else {
+    $env:RUSTFLAGS = $remapFlags
+}
+
 cargo build --release --bin flopr_editor --bin flopr_player --bin flopr_mcp
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE

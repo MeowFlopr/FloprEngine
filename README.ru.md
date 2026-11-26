@@ -32,12 +32,17 @@
 
 ## Быстрый старт
 
-### Требования
+### Скачать готовую сборку (Windows)
 
-- Установленный Rust toolchain (`rustup` / `cargo`, edition 2024)
-- Десктопный GPU с поддержкой Vulkan, DX12, Metal или OpenGL
+Готовые исполняемые файлы для Windows x86_64 (`FloprEngine.exe`, `flopr_player.exe`, `flopr_mcp.exe` и пример `projects/demo_sandbox`) доступны на странице [GitHub Releases](https://github.com/MeowFlopr/FloprEngine/releases/latest).
 
-### Запуск редактора
+### Системные требования
+
+- **Готовый редактор и плеер (Windows)**: Windows 10/11 (x86_64), видеокарта с поддержкой Vulkan, DirectX 12 или OpenGL 3.3+, ~200 МБ ОЗУ, ~100 МБ на диске.
+- **Сборка из исходников (Windows / Linux / macOS)**: Rust toolchain (`rustup` / `cargo`, edition 2024) и драйвер GPU с поддержкой Vulkan / DX12 / Metal / OpenGL.
+- **Экспорт под Android (APK)**: цель Rust `aarch64-linux-android`, `cargo-ndk`, Android SDK + NDK, JDK 17 или 21 и Gradle 8.7+.
+
+### Запуск из исходников
 
 ```bash
 cargo run --release --bin flopr_editor
@@ -62,6 +67,24 @@ cargo test --workspace
 ```
 
 Скрипт собирает `flopr_editor`, `flopr_player` и `flopr_mcp` и складывает готовый комплект в `dist/FloprEngine/`.
+
+## Процесс разработки и объём кода
+
+FloprEngine создавался в формате итеративной AI-assisted разработки на чистом Rust: движок разбит на 8 независимых крейтов поверх `wgpu`, `egui`, `hecs`, `rhai`, `rodio` и `winit`, а стабильность проверяется набором из **66 автотестов** (2D-физика и CCD, OBB-столкновения, поиск пути `A*`, Rhai-рантайм, headless-рендер на GPU, пространственный звук, генератор пиксель-арта и экспорт под Android/WASM).
+
+Текущий объём кодовой базы в `crates/`: **40 052 строки** в **52 исходных файлах** (`49` файлов `.rs` — `39 893` строки и `3` WGSL-шейдера — `159` строк):
+
+| Крейт | Файлов | Строк |
+| --- | --- | --- |
+| `flopr_editor` | 16 | 11 885 |
+| `flopr_core` | 7 | 8 875 |
+| `flopr_render` | 13 | 6 047 |
+| `flopr_script` | 6 | 5 947 |
+| `flopr_mcp` | 3 | 3 912 |
+| `flopr_pixel` | 4 | 1 711 |
+| `flopr_audio` | 1 | 924 |
+| `flopr_player` | 2 | 751 |
+| **Итого** | **52** | **40 052** |
 
 ## Документация
 

@@ -32,12 +32,17 @@ A lightweight, AI-friendly 2D game engine written in Rust with a visual editor, 
 
 ## Quick Start
 
-### Prerequisites
+### Download Prebuilt Binaries (Windows)
 
-- Rust toolchain (`rustup` / `cargo`, edition 2024)
-- Windows, Linux, or macOS desktop GPU supporting Vulkan, DX12, Metal, or OpenGL
+Ready-to-run Windows x86_64 builds (`FloprEngine.exe`, `flopr_player.exe`, `flopr_mcp.exe`, and `projects/demo_sandbox`) are published on the [GitHub Releases](https://github.com/MeowFlopr/FloprEngine/releases/latest) page.
 
-### Run the Visual Editor
+### System Requirements
+
+- **Prebuilt Editor & Player (Windows)**: Windows 10/11 (x86_64), GPU with Vulkan, DirectX 12, or OpenGL 3.3+ support, ~200 MB RAM, ~100 MB disk space.
+- **Building from Source (Windows / Linux / macOS)**: Rust toolchain (`rustup` / `cargo`, edition 2024) + Vulkan / DX12 / Metal / OpenGL GPU driver.
+- **Android APK Export**: Rust target `aarch64-linux-android`, `cargo-ndk`, Android SDK + NDK, JDK 17 or 21, and Gradle 8.7+.
+
+### Run from Source
 
 ```bash
 cargo run --release --bin flopr_editor
@@ -62,6 +67,24 @@ cargo test --workspace
 ```
 
 This builds `flopr_editor`, `flopr_player`, and `flopr_mcp` and packages them into `dist/FloprEngine/`.
+
+## Development Process & Codebase Stats
+
+FloprEngine was built through iterative AI-assisted Rust engineering into 8 focused crates with zero external runtime engine dependencies (`wgpu`, `egui`, `hecs`, `rhai`, `rodio`, `winit`), backed by **66 automated unit tests** covering 2D physics/CCD, OBB collisions, `A*` navigation, Rhai scripting, headless offscreen GPU rendering, spatial audio, pixel-art generation, and Android/WASM project export.
+
+Measured source size across `crates/`: **40,052 lines of code** in **52 source files** (`49` Rust files — `39,893` lines, `3` WGSL shaders — `159` lines):
+
+| Crate | Files | Lines |
+| --- | --- | --- |
+| `flopr_editor` | 16 | 11,885 |
+| `flopr_core` | 7 | 8,875 |
+| `flopr_render` | 13 | 6,047 |
+| `flopr_script` | 6 | 5,947 |
+| `flopr_mcp` | 3 | 3,912 |
+| `flopr_pixel` | 4 | 1,711 |
+| `flopr_audio` | 1 | 924 |
+| `flopr_player` | 2 | 751 |
+| **Total** | **52** | **40,052** |
 
 ## Documentation
 
