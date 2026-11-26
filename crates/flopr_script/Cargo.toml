@@ -1,0 +1,14 @@
+[package]
+name = "flopr_script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flopr_core = { path = "../flopr_core" }
+rhai.workspace = true
+ron.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rhai = { version = "1.27", features = ["wasm-bindgen"] }

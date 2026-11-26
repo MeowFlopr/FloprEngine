@@ -1,0 +1,9 @@
+[package]
+name = "flopr_audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flopr_core = { path = "../flopr_core" }
+rodio.workspace = true

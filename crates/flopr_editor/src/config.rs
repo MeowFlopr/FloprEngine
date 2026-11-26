@@ -1,0 +1,327 @@
+use flopr_core::{ProjectConfig, ViewMode};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProject {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredProject {
+    pub name: String,
+    pub path: PathBuf,
+    pub view_mode: ViewMode,
+    pub is_recent: bool,
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_snap_size() -> f32 {
+    16.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditorSettings {
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProject>,
+    #[serde(default = "default_projects_dir_str")]
+    pub projects_dir: String,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default)]
+    pub auto_save_on_play: bool,
+    #[serde(default = "default_true")]
+    pub default_show_grid: bool,
+    #[serde(default = "default_true")]
+    pub default_show_colliders: bool,
+    #[serde(default)]
+    pub default_snap: bool,
+    #[serde(default = "default_snap_size")]
+    pub default_snap_size: f32,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            recent_projects: Vec::new(),
+            projects_dir: default_projects_dir_str(),
+            ui_scale: 1.0,
+            auto_save_on_play: false,
+            default_show_grid: true,
+            default_show_colliders: true,
+            default_snap: false,
+            default_snap_size: 16.0,
+        }
+    }
+}
+
+pub fn default_projects_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("projects");
+            if sibling.is_dir() {
+                return sibling;
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let local = cwd.join("projects");
+        if local.is_dir() {
+            return local;
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        return PathBuf::from(home).join("Documents").join("FloprProjects");
+    }
+    PathBuf::from("projects")
+}
+
+fn default_projects_dir_str() -> String {
+    default_projects_dir().display().to_string()
+}
+
+impl EditorSettings {
+    pub fn settings_path() -> PathBuf {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata)
+                .join("FloprEngine")
+                .join("editor_settings.json");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("flopr_engine")
+                .join("editor_settings.json");
+        }
+        PathBuf::from(".flopr_editor_settings.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::settings_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                parsed.ui_scale = parsed.ui_scale.clamp(0.85, 1.5);
+                parsed.default_snap_size = parsed.default_snap_size.clamp(1.0, 256.0);
+                if parsed.projects_dir.trim().is_empty() {
+                    parsed.projects_dir = default_projects_dir_str();
+                }
+                return parsed;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::settings_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(encoded) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, encoded);
+        }
+    }
+
+    pub fn record_recent(&mut self, name: String, path: &Path) {
+        let norm = normalize_path(path);
+        let key = path_dedup_key(&norm);
+        self.recent_projects
+            .retain(|r| path_dedup_key(Path::new(&r.path)) != key);
+        self.recent_projects.insert(
+            0,
+            RecentProject {
+                name,
+                path: norm.display().to_string(),
+            },
+        );
+        if self.recent_projects.len() > 12 {
+            self.recent_projects.truncate(12);
+        }
+        self.save();
+    }
+
+    pub fn rename_recent(&mut self, path: &Path, name: &str) {
+        let key = path_dedup_key(path);
+        if let Some(project) = self
+            .recent_projects
+            .iter_mut()
+            .find(|project| path_dedup_key(Path::new(&project.path)) == key)
+        {
+            project.name = name.to_owned();
+            self.save();
+        }
+    }
+
+    pub fn remove_recent(&mut self, path: &str) {
+        let key = path_dedup_key(Path::new(path));
+        self.recent_projects
+            .retain(|r| path_dedup_key(Path::new(&r.path)) != key);
+        self.save();
+    }
+
+    pub fn discover_projects(&self) -> Vec<DiscoveredProject> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for recent in &self.recent_projects {
+            let p = PathBuf::from(&recent.path);
+            if let Some(proj) = read_project_entry(&p, true) {
+                let k = path_dedup_key(&proj.path);
+                if seen.insert(k) {
+                    out.push(proj);
+                }
+            }
+        }
+
+        let mut scan_roots = Vec::new();
+        if !self.projects_dir.trim().is_empty() {
+            scan_roots.push(PathBuf::from(self.projects_dir.trim()));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            scan_roots.push(cwd.join("projects"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                scan_roots.push(dir.join("projects"));
+            }
+        }
+
+        for root in scan_roots {
+            if let Ok(entries) = fs::read_dir(&root) {
+                let mut dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                for dir in dirs {
+                    if let Some(proj) = read_project_entry(&dir, false) {
+                        let k = path_dedup_key(&proj.path);
+                        if seen.insert(k) {
+                            out.push(proj);
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+fn read_project_entry(dir: &Path, is_recent: bool) -> Option<DiscoveredProject> {
+    let manifest = dir.join("project.ron");
+    let raw = fs::read_to_string(&manifest).ok()?;
+    let cfg: ProjectConfig = ron::from_str(&raw).ok()?;
+    Some(DiscoveredProject {
+        name: cfg.name,
+        path: normalize_path(dir),
+        view_mode: cfg.default_view,
+        is_recent,
+    })
+}
+
+pub fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        let s = canon.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+        return canon;
+    }
+    path.to_path_buf()
+}
+
+fn path_dedup_key(path: &Path) -> String {
+    let norm = normalize_path(path);
+    let s = norm.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+pub fn pick_folder_dialog(initial_dir: Option<&str>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new();
+    if let Some(dir) = initial_dir.filter(|s| !s.trim().is_empty()) {
+        let p = Path::new(dir);
+        if p.exists() {
+            dlg = dlg.set_directory(p);
+        }
+    }
+    dlg.pick_folder()
+}
+
+pub fn pick_files_dialog(title: &str, filter: &str, initial_dir: Option<&str>) -> Vec<PathBuf> {
+    let mut dlg = rfd::FileDialog::new().set_title(title);
+    if let Some(dir) = initial_dir.filter(|s| !s.trim().is_empty()) {
+        let p = Path::new(dir);
+        if p.exists() {
+            dlg = dlg.set_directory(p);
+        }
+    }
+    let parts: Vec<&str> = filter.split('|').collect();
+    for pair in parts.chunks_exact(2) {
+        let label = pair[0].trim();
+        let exts: Vec<&str> = pair[1]
+            .split(';')
+            .map(str::trim)
+            .filter_map(|p| p.strip_prefix("*."))
+            .filter(|ext| !ext.is_empty() && *ext != "*")
+            .collect();
+        if !label.is_empty() && !exts.is_empty() {
+            dlg = dlg.add_filter(label, &exts);
+        }
+    }
+    dlg.pick_files().unwrap_or_default()
+}
+
+pub fn open_in_file_manager(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_settings_round_trip_and_recent_dedup() {
+        let mut settings = EditorSettings::default();
+        settings.ui_scale = 1.15;
+        settings.auto_save_on_play = true;
+        settings.recent_projects.push(RecentProject {
+            name: String::from("Alpha"),
+            path: String::from("C:/Games/Alpha"),
+        });
+        settings.recent_projects.push(RecentProject {
+            name: String::from("Beta"),
+            path: String::from("C:/Games/Beta"),
+        });
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let decoded: EditorSettings = serde_json::from_str(&encoded).unwrap();
+        assert!((decoded.ui_scale - 1.15).abs() < 0.001);
+        assert!(decoded.auto_save_on_play);
+        assert_eq!(decoded.recent_projects.len(), 2);
+
+        let key_a = path_dedup_key(Path::new(r"C:\Games\Alpha"));
+        let key_b = path_dedup_key(Path::new("C:/Games/Alpha"));
+        assert_eq!(key_a, key_b);
+    }
+}

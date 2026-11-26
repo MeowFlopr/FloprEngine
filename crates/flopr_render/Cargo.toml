@@ -1,0 +1,15 @@
+[package]
+name = "flopr_render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+bytemuck.workspace = true
+flopr_core = { path = "../flopr_core" }
+glam.workspace = true
+image.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

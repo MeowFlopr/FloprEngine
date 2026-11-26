@@ -1,0 +1,2064 @@
+mod batch2d;
+mod font;
+mod mesh3d;
+mod pipeline;
+mod postprocess;
+mod texture;
+mod tilemap_mesh;
+mod types;
+mod ui_pass;
+
+pub use types::{EditorCameraOverride, OffscreenTarget, RenderError, RenderOptions};
+
+use batch2d::{
+    Frustum2D, push_circle_outline_2d, push_grid_2d, push_oriented_rect_outline_2d,
+    push_particle_quads, push_rect_outline_2d, push_selection_rect_2d, push_sprite_quad,
+};
+use flopr_core::{
+    BlendMode2D, CameraMode, Collider2D, ColliderShape2D, EngineWorld, EntityMeta, Mesh3D,
+    MeshKind, ParticleEmitter2D, Sprite2D, TileMap2D, ViewMode,
+};
+use glam::{
+    Mat4, Vec3, Vec4,
+    camera::rh::{
+        proj::directx::{orthographic, perspective},
+        view::look_at_mat4,
+    },
+};
+use image::{ImageEncoder, codecs::png::PngEncoder};
+use mesh3d::{push_cube, push_grid_3d, push_plane, push_pyramid, push_wire_box_3d};
+use pipeline::{ShaderCache, additive_blend_state, create_render_pipeline};
+use postprocess::PostProcessPass;
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use texture::TextureCache;
+use tilemap_mesh::TileMapChunkCache;
+use types::{CameraUniform, DrawBatch, GpuMeshBuffers, GpuTtfFont, UiBatchTex, Vertex};
+use ui_pass::build_ui_geometry;
+use wgpu::util::DeviceExt;
+
+pub struct SceneRenderer {
+    pipeline: wgpu::RenderPipeline,
+    pipeline_2d: wgpu::RenderPipeline,
+    pipeline_2d_additive: wgpu::RenderPipeline,
+    pipeline_layout: wgpu::PipelineLayout,
+    shaders: ShaderCache,
+    camera_buffer: wgpu::Buffer,
+    camera_bind_group: wgpu::BindGroup,
+    ui_camera_buffer: wgpu::Buffer,
+    ui_camera_bind_group: wgpu::BindGroup,
+    textures: TextureCache,
+    ttf_fonts: HashMap<String, GpuTtfFont>,
+    scene_buffers: GpuMeshBuffers,
+    ui_buffers: GpuMeshBuffers,
+    tilemap_cache: TileMapChunkCache,
+    last_scene_generation: u64,
+    postprocess: PostProcessPass,
+    depth_texture: Option<wgpu::Texture>,
+    depth_view: Option<wgpu::TextureView>,
+    depth_size: (u32, u32),
+    target_format: wgpu::TextureFormat,
+}
+
+impl SceneRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("flopr_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let camera_uniform = CameraUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            light_dir: [-0.4, -0.8, -0.5, 0.0],
+            ambient: [0.25, 0.25, 0.30, 1.0],
+            params: [0.0; 4],
+        };
+
+        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("camera_uniform"),
+            contents: bytemuck::bytes_of(&camera_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let ui_camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ui_camera_uniform"),
+            contents: bytemuck::bytes_of(&camera_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("camera_bind_group_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<CameraUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+
+        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("camera_bind_group"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+
+        let ui_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui_camera_bind_group"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ui_camera_buffer.as_entire_binding(),
+            }],
+        });
+
+        let textures = TextureCache::new(device, queue);
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flopr_pipeline_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&textures.bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let additive_blend = additive_blend_state();
+
+        let pipeline = create_render_pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            Some(true),
+            Some(wgpu::CompareFunction::LessEqual),
+            wgpu::BlendState::ALPHA_BLENDING,
+            "flopr_main_pipeline",
+        );
+
+        let pipeline_2d = create_render_pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            Some(false),
+            Some(wgpu::CompareFunction::Always),
+            wgpu::BlendState::ALPHA_BLENDING,
+            "flopr_2d_pipeline",
+        );
+
+        let pipeline_2d_additive = create_render_pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            Some(false),
+            Some(wgpu::CompareFunction::Always),
+            additive_blend,
+            "flopr_2d_additive_pipeline",
+        );
+
+        let postprocess = PostProcessPass::new(device, target_format, &bind_group_layout);
+
+        Self {
+            pipeline,
+            pipeline_2d,
+            pipeline_2d_additive,
+            pipeline_layout,
+            shaders: ShaderCache::default(),
+            camera_buffer,
+            camera_bind_group,
+            ui_camera_buffer,
+            ui_camera_bind_group,
+            textures,
+            ttf_fonts: HashMap::new(),
+            scene_buffers: GpuMeshBuffers::default(),
+            ui_buffers: GpuMeshBuffers::default(),
+            tilemap_cache: TileMapChunkCache::default(),
+            last_scene_generation: 0,
+            postprocess,
+            depth_texture: None,
+            depth_view: None,
+            depth_size: (0, 0),
+            target_format,
+        }
+    }
+
+    pub fn new_headless() -> Result<(wgpu::Device, wgpu::Queue, Self), RenderError> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|_| RenderError::NoAdapter)?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("flopr_headless_device"),
+            ..Default::default()
+        }))?;
+
+        let renderer = Self::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        Ok((device, queue, renderer))
+    }
+
+    pub fn invalidate_texture(&mut self, project_root: Option<&std::path::Path>, rel_path: &str) {
+        self.textures.invalidate(project_root, rel_path);
+    }
+
+    pub fn invalidate_shader(&mut self, rel_path: &str) {
+        self.shaders.invalidate(rel_path);
+    }
+
+    pub fn clear_scene_caches(&mut self) {
+        self.tilemap_cache.clear();
+    }
+
+    pub fn clear_all_caches(&mut self) {
+        self.tilemap_cache.clear();
+        self.textures.clear_dynamic();
+        self.shaders.clear();
+        self.ttf_fonts.clear();
+    }
+
+    pub fn create_offscreen_target(
+        &self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> OffscreenTarget {
+        let w = width.max(1);
+        let h = height.max(1);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("flopr_offscreen_target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        OffscreenTarget {
+            texture,
+            view,
+            width: w,
+            height: h,
+        }
+    }
+
+    fn ensure_depth(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.depth_size == (w, h) && self.depth_view.is_some() {
+            return;
+        }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("flopr_depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.depth_texture = Some(tex);
+        self.depth_view = Some(view);
+        self.depth_size = (w, h);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        world: &EngineWorld,
+        options: RenderOptions,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.ensure_depth(device, w, h);
+        if self.last_scene_generation != world.scene_generation {
+            self.tilemap_cache.clear();
+            self.last_scene_generation = world.scene_generation;
+        }
+
+        let (view_proj, clear_color, is_3d, cam_center, frustum) =
+            compute_camera(world, w, h, options.camera_override);
+        let uniform = CameraUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            light_dir: [
+                world.light_dir[0],
+                world.light_dir[1],
+                world.light_dir[2],
+                0.0,
+            ],
+            ambient: [
+                world.ambient_color[0],
+                world.ambient_color[1],
+                world.ambient_color[2],
+                1.0,
+            ],
+            params: [world.elapsed as f32, 0.0, 0.0, 0.0],
+        };
+        queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+
+        let (vertices, indices, batches) = build_scene_geometry(
+            world,
+            w,
+            h,
+            &options,
+            is_3d,
+            cam_center,
+            frustum,
+            &mut self.tilemap_cache,
+        );
+        let project_root = world.project_root.as_deref();
+        let pack = world.asset_pack.as_deref();
+        for batch in &batches {
+            if batch.texture.is_some() {
+                self.textures.ensure_loaded_ex(
+                    device,
+                    queue,
+                    project_root,
+                    pack,
+                    batch.texture.as_deref(),
+                    batch.pixel_art,
+                    batch.repeat,
+                );
+            }
+            if !is_3d
+                && let Some(shader_path) = &batch.shader
+            {
+                self.shaders.ensure_loaded(
+                    device,
+                    &self.pipeline_layout,
+                    self.target_format,
+                    world,
+                    shader_path,
+                    batch.blend_mode,
+                );
+            }
+        }
+        self.scene_buffers
+            .upload(device, queue, &vertices, &indices, "scene");
+
+        let use_lightmap = !is_3d && world.light2d_ambient.is_some();
+        let use_post_or_light = !is_3d && (use_lightmap || world.post_process.is_active());
+        let scene_target_view: &wgpu::TextureView = if use_post_or_light {
+            self.postprocess.ensure_targets(device, w, h)
+        } else {
+            target_view
+        };
+
+        let depth_view = self.depth_view.as_ref().unwrap();
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("flopr_scene_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear_color[0] as f64,
+                            g: clear_color[1] as f64,
+                            b: clear_color[2] as f64,
+                            a: clear_color[3] as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+
+            if !batches.is_empty()
+                && let (Some(vb), Some(ib)) = (
+                    &self.scene_buffers.vertex_buffer,
+                    &self.scene_buffers.index_buffer,
+                )
+            {
+                let mut active_pipeline_key: Option<(Option<String>, BlendMode2D)> =
+                    Some((None, BlendMode2D::Alpha));
+                let mut scissor_restricted = false;
+                rpass.set_pipeline(if is_3d {
+                    &self.pipeline
+                } else {
+                    &self.pipeline_2d
+                });
+                rpass.set_bind_group(0, &self.camera_bind_group, &[]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                for batch in &batches {
+                    if batch.index_count == 0 {
+                        continue;
+                    }
+                    if let Some(cr) = batch.clip_rect {
+                        let Some((sx, sy, sw, sh)) = world_rect_to_scissor(view_proj, cr, w, h)
+                        else {
+                            continue;
+                        };
+                        rpass.set_scissor_rect(sx, sy, sw, sh);
+                        scissor_restricted = true;
+                    } else if scissor_restricted {
+                        rpass.set_scissor_rect(0, 0, w, h);
+                        scissor_restricted = false;
+                    }
+                    if !is_3d {
+                        let custom = batch
+                            .shader
+                            .as_deref()
+                            .and_then(|p| self.shaders.get(p, batch.blend_mode));
+                        let desired_key = (
+                            if custom.is_some() {
+                                batch.shader.clone()
+                            } else {
+                                None
+                            },
+                            batch.blend_mode,
+                        );
+                        if active_pipeline_key.as_ref() != Some(&desired_key) {
+                            active_pipeline_key = Some(desired_key);
+                            if let Some(p) = custom {
+                                rpass.set_pipeline(p);
+                            } else {
+                                rpass.set_pipeline(match batch.blend_mode {
+                                    BlendMode2D::Alpha => &self.pipeline_2d,
+                                    BlendMode2D::Additive => &self.pipeline_2d_additive,
+                                });
+                            }
+                        }
+                    }
+                    let tex_bg = self.textures.get_bind_group_ex(
+                        project_root,
+                        pack,
+                        batch.texture.as_deref(),
+                        batch.pixel_art,
+                        batch.repeat,
+                    );
+                    rpass.set_bind_group(1, tex_bg, &[]);
+                    let end = batch.index_start + batch.index_count;
+                    rpass.draw_indexed(batch.index_start..end, 0, 0..1);
+                }
+            }
+        }
+
+        if use_post_or_light {
+            self.postprocess.render_lightmap_and_composite(
+                device,
+                queue,
+                encoder,
+                target_view,
+                &self.camera_bind_group,
+                world,
+                w,
+                h,
+                use_lightmap,
+                world.light2d_ambient.unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                world.post_process,
+            );
+        }
+
+        if options.show_ui {
+            for gf in self.ttf_fonts.values_mut() {
+                gf.atlas.begin_frame();
+            }
+            let (ui_verts, ui_inds, ui_batches) =
+                build_ui_geometry(world, w as f32, h as f32, &mut self.ttf_fonts);
+            if !ui_batches.is_empty() {
+                for batch in &ui_batches {
+                    match &batch.tex {
+                        UiBatchTex::Image(path, pixel_art) => {
+                            self.textures.ensure_loaded_ex(
+                                device,
+                                queue,
+                                project_root,
+                                pack,
+                                Some(path.as_str()),
+                                *pixel_art,
+                                false,
+                            );
+                        }
+                        UiBatchTex::TtfFont(key) => {
+                            if let Some(gf) = self.ttf_fonts.get_mut(key) {
+                                if gf.texture.is_none()
+                                    || gf.bind_group.is_none()
+                                    || gf.atlas.needs_full_upload
+                                {
+                                    let (aw, ah) = gf.atlas.dimensions();
+                                    let (tex, bg) = self.textures.create_linear_texture_and_bind_group(
+                                        device,
+                                        queue,
+                                        aw,
+                                        ah,
+                                        gf.atlas.rgba_bytes(),
+                                        key,
+                                    );
+                                    gf.texture = Some(tex);
+                                    gf.bind_group = Some(bg);
+                                    gf.atlas.needs_full_upload = false;
+                                    gf.atlas.dirty = false;
+                                    let _ = gf.atlas.take_dirty_rects();
+                                } else if gf.atlas.dirty {
+                                    let rects = gf.atlas.take_dirty_rects();
+                                    if let Some(tex) = &gf.texture {
+                                        for [rx, ry, rw, rh] in rects {
+                                            let sub = gf.atlas.extract_subrect_rgba(rx, ry, rw, rh);
+                                            TextureCache::update_texture_subrect(
+                                                queue, tex, rx, ry, rw, rh, &sub,
+                                            );
+                                        }
+                                    }
+                                    gf.atlas.dirty = false;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let ui_proj = orthographic(0.0, w as f32, h as f32, 0.0, -100.0, 100.0);
+                let ui_uniform = CameraUniform {
+                    view_proj: ui_proj.to_cols_array_2d(),
+                    light_dir: [0.0, 0.0, -1.0, 0.0],
+                    ambient: [1.0, 1.0, 1.0, 1.0],
+                    params: [world.elapsed as f32, 0.0, 0.0, 0.0],
+                };
+                queue.write_buffer(&self.ui_camera_buffer, 0, bytemuck::bytes_of(&ui_uniform));
+                self.ui_buffers
+                    .upload(device, queue, &ui_verts, &ui_inds, "ui");
+
+                let mut ui_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("flopr_ui_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+
+                if let (Some(vb), Some(ib)) = (
+                    &self.ui_buffers.vertex_buffer,
+                    &self.ui_buffers.index_buffer,
+                ) {
+                    ui_pass.set_pipeline(&self.pipeline_2d);
+                    ui_pass.set_bind_group(0, &self.ui_camera_bind_group, &[]);
+                    ui_pass.set_vertex_buffer(0, vb.slice(..));
+                    ui_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    let mut ui_scissor_restricted = false;
+                    for batch in &ui_batches {
+                        if batch.index_count == 0 {
+                            continue;
+                        }
+                        if let Some(cr) = batch.clip_rect {
+                            let x0 = cr[0].floor().clamp(0.0, w as f32) as u32;
+                            let y0 = cr[1].floor().clamp(0.0, h as f32) as u32;
+                            let x1 = (cr[0] + cr[2]).ceil().clamp(0.0, w as f32) as u32;
+                            let y1 = (cr[1] + cr[3]).ceil().clamp(0.0, h as f32) as u32;
+                            let sw = x1.saturating_sub(x0);
+                            let sh = y1.saturating_sub(y0);
+                            if sw == 0 || sh == 0 {
+                                continue;
+                            }
+                            ui_pass.set_scissor_rect(x0, y0, sw, sh);
+                            ui_scissor_restricted = true;
+                        } else if ui_scissor_restricted {
+                            ui_pass.set_scissor_rect(0, 0, w, h);
+                            ui_scissor_restricted = false;
+                        }
+                        let bg = match &batch.tex {
+                            UiBatchTex::White => self.textures.white_bind_group(),
+                            UiBatchTex::Font => self.textures.font_bind_group(),
+                            UiBatchTex::TtfFont(key) => self
+                                .ttf_fonts
+                                .get(key)
+                                .and_then(|gf| gf.bind_group.as_ref())
+                                .unwrap_or_else(|| self.textures.font_bind_group()),
+                            UiBatchTex::Image(path, pixel_art) => self.textures.get_bind_group_ex(
+                                project_root,
+                                pack,
+                                Some(path.as_str()),
+                                *pixel_art,
+                                false,
+                            ),
+                        };
+                        ui_pass.set_bind_group(1, bg, &[]);
+                        let end = batch.index_start + batch.index_count;
+                        ui_pass.draw_indexed(batch.index_start..end, 0, 0..1);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn render_to_png(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &EngineWorld,
+        width: u32,
+        height: u32,
+        options: RenderOptions,
+    ) -> Result<Vec<u8>, RenderError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let target = self.create_offscreen_target(device, w, h);
+
+        let bytes_per_pixel = 4u32;
+        let unpadded_bytes_per_row = w * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("flopr_screenshot_staging"),
+            size: (padded_bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("flopr_screenshot_encoder"),
+        });
+
+        self.render_world(device, queue, &mut encoder, &target.view, w, h, world, options);
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|_| RenderError::BufferMap)?
+            .map_err(|_| RenderError::BufferMap)?;
+
+        let data = slice
+            .get_mapped_range()
+            .map_err(|_| RenderError::BufferMap)?;
+        let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * h) as usize);
+        for row in 0..h as usize {
+            let start = row * padded_bytes_per_row as usize;
+            let end = start + unpadded_bytes_per_row as usize;
+            pixels.extend_from_slice(&data[start..end]);
+        }
+        drop(data);
+        staging.unmap();
+
+        let mut png_bytes = Vec::new();
+        PngEncoder::new(&mut png_bytes).write_image(
+            &pixels,
+            w,
+            h,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(png_bytes)
+    }
+}
+
+fn world_rect_to_scissor(
+    view_proj: Mat4,
+    rect: [f32; 4],
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let p0 = view_proj * Vec4::new(rect[0], rect[1], 0.0, 1.0);
+    let p1 = view_proj * Vec4::new(rect[0] + rect[2], rect[1] + rect[3], 0.0, 1.0);
+    if p0.w.abs() < 1e-6 || p1.w.abs() < 1e-6 {
+        return None;
+    }
+    let ndc0 = p0.truncate() / p0.w;
+    let ndc1 = p1.truncate() / p1.w;
+    let wf = width as f32;
+    let hf = height as f32;
+    let px0 = (ndc0.x * 0.5 + 0.5) * wf;
+    let px1 = (ndc1.x * 0.5 + 0.5) * wf;
+    let py0 = (0.5 - ndc0.y * 0.5) * hf;
+    let py1 = (0.5 - ndc1.y * 0.5) * hf;
+    let min_x = px0.min(px1).floor().clamp(0.0, wf) as u32;
+    let max_x = px0.max(px1).ceil().clamp(0.0, wf) as u32;
+    let min_y = py0.min(py1).floor().clamp(0.0, hf) as u32;
+    let max_y = py0.max(py1).ceil().clamp(0.0, hf) as u32;
+    let sw = max_x.saturating_sub(min_x);
+    let sh = max_y.saturating_sub(min_y);
+    if sw == 0 || sh == 0 {
+        None
+    } else {
+        Some((min_x, min_y, sw, sh))
+    }
+}
+
+fn compute_camera(
+    world: &EngineWorld,
+    width: u32,
+    height: u32,
+    override_cam: Option<EditorCameraOverride>,
+) -> (Mat4, [f32; 4], bool, [f32; 2], Option<Frustum2D>) {
+    let aspect = width as f32 / height.max(1) as f32;
+    let default_clear = world
+        .active_camera()
+        .map(|(_, c)| c.clear_color)
+        .unwrap_or([0.08, 0.09, 0.12, 1.0]);
+
+    if let Some(ov) = override_cam {
+        return match ov {
+            EditorCameraOverride::Ortho2D { center, zoom } => {
+                let half_h = (height as f32 * 0.5) / zoom.max(0.05);
+                let half_w = half_h * aspect;
+                let proj = orthographic(
+                    center[0] - half_w,
+                    center[0] + half_w,
+                    center[1] - half_h,
+                    center[1] + half_h,
+                    -1000.0,
+                    1000.0,
+                );
+                let frustum = Frustum2D {
+                    min: [center[0] - half_w, center[1] - half_h],
+                    max: [center[0] + half_w, center[1] + half_h],
+                };
+                (proj, default_clear, false, center, Some(frustum))
+            }
+            EditorCameraOverride::Orbit3D {
+                target,
+                yaw,
+                pitch,
+                distance,
+            } => {
+                let tgt = Vec3::from_array(target);
+                let d = distance.max(0.5);
+                let eye = tgt
+                    + Vec3::new(
+                        d * pitch.cos() * yaw.sin(),
+                        d * pitch.sin(),
+                        d * pitch.cos() * yaw.cos(),
+                    );
+                let view = look_at_mat4(eye, tgt, Vec3::Y);
+                let proj = perspective(55.0_f32.to_radians(), aspect, 0.1, 500.0);
+                (proj * view, default_clear, true, [0.0, 0.0], None)
+            }
+        };
+    }
+
+    if let Some((tr, cam)) = world.active_camera() {
+        return match cam.mode {
+            CameraMode::Ortho2D { zoom } => {
+                let base_h = cam
+                    .virtual_height
+                    .filter(|&vh| vh > 1.0)
+                    .unwrap_or(height as f32);
+                let half_h = (base_h * 0.5) / zoom.max(0.05);
+                let half_w = half_h * aspect;
+                let cx = tr.position[0] + world.camera_shake_offset[0];
+                let cy = tr.position[1] + world.camera_shake_offset[1];
+                let proj = orthographic(
+                    cx - half_w,
+                    cx + half_w,
+                    cy - half_h,
+                    cy + half_h,
+                    -1000.0,
+                    1000.0,
+                );
+                let frustum = Frustum2D {
+                    min: [cx - half_w, cy - half_h],
+                    max: [cx + half_w, cy + half_h],
+                };
+                (proj, cam.clear_color, false, [cx, cy], Some(frustum))
+            }
+            CameraMode::Perspective3D { fov_deg, target } => {
+                let eye = Vec3::from_array(tr.position);
+                let tgt = Vec3::from_array(target);
+                let view = look_at_mat4(eye, tgt, Vec3::Y);
+                let proj = perspective(fov_deg.to_radians(), aspect, 0.1, 500.0);
+                (proj * view, cam.clear_color, true, [0.0, 0.0], None)
+            }
+        };
+    }
+
+    match world.view_mode {
+        ViewMode::Mode2D => {
+            let half_h = height as f32 * 0.5;
+            let half_w = half_h * aspect;
+            let sx = world.camera_shake_offset[0];
+            let sy = world.camera_shake_offset[1];
+            let proj = orthographic(
+                sx - half_w,
+                sx + half_w,
+                sy - half_h,
+                sy + half_h,
+                -1000.0,
+                1000.0,
+            );
+            let frustum = Frustum2D {
+                min: [sx - half_w, sy - half_h],
+                max: [sx + half_w, sy + half_h],
+            };
+            (proj, default_clear, false, [sx, sy], Some(frustum))
+        }
+        ViewMode::Mode3D => {
+            let view = look_at_mat4(Vec3::new(6.0, 5.0, 8.0), Vec3::ZERO, Vec3::Y);
+            let proj = perspective(55.0_f32.to_radians(), aspect, 0.1, 500.0);
+            (proj * view, default_clear, true, [0.0, 0.0], None)
+        }
+    }
+}
+
+enum DrawItem2D {
+    Sprite {
+        id: u64,
+        layer: i32,
+        y_sort: Option<f32>,
+        z: f32,
+        model: Mat4,
+        sprite: Sprite2D,
+    },
+    TileMap {
+        id: u64,
+        layer: i32,
+        z: f32,
+        model: Mat4,
+        tilemap: TileMap2D,
+    },
+    Particles {
+        id: u64,
+        layer: i32,
+        z: f32,
+        origin: [f32; 2],
+        emitter: ParticleEmitter2D,
+    },
+}
+
+impl DrawItem2D {
+    fn sort_key(&self) -> (i32, u64) {
+        match self {
+            Self::Sprite { id, layer, .. }
+            | Self::TileMap { id, layer, .. }
+            | Self::Particles { id, layer, .. } => (*layer, *id),
+        }
+    }
+
+    fn y_sort(&self) -> Option<f32> {
+        match self {
+            Self::Sprite { y_sort, .. } => *y_sort,
+            Self::TileMap { .. } | Self::Particles { .. } => None,
+        }
+    }
+
+    fn z(&self) -> f32 {
+        match self {
+            Self::Sprite { z, .. }
+            | Self::TileMap { z, .. }
+            | Self::Particles { z, .. } => *z,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_scene_batch(
+    batches: &mut Vec<DrawBatch>,
+    index_start: u32,
+    index_count: u32,
+    texture: Option<String>,
+    pixel_art: bool,
+    repeat: bool,
+    blend_mode: BlendMode2D,
+    clip_rect: Option<[f32; 4]>,
+    shader: Option<String>,
+) {
+    if index_count == 0 {
+        return;
+    }
+    let coalesce = batches.last().is_some_and(|last| {
+        last.texture == texture
+            && last.blend_mode == blend_mode
+            && last.clip_rect == clip_rect
+            && last.shader == shader
+            && (texture.is_none() || (last.pixel_art == pixel_art && last.repeat == repeat))
+            && last.index_start + last.index_count == index_start
+    });
+    if coalesce {
+        if let Some(last) = batches.last_mut() {
+            last.index_count += index_count;
+        }
+    } else {
+        batches.push(DrawBatch {
+            index_start,
+            index_count,
+            texture,
+            pixel_art,
+            repeat,
+            blend_mode,
+            clip_rect,
+            shader,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scene_geometry(
+    world: &EngineWorld,
+    width: u32,
+    height: u32,
+    options: &RenderOptions,
+    is_3d: bool,
+    cam_center: [f32; 2],
+    frustum: Option<Frustum2D>,
+    tilemap_cache: &mut TileMapChunkCache,
+) -> (Vec<Vertex>, Vec<u32>, Vec<DrawBatch>) {
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut batches: Vec<DrawBatch> = Vec::new();
+
+    let base_start = indices.len() as u32;
+    if options.show_grid {
+        if is_3d {
+            push_grid_3d(&mut vertices, &mut indices);
+        } else {
+            push_grid_2d(&mut vertices, &mut indices);
+        }
+    }
+
+    let mut meshes: Vec<(u64, Mat4, Mesh3D)> = Vec::new();
+    let mut items_2d: Vec<DrawItem2D> = Vec::new();
+    let mut colliders: Vec<(flopr_core::Transform, Collider2D)> = Vec::new();
+
+    for (meta, sprite, tilemap, particles, mesh, col) in world
+        .ecs
+        .query::<(
+            &EntityMeta,
+            Option<&Sprite2D>,
+            Option<&TileMap2D>,
+            Option<&ParticleEmitter2D>,
+            Option<&Mesh3D>,
+            Option<&Collider2D>,
+        )>()
+        .iter()
+    {
+        if !world.is_entity_active_in_hierarchy(meta.id) {
+            continue;
+        }
+        let model = world.world_matrix(meta.id);
+        let wt = world.world_transform(meta.id);
+        if let Some(m) = mesh {
+            meshes.push((meta.id, model, m.clone()));
+        }
+        if let Some(sp) = sprite {
+            let parallax = if (sp.parallax_factor[0] - 1.0).abs() > 1e-4
+                || (sp.parallax_factor[1] - 1.0).abs() > 1e-4
+            {
+                let dx = cam_center[0] * (1.0 - sp.parallax_factor[0]);
+                let dy = cam_center[1] * (1.0 - sp.parallax_factor[1]);
+                Mat4::from_translation(Vec3::new(dx, dy, 0.0)) * model
+            } else {
+                model
+            };
+            items_2d.push(DrawItem2D::Sprite {
+                id: meta.id,
+                layer: sp.layer,
+                y_sort: if sp.y_sort {
+                    Some(wt.position[1])
+                } else {
+                    None
+                },
+                z: wt.position[2],
+                model: parallax,
+                sprite: sp.clone(),
+            });
+        }
+        if let Some(tm) = tilemap {
+            items_2d.push(DrawItem2D::TileMap {
+                id: meta.id,
+                layer: tm.layer,
+                z: wt.position[2],
+                model,
+                tilemap: tm.clone(),
+            });
+        }
+        if let Some(em) = particles
+            && !em.particles.is_empty()
+        {
+            items_2d.push(DrawItem2D::Particles {
+                id: meta.id,
+                layer: em.layer,
+                z: wt.position[2],
+                origin: [wt.position[0], wt.position[1]],
+                emitter: em.clone(),
+            });
+        }
+        if let Some(c) = col {
+            colliders.push((wt, *c));
+        }
+    }
+
+    let mut selected_mesh_models: Vec<Mat4> = Vec::new();
+    for (id, model, mesh) in meshes {
+        let lit = if mesh.unlit { 0.0 } else { 1.0 };
+        match mesh.kind {
+            MeshKind::Cube => push_cube(&mut vertices, &mut indices, model, mesh.color, lit),
+            MeshKind::Plane => push_plane(&mut vertices, &mut indices, model, mesh.color, lit),
+            MeshKind::Pyramid => push_pyramid(&mut vertices, &mut indices, model, mesh.color, lit),
+        }
+        if options.is_selected(id) {
+            selected_mesh_models.push(model);
+        }
+    }
+
+    let base_count = indices.len() as u32 - base_start;
+    push_scene_batch(
+        &mut batches,
+        base_start,
+        base_count,
+        None,
+        true,
+        false,
+        BlendMode2D::Alpha,
+        None,
+        None,
+    );
+
+    items_2d.sort_by(|a, b| {
+        a.sort_key()
+            .0
+            .cmp(&b.sort_key().0)
+            .then_with(|| match (a.y_sort(), b.y_sort()) {
+                (Some(ya), Some(yb)) => yb
+                    .partial_cmp(&ya)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| {
+                a.z()
+                    .partial_cmp(&b.z())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.sort_key().1.cmp(&b.sort_key().1))
+    });
+
+    let mut selected_sprites: Vec<(Mat4, [f32; 2])> = Vec::new();
+    for item in &items_2d {
+        match item {
+            DrawItem2D::Sprite {
+                id, model, sprite, ..
+            } => {
+                let start = indices.len() as u32;
+                push_sprite_quad(&mut vertices, &mut indices, *model, sprite, frustum);
+                let count = indices.len() as u32 - start;
+                let tex_key = sprite.texture.clone().filter(|t| !t.trim().is_empty());
+                let repeat = (sprite.uv_scale[0] - 1.0).abs() > 1e-4
+                    || (sprite.uv_scale[1] - 1.0).abs() > 1e-4
+                    || sprite.uv_offset[0].abs() > 1e-4
+                    || sprite.uv_offset[1].abs() > 1e-4;
+                let shader_key = sprite.shader.clone().filter(|s| !s.trim().is_empty());
+                push_scene_batch(
+                    &mut batches,
+                    start,
+                    count,
+                    tex_key,
+                    sprite.pixel_art,
+                    repeat,
+                    sprite.blend_mode,
+                    sprite.clip_rect,
+                    shader_key,
+                );
+                if options.is_selected(*id) {
+                    selected_sprites.push((*model, sprite.size));
+                }
+            }
+            DrawItem2D::TileMap {
+                id, model, tilemap, ..
+            } => {
+                let start = indices.len() as u32;
+                tilemap_cache.push_tilemap_visible(
+                    *id,
+                    &mut vertices,
+                    &mut indices,
+                    *model,
+                    tilemap,
+                    frustum,
+                );
+                let count = indices.len() as u32 - start;
+                let tex_key = tilemap.tileset.clone().filter(|t| !t.trim().is_empty());
+                push_scene_batch(
+                    &mut batches,
+                    start,
+                    count,
+                    tex_key,
+                    tilemap.pixel_art,
+                    false,
+                    BlendMode2D::Alpha,
+                    None,
+                    None,
+                );
+                if options.is_selected(*id) && !tilemap.tiles.is_empty() {
+                    let (mut min_c, mut max_c) = (i32::MAX, i32::MIN);
+                    let (mut min_r, mut max_r) = (i32::MAX, i32::MIN);
+                    for &(c, r) in tilemap.tiles.keys() {
+                        min_c = min_c.min(c);
+                        max_c = max_c.max(c);
+                        min_r = min_r.min(r);
+                        max_r = max_r.max(r);
+                    }
+                    let tw = tilemap.tile_size[0];
+                    let th = tilemap.tile_size[1];
+                    let cx = (min_c as f32 + max_c as f32 + 1.0) * 0.5 * tw;
+                    let cy = (min_r as f32 + max_r as f32 + 1.0) * 0.5 * th;
+                    let w_span = (max_c - min_c + 1) as f32 * tw;
+                    let h_span = (max_r - min_r + 1) as f32 * th;
+                    let sel_m = *model * Mat4::from_translation(Vec3::new(cx, cy, 0.0));
+                    selected_sprites.push((sel_m, [w_span, h_span]));
+                }
+            }
+            DrawItem2D::Particles {
+                z, origin, emitter, ..
+            } => {
+                let start = indices.len() as u32;
+                push_particle_quads(&mut vertices, &mut indices, *origin, *z, emitter, frustum);
+                let count = indices.len() as u32 - start;
+                let tex_key = emitter.texture.clone().filter(|t| !t.trim().is_empty());
+                push_scene_batch(
+                    &mut batches,
+                    start,
+                    count,
+                    tex_key,
+                    emitter.pixel_art,
+                    false,
+                    emitter.blend_mode,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    let overlay_start = indices.len() as u32;
+    for model in selected_mesh_models {
+        push_wire_box_3d(
+            &mut vertices,
+            &mut indices,
+            model,
+            [1.0, 0.90, 0.25, 1.0],
+            0.03,
+        );
+    }
+    for (model, size) in selected_sprites {
+        push_selection_rect_2d(
+            &mut vertices,
+            &mut indices,
+            model,
+            size,
+            [1.0, 0.90, 0.25, 1.0],
+        );
+    }
+    if options.show_colliders && !is_3d {
+        for (tr, col) in colliders {
+            let rot_rad = tr.rotation_deg[2].to_radians();
+            let (sin, cos) = rot_rad.sin_cos();
+            let ox = col.offset[0] * tr.scale[0];
+            let oy = col.offset[1] * tr.scale[1];
+            let cx = tr.position[0] + if rot_rad.abs() > 1e-4 { ox * cos - oy * sin } else { ox };
+            let cy = tr.position[1] + if rot_rad.abs() > 1e-4 { ox * sin + oy * cos } else { oy };
+            let color = if col.is_trigger {
+                [1.0, 0.85, 0.20, 0.9]
+            } else if col.is_static {
+                [0.25, 0.85, 0.95, 0.85]
+            } else {
+                [0.35, 0.95, 0.45, 0.9]
+            };
+            match col.shape {
+                ColliderShape2D::Box => {
+                    let hw = col.half_extents[0] * tr.scale[0].abs();
+                    let hh = col.half_extents[1] * tr.scale[1].abs();
+                    if rot_rad.abs() > 1e-4 {
+                        push_oriented_rect_outline_2d(
+                            &mut vertices,
+                            &mut indices,
+                            [cx, cy],
+                            [hw, hh],
+                            cos,
+                            sin,
+                            1.5,
+                            50.0,
+                            color,
+                        );
+                    } else {
+                        push_rect_outline_2d(
+                            &mut vertices,
+                            &mut indices,
+                            [cx, cy],
+                            [hw, hh],
+                            1.5,
+                            50.0,
+                            color,
+                        );
+                    }
+                }
+                ColliderShape2D::Circle { radius } => {
+                    let r = (radius * tr.scale[0].abs().max(tr.scale[1].abs())).max(0.5);
+                    push_circle_outline_2d(&mut vertices, &mut indices, [cx, cy], r, 1.5, 50.0, color);
+                }
+            }
+        }
+    }
+    if options.show_camera_bounds
+        && !is_3d
+        && let Some((tr, cam)) = world.active_camera()
+        && let CameraMode::Ortho2D { zoom } = cam.mode
+    {
+        let aspect = width as f32 / height.max(1) as f32;
+        let base_h = cam
+            .virtual_height
+            .filter(|&vh| vh > 1.0)
+            .unwrap_or(height as f32);
+        let half_h = (base_h * 0.5) / zoom.max(0.05);
+        let half_w = half_h * aspect;
+        push_rect_outline_2d(
+            &mut vertices,
+            &mut indices,
+            [tr.position[0], tr.position[1]],
+            [half_w, half_h],
+            2.0,
+            60.0,
+            [0.95, 0.95, 0.95, 0.55],
+        );
+    }
+    let overlay_count = indices.len() as u32 - overlay_start;
+    push_scene_batch(
+        &mut batches,
+        overlay_start,
+        overlay_count,
+        None,
+        true,
+        false,
+        BlendMode2D::Alpha,
+        None,
+        None,
+    );
+
+    (vertices, indices, batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flopr_core::{
+        Camera, Collider2D, EntityData, PointLight2D, PostProcessSettings, UiAnchor, UiElement,
+        UiKind, UiTextAlign,
+    };
+    use image::{ImageBuffer, Rgba};
+
+    #[test]
+    fn renders_textured_spritesheet_offscreen() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let tex_path = std::env::temp_dir().join("flopr_test_sheet.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(4, 2, |x, _| {
+            if x < 2 {
+                Rgba([255, 60, 60, 255])
+            } else {
+                Rgba([60, 255, 120, 255])
+            }
+        });
+        img.save(&tex_path).unwrap();
+
+        let mut world = EngineWorld::new();
+        let mut ent = EntityData::new_empty(0, "Sprite");
+        ent.sprite = Some(Sprite2D {
+            size: [64.0, 64.0],
+            texture: Some(tex_path.display().to_string()),
+            sheet_grid: [2, 1],
+            frame: 1,
+            pixel_art: true,
+            ..Default::default()
+        });
+        ent.collider2d = Some(Collider2D::default());
+        world.spawn_from_data(ent);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                128,
+                128,
+                RenderOptions {
+                    show_grid: true,
+                    show_colliders: true,
+                    show_camera_bounds: true,
+                    show_ui: false,
+                    selected_entity_id: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = std::fs::remove_file(&tex_path);
+        assert!(png.len() > 100);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn renders_tilemap_and_hud_offscreen() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        let mut tm_ent = EntityData::new_empty(0, "Tiles");
+        let mut tm = TileMap2D::default();
+        tm.tiles.insert((0, 0), 0);
+        tm.tiles.insert((1, 0), 1);
+        tm_ent.tilemap = Some(tm);
+        world.spawn_from_data(tm_ent);
+
+        let mut lbl = EntityData::new_empty(0, "HudText");
+        lbl.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [12.0, 12.0],
+            size: [140.0, 24.0],
+            kind: UiKind::Label {
+                text: String::from("SCORE: 42"),
+                font_size: 16.0,
+                color: [1.0, 0.9, 0.3, 1.0],
+                font: None,
+                align: UiTextAlign::Left,
+                wrap: false,
+                visible_chars: None,
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(lbl);
+
+        let mut bar = EntityData::new_empty(0, "HpBar");
+        bar.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [12.0, 40.0],
+            size: [120.0, 14.0],
+            kind: UiKind::ProgressBar {
+                value: 75.0,
+                max: 100.0,
+                fill_color: [0.3, 0.9, 0.4, 1.0],
+                bg_color: [0.2, 0.2, 0.25, 0.9],
+            },
+            layer: 0,
+            visible: true,
+        });
+        world.spawn_from_data(bar);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                256,
+                192,
+                RenderOptions {
+                    show_grid: true,
+                    show_colliders: false,
+                    show_camera_bounds: false,
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(png.len() > 200);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn renders_cyrillic_label_and_ui_image_offscreen() {
+        assert_ne!(font::glyph_uv('П'), font::glyph_uv('?'));
+        assert_ne!(font::glyph_uv('ё'), font::glyph_uv('?'));
+
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let tex_path = std::env::temp_dir().join("flopr_test_ui_img.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_fn(8, 8, |_, _| Rgba([220, 80, 120, 255]));
+        img.save(&tex_path).unwrap();
+
+        let mut world = EngineWorld::new();
+        let mut lbl = EntityData::new_empty(0, "RusText");
+        lbl.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [16.0, 16.0],
+            size: [200.0, 24.0],
+            kind: UiKind::Label {
+                text: String::from("СЧЁТ: 100"),
+                font_size: 16.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                font: None,
+                align: UiTextAlign::Left,
+                wrap: false,
+                visible_chars: None,
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(lbl);
+
+        let mut ui_img = EntityData::new_empty(0, "Heart");
+        ui_img.ui = Some(UiElement {
+            anchor: UiAnchor::TopRight,
+            offset: [-16.0, 16.0],
+            size: [32.0, 32.0],
+            kind: UiKind::Image {
+                texture: tex_path.display().to_string(),
+                color: [1.0, 1.0, 1.0, 1.0],
+                pixel_art: true,
+                sheet_grid: [1, 1],
+                frame: 0,
+                nine_slice: None,
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(ui_img);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                256,
+                160,
+                RenderOptions {
+                    show_grid: false,
+                    show_colliders: false,
+                    show_camera_bounds: false,
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = std::fs::remove_file(&tex_path);
+        assert!(png.len() > 150);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn renders_particles_additive_and_ttf_hbox_offscreen() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        let mut fx = EntityData::new_empty(0, "Sparks");
+        fx.particles = Some(ParticleEmitter2D {
+            blend_mode: BlendMode2D::Additive,
+            ..Default::default()
+        });
+        let fx_id = world.spawn_from_data(fx);
+        world.emit_particle_burst(fx_id, 10);
+        world.step_physics(0.05);
+
+        let mut box_ent = EntityData::new_empty(0, "TopBar");
+        box_ent.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [8.0, 8.0],
+            size: [240.0, 48.0],
+            kind: UiKind::HBox {
+                spacing: 8.0,
+                padding: [6.0; 4],
+                bg_color: [0.1, 0.12, 0.18, 0.85],
+            },
+            layer: 0,
+            visible: true,
+        });
+        let box_id = world.spawn_from_data(box_ent);
+
+        let mut lbl = EntityData::new_empty(0, "Title");
+        lbl.parent = Some(box_id);
+        lbl.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [0.0, 0.0],
+            size: [180.0, 28.0],
+            kind: UiKind::Label {
+                text: String::from("Привет, Flopr!"),
+                font_size: 18.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                font: Some(String::from("system")),
+                align: UiTextAlign::Center,
+                wrap: true,
+                visible_chars: Some(6),
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(lbl);
+
+        let mut bitmap_lbl = EntityData::new_empty(0, "WrappedBitmap");
+        bitmap_lbl.ui = Some(UiElement {
+            anchor: UiAnchor::BottomLeft,
+            offset: [8.0, -48.0],
+            size: [96.0, 40.0],
+            kind: UiKind::Label {
+                text: String::from("Длинный текст с переносом"),
+                font_size: 12.0,
+                color: [1.0, 1.0, 0.6, 1.0],
+                font: None,
+                align: UiTextAlign::Right,
+                wrap: true,
+                visible_chars: Some(10),
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(bitmap_lbl);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                256,
+                160,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(png.len() > 150);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn stage4_lighting_postprocess_nineslice_clip_ysort_and_chunked_tilemap() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        world.light2d_ambient = Some([0.2, 0.2, 0.3, 1.0]);
+        world.post_process = PostProcessSettings {
+            bloom_intensity: 0.35,
+            bloom_threshold: 0.7,
+            vignette: 0.2,
+            chromatic_aberration: 0.5,
+            tint: [1.0, 0.98, 0.95, 1.0],
+        };
+
+        let mut cam_ent = EntityData::new_empty(0, "MainCam");
+        cam_ent.camera = Some(Camera {
+            mode: CameraMode::Ortho2D { zoom: 1.0 },
+            virtual_height: Some(240.0),
+            active: true,
+            clear_color: [0.05, 0.06, 0.1, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(cam_ent);
+
+        let mut tm_ent = EntityData::new_empty(0, "BigTileMap");
+        let mut tm = TileMap2D {
+            layer: -1,
+            ..Default::default()
+        };
+        for r in 0..32 {
+            for c in 0..32 {
+                tm.tiles.insert((c, r), ((c + r) % 4) as u32);
+            }
+        }
+        tm_ent.tilemap = Some(tm);
+        world.spawn_from_data(tm_ent);
+
+        let mut panel = EntityData::new_empty(0, "NinePanel");
+        panel.transform.position = [-40.0, 0.0, 0.0];
+        panel.sprite = Some(Sprite2D {
+            size: [64.0, 48.0],
+            color: [0.9, 0.8, 0.4, 1.0],
+            nine_slice: Some([8.0, 8.0, 8.0, 8.0]),
+            clip_rect: Some([-80.0, -40.0, 160.0, 80.0]),
+            y_sort: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(panel);
+
+        let mut top_actor = EntityData::new_empty(0, "TopActor");
+        top_actor.transform.position = [10.0, 20.0, 0.0];
+        top_actor.sprite = Some(Sprite2D {
+            size: [24.0, 24.0],
+            color: [0.2, 0.8, 1.0, 1.0],
+            y_sort: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(top_actor);
+
+        let mut bot_actor = EntityData::new_empty(0, "BottomActor");
+        bot_actor.transform.position = [10.0, -10.0, 0.0];
+        bot_actor.sprite = Some(Sprite2D {
+            size: [24.0, 24.0],
+            color: [1.0, 0.3, 0.3, 1.0],
+            y_sort: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(bot_actor);
+
+        let mut light = EntityData::new_empty(0, "Torch");
+        light.transform.position = [0.0, 0.0, 0.0];
+        light.light2d = Some(PointLight2D {
+            color: [1.0, 0.85, 0.5],
+            radius: 140.0,
+            intensity: 1.5,
+            enabled: true,
+        });
+        world.spawn_from_data(light);
+
+        let png1 = renderer
+            .render_to_png(&device, &queue, &world, 256, 192, RenderOptions::default())
+            .unwrap();
+        assert!(png1.len() > 200);
+        assert_eq!(&png1[..8], b"\x89PNG\r\n\x1a\n");
+
+        world.elapsed += 0.1;
+        let png2 = renderer
+            .render_to_png(&device, &queue, &world, 256, 192, RenderOptions::default())
+            .unwrap();
+        assert!(png2.len() > 200);
+        assert_eq!(&png2[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn stage5_ui_v2_widgets_and_rich_text_offscreen() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        let mut slider = EntityData::new_empty(0, "Slider");
+        slider.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [16.0, 16.0],
+            size: [180.0, 26.0],
+            kind: flopr_core::UiKind::Slider {
+                value: 0.6,
+                min: 0.0,
+                max: 1.0,
+                track_color: [0.2, 0.2, 0.25, 1.0],
+                fill_color: [0.3, 0.7, 1.0, 1.0],
+                knob_color: [1.0, 1.0, 1.0, 1.0],
+                event: String::new(),
+            },
+            layer: 1,
+            visible: true,
+        });
+        let sid = world.spawn_from_data(slider);
+
+        let mut toggle = EntityData::new_empty(0, "Toggle");
+        toggle.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [16.0, 52.0],
+            size: [160.0, 26.0],
+            kind: flopr_core::UiKind::Toggle {
+                checked: true,
+                label: String::from("Enabled"),
+                font_size: 16.0,
+                box_color: [0.2, 0.2, 0.25, 1.0],
+                check_color: [0.3, 0.9, 0.4, 1.0],
+                text_color: [1.0, 1.0, 1.0, 1.0],
+                event: String::new(),
+                font: None,
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(toggle);
+
+        let mut input = EntityData::new_empty(0, "Input");
+        input.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [16.0, 88.0],
+            size: [200.0, 30.0],
+            kind: flopr_core::UiKind::TextInput {
+                text: String::from("Hero"),
+                placeholder: String::from("Name"),
+                font_size: 16.0,
+                bg_color: [0.12, 0.14, 0.18, 1.0],
+                border_color: [0.4, 0.6, 0.9, 1.0],
+                text_color: [1.0, 1.0, 1.0, 1.0],
+                event: String::new(),
+                font: None,
+                max_len: 32,
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(input);
+
+        let mut rich = EntityData::new_empty(0, "RichLbl");
+        rich.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [16.0, 128.0],
+            size: [220.0, 28.0],
+            kind: flopr_core::UiKind::Label {
+                text: String::from("HP: [color=#ff4040]99[/color] [color=gold]OK[/color]"),
+                font_size: 14.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                font: None,
+                align: UiTextAlign::Left,
+                wrap: false,
+                visible_chars: None,
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(rich);
+        world.focused_ui_id = Some(sid);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                256,
+                192,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(png.len() > 150);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn block1_shader_params_ui_scissor_rich_wrap_and_ui_nineslice_offscreen() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join("flopr_render_block1_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+
+        let wgsl = r#"
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+    light_dir: vec4<f32>,
+    ambient: vec4<f32>,
+    params: vec4<f32>,
+};
+@group(0) @binding(0)
+var<uniform> camera: CameraUniform;
+@group(1) @binding(0)
+var diffuse_tex: texture_2d<f32>;
+@group(1) @binding(1)
+var diffuse_sampler: sampler;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) lit: f32,
+    @location(4) uv: vec2<f32>,
+    @location(5) shader_params: vec4<f32>,
+};
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) shader_params: vec4<f32>,
+};
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.clip_position = camera.view_proj * vec4<f32>(in.position, 1.0);
+    out.color = in.color;
+    out.uv = in.uv;
+    out.shader_params = in.shader_params;
+    return out;
+}
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let tex = textureSample(diffuse_tex, diffuse_sampler, in.uv);
+    return vec4<f32>(mix(tex.rgb * in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), in.shader_params.x), tex.a * in.color.a);
+}
+"#;
+        std::fs::write(dir.join("assets/flash.wgsl"), wgsl).unwrap();
+
+        let sheet: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(16, 8, |x, _| {
+            if x < 8 {
+                Rgba([220, 60, 60, 255])
+            } else {
+                Rgba([60, 180, 240, 255])
+            }
+        });
+        sheet.save(dir.join("assets/ui_sheet.png")).unwrap();
+
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+
+        let mut sp = EntityData::new_empty(0, "FlashingSprite");
+        sp.sprite = Some(Sprite2D {
+            size: [64.0, 64.0],
+            shader: Some(String::from("assets/flash.wgsl")),
+            shader_params: [0.75, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(sp);
+
+        let mut scroll = EntityData::new_empty(0, "ScrollBox");
+        scroll.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [8.0, 8.0],
+            size: [140.0, 48.0],
+            kind: UiKind::ScrollContainer {
+                scroll_y: 12.0,
+                content_height: 160.0,
+                spacing: 4.0,
+                padding: [4.0; 4],
+                bg_color: [0.1, 0.12, 0.18, 0.85],
+            },
+            layer: 0,
+            visible: true,
+        });
+        let scroll_id = world.spawn_from_data(scroll);
+
+        let mut rich_ttf = EntityData::new_empty(0, "RichTtf");
+        rich_ttf.parent = Some(scroll_id);
+        rich_ttf.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [0.0, 0.0],
+            size: [120.0, 32.0],
+            kind: UiKind::Label {
+                text: String::from("Hello [color=gold]World[/color] wrapped line"),
+                font_size: 14.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                font: Some(String::from("system")),
+                align: UiTextAlign::Center,
+                wrap: true,
+                visible_chars: Some(15),
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(rich_ttf);
+
+        let mut rich_bmp = EntityData::new_empty(0, "RichBmp");
+        rich_bmp.parent = Some(scroll_id);
+        rich_bmp.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [0.0, 0.0],
+            size: [120.0, 40.0],
+            kind: UiKind::Label {
+                text: String::from("[color=#40ff80]HP[/color] [color=red]99[/color] extra"),
+                font_size: 10.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                font: None,
+                align: UiTextAlign::Right,
+                wrap: true,
+                visible_chars: None,
+            },
+            layer: 1,
+            visible: true,
+        });
+        world.spawn_from_data(rich_bmp);
+
+        let mut ui_img = EntityData::new_empty(0, "UiSheetImg");
+        ui_img.ui = Some(UiElement {
+            anchor: UiAnchor::TopRight,
+            offset: [-8.0, 8.0],
+            size: [48.0, 32.0],
+            kind: UiKind::Image {
+                texture: String::from("assets/ui_sheet.png"),
+                color: [1.0, 1.0, 1.0, 1.0],
+                pixel_art: true,
+                sheet_grid: [2, 1],
+                frame: 1,
+                nine_slice: Some([4.0, 4.0, 4.0, 4.0]),
+            },
+            layer: 2,
+            visible: true,
+        });
+        world.spawn_from_data(ui_img);
+
+        let mut ui_btn = EntityData::new_empty(0, "TexBtn");
+        ui_btn.ui = Some(UiElement {
+            anchor: UiAnchor::BottomLeft,
+            offset: [8.0, -8.0],
+            size: [110.0, 32.0],
+            kind: UiKind::Button {
+                text: String::from("GO"),
+                font_size: 14.0,
+                color: [0.8, 0.8, 0.9, 1.0],
+                hover_color: [1.0, 1.0, 1.0, 1.0],
+                text_color: [1.0, 1.0, 1.0, 1.0],
+                event: String::from("go"),
+                font: None,
+                texture: Some(String::from("assets/ui_sheet.png")),
+                pixel_art: true,
+                nine_slice: Some([4.0, 4.0, 4.0, 4.0]),
+            },
+            layer: 2,
+            visible: true,
+        });
+        let btn_id = world.spawn_from_data(ui_btn);
+        world.focused_ui_id = Some(btn_id);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                256,
+                192,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(png.len() > 200);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn block3_subrect_font_upload_and_scene_generation_cache_clear() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        let mut tm_ent = EntityData::new_empty(0, "Map");
+        let mut tm = TileMap2D::default();
+        tm.tiles.insert((0, 0), 0);
+        tm_ent.tilemap = Some(tm);
+        let tm_id = world.spawn_from_data(tm_ent);
+
+        let mut lbl = EntityData::new_empty(0, "DynText");
+        lbl.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [10.0, 10.0],
+            size: [180.0, 28.0],
+            kind: UiKind::Label {
+                text: String::from("ABC"),
+                font_size: 16.0,
+                color: [1.0; 4],
+                font: None,
+                align: UiTextAlign::Left,
+                wrap: false,
+                visible_chars: None,
+            },
+            layer: 1,
+            visible: true,
+        });
+        let lbl_id = world.spawn_from_data(lbl);
+
+        let png1 = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                160,
+                120,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(&png1[..8], b"\x89PNG\r\n\x1a\n");
+
+        if let Some(mut ent) = world.get_entity_data(lbl_id) {
+            if let Some(ui) = &mut ent.ui {
+                if let UiKind::Label { text, .. } = &mut ui.kind {
+                    *text = String::from("XYZ123");
+                }
+            }
+            let _ = world.update_entity_data(ent);
+        }
+        if let Some(mut ent) = world.get_entity_data(tm_id) {
+            if let Some(t) = &mut ent.tilemap {
+                t.tiles.insert((2, 1), 2);
+            }
+            let _ = world.update_entity_data(ent);
+        }
+        world.scene_generation += 1;
+
+        let png2 = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                160,
+                120,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(&png2[..8], b"\x89PNG\r\n\x1a\n");
+        renderer.clear_all_caches();
+    }
+}

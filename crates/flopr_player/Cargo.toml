@@ -1,0 +1,29 @@
+[package]
+name = "flopr_player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "flopr_player"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "flopr_player"
+path = "src/main.rs"
+
+[dependencies]
+flopr_audio = { path = "../flopr_audio" }
+flopr_core = { path = "../flopr_core" }
+flopr_render = { path = "../flopr_render" }
+flopr_script = { path = "../flopr_script" }
+pollster.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+gilrs.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+winit = { version = "0.30", features = ["android-native-activity"] }

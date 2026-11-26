@@ -1,0 +1,10 @@
+/target/
+/dist/
+*.old.*
+*.pdb
+projects/*/export/
+projects/*/saves/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
