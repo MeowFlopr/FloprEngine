@@ -1,5 +1,5 @@
 use crate::PixelError;
-use crate::canvas::{Canvas, pack_spritesheet};
+use crate::canvas::{Canvas, DitherPattern, TextureStyle, pack_spritesheet};
 use crate::palette::{Palette, Rgba, TRANSPARENT, create_ramp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,7 +27,11 @@ pub struct SpriteSpec {
     #[serde(default)]
     pub auto_outline: Option<String>,
     #[serde(default)]
+    pub selective_outline: Option<SelectiveOutlineSpec>,
+    #[serde(default)]
     pub auto_shadow: Option<ShadowSpec>,
+    #[serde(default)]
+    pub shift: Option<[i32; 2]>,
 }
 
 fn default_size() -> u32 {
@@ -39,13 +43,50 @@ pub struct FrameSpec {
     #[serde(default)]
     pub ops: Vec<DrawOp>,
     #[serde(default)]
+    pub base_shift: Option<[i32; 2]>,
+    #[serde(default)]
     pub mirror_horizontal: Option<bool>,
     #[serde(default)]
     pub mirror_vertical: Option<bool>,
     #[serde(default)]
     pub auto_outline: Option<String>,
     #[serde(default)]
+    pub selective_outline: Option<SelectiveOutlineSpec>,
+    #[serde(default)]
     pub auto_shadow: Option<ShadowSpec>,
+    #[serde(default)]
+    pub shift: Option<[i32; 2]>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SelectiveOutlineSpec {
+    #[serde(default = "default_sel_darken")]
+    pub darken: f32,
+    #[serde(default = "default_sel_hue")]
+    pub hue_shift_deg: f32,
+    #[serde(default = "default_true")]
+    pub diagonal: bool,
+    #[serde(default)]
+    pub snap_to_palette: bool,
+}
+
+impl Default for SelectiveOutlineSpec {
+    fn default() -> Self {
+        Self {
+            darken: default_sel_darken(),
+            hue_shift_deg: default_sel_hue(),
+            diagonal: true,
+            snap_to_palette: false,
+        }
+    }
+}
+
+fn default_sel_darken() -> f32 {
+    0.48
+}
+
+fn default_sel_hue() -> f32 {
+    18.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -200,6 +241,112 @@ pub enum DrawOp {
     PaletteSwap {
         swaps: HashMap<String, String>,
     },
+    RoundedRect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: String,
+        #[serde(default = "default_true")]
+        fill: bool,
+    },
+    Capsule {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        radius: i32,
+        color: String,
+    },
+    Bezier {
+        points: Vec<[f32; 2]>,
+        #[serde(default = "default_thickness")]
+        thickness: i32,
+        color: String,
+    },
+    ShadedEllipse {
+        cx: i32,
+        cy: i32,
+        rx: i32,
+        ry: i32,
+        ramp: RampInput,
+        #[serde(default = "default_light_dir")]
+        light_dir: [f32; 2],
+    },
+    ShadedPolygon {
+        points: Vec<[i32; 2]>,
+        ramp: RampInput,
+        #[serde(default = "default_light_dir")]
+        light_dir: [f32; 2],
+        #[serde(default = "default_bevel")]
+        bevel: f32,
+    },
+    DitherGradient {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ramp: RampInput,
+        #[serde(default)]
+        pattern: DitherPattern,
+        #[serde(default = "default_true")]
+        vertical: bool,
+    },
+    NoiseTexture {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ramp: RampInput,
+        #[serde(default)]
+        style: TextureStyle,
+        #[serde(default = "default_seed")]
+        seed: u64,
+        #[serde(default = "default_scale")]
+        scale: f32,
+    },
+    SelectiveOutline {
+        #[serde(default = "default_sel_darken")]
+        darken: f32,
+        #[serde(default = "default_sel_hue")]
+        hue_shift_deg: f32,
+        #[serde(default = "default_true")]
+        diagonal: bool,
+        #[serde(default)]
+        snap_to_palette: bool,
+    },
+    Shift {
+        dx: i32,
+        dy: i32,
+    },
+    Layer {
+        ops: Vec<DrawOp>,
+        #[serde(default)]
+        offset: [i32; 2],
+        #[serde(default = "default_true")]
+        blend_alpha: bool,
+        #[serde(default)]
+        auto_outline: Option<String>,
+        #[serde(default)]
+        selective_outline: Option<SelectiveOutlineSpec>,
+    },
+}
+
+fn default_thickness() -> i32 {
+    1
+}
+
+fn default_bevel() -> f32 {
+    0.5
+}
+
+fn default_seed() -> u64 {
+    1337
+}
+
+fn default_scale() -> f32 {
+    1.0
 }
 
 fn default_true() -> bool {
@@ -249,7 +396,9 @@ pub fn render_spec(spec: &SpriteSpec) -> Result<RenderedSprite, PixelError> {
             spec.mirror_horizontal,
             spec.mirror_vertical,
             spec.auto_outline.as_deref(),
+            spec.selective_outline.as_ref(),
             spec.auto_shadow.as_ref(),
+            spec.shift,
         )?;
         let fw = canvas.width();
         let fh = canvas.height();
@@ -269,7 +418,11 @@ pub fn render_spec(spec: &SpriteSpec) -> Result<RenderedSprite, PixelError> {
 
     let mut frames = Vec::with_capacity(spec.frames.len());
     for frame in &spec.frames {
-        let mut c = base_canvas.clone();
+        let mut c = if let Some([dx, dy]) = frame.base_shift {
+            base_canvas.shift(dx, dy)
+        } else {
+            base_canvas.clone()
+        };
         apply_ops(&mut c, &frame.ops, &palette, &resolved_ramps)?;
         let mh = frame.mirror_horizontal.or(spec.mirror_horizontal);
         let mv = frame.mirror_vertical.or(spec.mirror_vertical);
@@ -277,8 +430,22 @@ pub fn render_spec(spec: &SpriteSpec) -> Result<RenderedSprite, PixelError> {
             .auto_outline
             .as_deref()
             .or(spec.auto_outline.as_deref());
+        let sel_outline = frame
+            .selective_outline
+            .as_ref()
+            .or(spec.selective_outline.as_ref());
         let shadow = frame.auto_shadow.as_ref().or(spec.auto_shadow.as_ref());
-        apply_post_filters(&mut c, &palette, mh, mv, outline, shadow)?;
+        let shift = frame.shift.or(spec.shift);
+        apply_post_filters(
+            &mut c,
+            &palette,
+            mh,
+            mv,
+            outline,
+            sel_outline,
+            shadow,
+            shift,
+        )?;
         frames.push(c);
     }
 
@@ -458,19 +625,145 @@ fn apply_ops(
                 }
                 *canvas = canvas.palette_swap(&pairs);
             }
+            DrawOp::RoundedRect {
+                x,
+                y,
+                w,
+                h,
+                radius,
+                color,
+                fill,
+            } => {
+                let c = resolve_rgba(palette, color)?;
+                canvas.draw_rounded_rect(*x, *y, *w, *h, *radius, c, *fill);
+            }
+            DrawOp::Capsule {
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+                color,
+            } => {
+                let c = resolve_rgba(palette, color)?;
+                canvas.draw_capsule(*x0, *y0, *x1, *y1, *radius, c);
+            }
+            DrawOp::Bezier {
+                points,
+                thickness,
+                color,
+            } => {
+                let c = resolve_rgba(palette, color)?;
+                let pts: Vec<(f32, f32)> = points.iter().map(|p| (p[0], p[1])).collect();
+                canvas.draw_bezier(&pts, *thickness, c);
+            }
+            DrawOp::ShadedEllipse {
+                cx,
+                cy,
+                rx,
+                ry,
+                ramp,
+                light_dir,
+            } => {
+                let cols = resolve_ramp_input(ramp, palette, ramps)?;
+                canvas.draw_shaded_ellipse(*cx, *cy, *rx, *ry, &cols, (light_dir[0], light_dir[1]));
+            }
+            DrawOp::ShadedPolygon {
+                points,
+                ramp,
+                light_dir,
+                bevel,
+            } => {
+                let cols = resolve_ramp_input(ramp, palette, ramps)?;
+                let pts: Vec<(i32, i32)> = points.iter().map(|p| (p[0], p[1])).collect();
+                canvas.draw_shaded_polygon(&pts, &cols, (light_dir[0], light_dir[1]), *bevel);
+            }
+            DrawOp::DitherGradient {
+                x,
+                y,
+                w,
+                h,
+                ramp,
+                pattern,
+                vertical,
+            } => {
+                let cols = resolve_ramp_input(ramp, palette, ramps)?;
+                canvas.draw_dither_gradient(*x, *y, *w, *h, &cols, *pattern, *vertical);
+            }
+            DrawOp::NoiseTexture {
+                x,
+                y,
+                w,
+                h,
+                ramp,
+                style,
+                seed,
+                scale,
+            } => {
+                let cols = resolve_ramp_input(ramp, palette, ramps)?;
+                canvas.draw_noise_texture(*x, *y, *w, *h, &cols, *style, *seed, *scale);
+            }
+            DrawOp::SelectiveOutline {
+                darken,
+                hue_shift_deg,
+                diagonal,
+                snap_to_palette,
+            } => {
+                let pal_opt = if *snap_to_palette { Some(palette) } else { None };
+                *canvas = canvas.selective_outline(*darken, *hue_shift_deg, *diagonal, pal_opt);
+            }
+            DrawOp::Shift { dx, dy } => {
+                *canvas = canvas.shift(*dx, *dy);
+            }
+            DrawOp::Layer {
+                ops: layer_ops,
+                offset,
+                blend_alpha,
+                auto_outline,
+                selective_outline,
+            } => {
+                let mut layer_canvas = Canvas::new(canvas.width(), canvas.height())?;
+                apply_ops(&mut layer_canvas, layer_ops, palette, ramps)?;
+                if let Some(outline) = auto_outline {
+                    let c = resolve_rgba(palette, outline)?;
+                    if c[3] > 0 {
+                        layer_canvas = layer_canvas.auto_outline(c, true);
+                    }
+                }
+                if let Some(sel) = selective_outline {
+                    let pal_opt = if sel.snap_to_palette {
+                        Some(palette)
+                    } else {
+                        None
+                    };
+                    layer_canvas = layer_canvas.selective_outline(
+                        sel.darken,
+                        sel.hue_shift_deg,
+                        sel.diagonal,
+                        pal_opt,
+                    );
+                }
+                canvas.blit(&layer_canvas, offset[0], offset[1], *blend_alpha);
+            }
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_post_filters(
     canvas: &mut Canvas,
     palette: &Palette,
     mirror_horizontal: Option<bool>,
     mirror_vertical: Option<bool>,
     auto_outline: Option<&str>,
+    selective_outline: Option<&SelectiveOutlineSpec>,
     auto_shadow: Option<&ShadowSpec>,
+    shift: Option<[i32; 2]>,
 ) -> Result<(), PixelError> {
+    if let Some([dx, dy]) = shift {
+        *canvas = canvas.shift(dx, dy);
+    }
     if let Some(true) = mirror_horizontal {
         canvas.mirror_horizontal(true);
     }
@@ -482,6 +775,14 @@ fn apply_post_filters(
         if c[3] > 0 {
             *canvas = canvas.auto_outline(c, true);
         }
+    }
+    if let Some(sel) = selective_outline {
+        let pal_opt = if sel.snap_to_palette {
+            Some(palette)
+        } else {
+            None
+        };
+        *canvas = canvas.selective_outline(sel.darken, sel.hue_shift_deg, sel.diagonal, pal_opt);
     }
     if let Some(shadow) = auto_shadow {
         let c = match shadow.color.as_deref() {

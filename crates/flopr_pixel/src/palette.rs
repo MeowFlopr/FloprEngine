@@ -69,30 +69,30 @@ const PALETTE_SWEETIE16: &[(&str, &str)] = &[
 
 const PALETTE_DB32: &[(&str, &str)] = &[
     ("black", "#000000"),
-    ("dark_blue", "#222034"),
-    ("dark_purple", "#523b40"),
-    ("charcoal", "#45283c"),
+    ("valhalla", "#222034"),
+    ("dark_taupe", "#523b40"),
+    ("dark_maroon", "#45283c"),
     ("deep_red", "#663931"),
     ("navy", "#3f3f74"),
     ("slate_blue", "#306082"),
-    ("teal", "#5b6ee1"),
+    ("royal_blue", "#5b6ee1"),
     ("sky_blue", "#639bff"),
     ("cyan", "#5fcde4"),
-    ("bright_cyan", "#cbdbfc"),
+    ("ice_blue", "#cbdbfc"),
     ("white", "#ffffff"),
     ("silver", "#9badb7"),
     ("gray", "#847e87"),
     ("dark_gray", "#696a6a"),
-    ("purple", "#595652"),
-    ("brick_brown", "#76428a"),
-    ("violet", "#ac3232"),
-    ("crimson", "#d95763"),
-    ("salmon", "#d77643"),
+    ("charcoal", "#595652"),
+    ("plum", "#76428a"),
+    ("crimson", "#ac3232"),
+    ("coral", "#d95763"),
+    ("terracotta", "#d77643"),
     ("orange", "#edad54"),
     ("amber", "#fbf236"),
-    ("yellow", "#8f974a"),
+    ("moss", "#8f974a"),
     ("olive", "#4b692f"),
-    ("forest_green", "#524b24"),
+    ("dark_olive", "#524b24"),
     ("mud_green", "#323c39"),
     ("deep_green", "#3f773b"),
     ("green", "#69b764"),
@@ -103,38 +103,38 @@ const PALETTE_DB32: &[(&str, &str)] = &[
 ];
 
 const PALETTE_EDG32: &[(&str, &str)] = &[
-    ("deep_black", "#be4a2f"),
-    ("dark_maroon", "#d77643"),
-    ("burnt_orange", "#ead4aa"),
-    ("gold", "#e4a672"),
-    ("peach", "#b86f50"),
-    ("earth", "#733e39"),
-    ("dark_earth", "#3e2731"),
-    ("shadow_purple", "#a22633"),
+    ("brick", "#be4a2f"),
+    ("terracotta", "#d77643"),
+    ("beige", "#ead4aa"),
+    ("tan", "#e4a672"),
+    ("sienna", "#b86f50"),
+    ("chestnut", "#733e39"),
+    ("dark_plum", "#3e2731"),
+    ("crimson", "#a22633"),
     ("ruby", "#e43b44"),
-    ("coral", "#f77622"),
-    ("lemon", "#feae34"),
-    ("banana", "#fee761"),
+    ("orange", "#f77622"),
+    ("amber", "#feae34"),
+    ("yellow", "#fee761"),
     ("lime", "#63c74d"),
     ("green", "#3e8948"),
-    ("deep_green", "#265c42"),
-    ("sea_dark", "#193c3e"),
-    ("midnight", "#124e89"),
-    ("sea_blue", "#0099db"),
-    ("sky", "#2ce8f5"),
+    ("forest", "#265c42"),
+    ("deep_teal", "#193c3e"),
+    ("cobalt", "#124e89"),
+    ("azure", "#0099db"),
+    ("cyan", "#2ce8f5"),
     ("cloud", "#ffffff"),
-    ("light_gray", "#c0cbdc"),
+    ("silver", "#c0cbdc"),
     ("steel", "#8b9bb4"),
     ("slate", "#5a6988"),
     ("ink", "#3a4466"),
     ("night", "#262b44"),
     ("obsidian", "#181425"),
-    ("plum", "#ff0044"),
-    ("pink", "#68386c"),
+    ("hot_pink", "#ff0044"),
+    ("purple", "#68386c"),
     ("mauve", "#b55088"),
-    ("magenta", "#f6757a"),
-    ("rose", "#e8b796"),
-    ("cream", "#c28569"),
+    ("salmon", "#f6757a"),
+    ("peach", "#e8b796"),
+    ("caramel", "#c28569"),
 ];
 
 const PALETTE_GAMEBOY: &[(&str, &str)] = &[
@@ -146,7 +146,7 @@ const PALETTE_GAMEBOY: &[(&str, &str)] = &[
 
 impl Palette {
     pub fn builtin_names() -> &'static [&'static str] {
-        &["edg32", "pico8", "db16", "sweetie16", "db32"]
+        &["edg32", "pico8", "db16", "sweetie16", "db32", "gameboy"]
     }
 
     pub fn load(name: &str) -> Result<Self, PixelError> {
@@ -178,10 +178,58 @@ impl Palette {
 
     pub fn get(&self, key: &str) -> Option<Rgba> {
         let trimmed = key.trim();
-        self.entries
+        if let Some((_, rgba)) = self
+            .entries
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(trimmed))
-            .map(|(_, rgba)| *rgba)
+        {
+            return Some(*rgba);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let alias = match self.name.as_str() {
+            "edg32" | "endesga32" => match lower.as_str() {
+                "deep_black" => Some("obsidian"),
+                "dark_maroon" | "shadow_purple" => Some("crimson"),
+                "burnt_orange" => Some("orange"),
+                "gold" => Some("tan"),
+                "earth" => Some("chestnut"),
+                "dark_earth" => Some("dark_plum"),
+                "lemon" => Some("amber"),
+                "banana" => Some("yellow"),
+                "deep_green" => Some("forest"),
+                "sea_dark" => Some("deep_teal"),
+                "midnight" => Some("cobalt"),
+                "sea_blue" => Some("azure"),
+                "sky" => Some("cyan"),
+                "light_gray" => Some("silver"),
+                "plum" => Some("purple"),
+                "pink" => Some("salmon"),
+                "magenta" => Some("hot_pink"),
+                "rose" => Some("peach"),
+                "cream" => Some("beige"),
+                _ => None,
+            },
+            "db32" | "dawnbringer32" => match lower.as_str() {
+                "dark_blue" => Some("valhalla"),
+                "dark_purple" => Some("dark_taupe"),
+                "teal" => Some("royal_blue"),
+                "bright_cyan" => Some("ice_blue"),
+                "purple" => Some("charcoal"),
+                "brick_brown" => Some("plum"),
+                "violet" => Some("crimson"),
+                "salmon" => Some("terracotta"),
+                "yellow" => Some("moss"),
+                "forest_green" => Some("dark_olive"),
+                _ => None,
+            },
+            _ => None,
+        };
+        alias.and_then(|canonical| {
+            self.entries
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(canonical))
+                .map(|(_, rgba)| *rgba)
+        })
     }
 
     pub fn resolve(&self, input: &str) -> Result<Option<Rgba>, PixelError> {
@@ -203,10 +251,13 @@ impl Palette {
         let mut best = target;
         let mut best_dist = i64::MAX;
         for (_, col) in &self.entries {
+            let rmean = (col[0] as i64 + tr) / 2;
             let dr = col[0] as i64 - tr;
             let dg = col[1] as i64 - tg;
             let db = col[2] as i64 - tb;
-            let dist = dr * dr + dg * dg + db * db;
+            let dist = ((512 + rmean) * dr * dr) / 256
+                + 4 * dg * dg
+                + ((767 - rmean) * db * db) / 256;
             if dist < best_dist {
                 best_dist = dist;
                 best = *col;
@@ -308,6 +359,14 @@ pub fn parse_color(color: &str) -> Result<Option<Rgba>, PixelError> {
         .ok_or_else(|| PixelError::InvalidColor(color.to_string()))
 }
 
+fn shortest_hue_arc(from_h: f32, to_h: f32) -> f32 {
+    let mut diff = (to_h - from_h).rem_euclid(1.0);
+    if diff > 0.5 {
+        diff -= 1.0;
+    }
+    diff
+}
+
 pub fn create_ramp(
     base: Rgba,
     steps: usize,
@@ -323,6 +382,9 @@ pub fn create_ramp(
         base[1] as f32 / 255.0,
         base[2] as f32 / 255.0,
     );
+    let max_shift = (hue_shift_deg.abs() / 360.0).min(0.25);
+    let cool_target = 240.0 / 360.0;
+    let warm_target = 55.0 / 360.0;
     let mut ramp = Vec::with_capacity(steps);
     for i in 0..steps {
         let t = if steps == 1 {
@@ -330,16 +392,38 @@ pub fn create_ramp(
         } else {
             -1.0 + (2.0 * (i as f32) / ((steps - 1) as f32))
         };
-        let (new_l, new_h) = if t < 0.0 {
+        let (new_l, new_s, new_h) = if t < 0.0 {
             let nl = (l * (1.0 + t * darken_factor)).max(0.0);
-            let nh = (h - (t.abs() * hue_shift_deg / 360.0)).rem_euclid(1.0);
-            (nl, nh)
+            let ns = if s > 0.04 {
+                (s * (1.0 + 0.12 * t.abs())).clamp(0.0, 1.0)
+            } else {
+                s
+            };
+            let arc = shortest_hue_arc(h, cool_target);
+            let shift = if hue_shift_deg > 0.0 {
+                arc.clamp(-max_shift, max_shift) * t.abs()
+            } else {
+                -(t.abs() * hue_shift_deg / 360.0)
+            };
+            let nh = (h + shift).rem_euclid(1.0);
+            (nl, ns, nh)
         } else {
             let nl = (l + ((1.0 - l) * t * brighten_factor)).min(1.0);
-            let nh = (h + (t * hue_shift_deg / 360.0)).rem_euclid(1.0);
-            (nl, nh)
+            let ns = if s > 0.04 {
+                (s * (1.0 - 0.12 * t)).clamp(0.0, 1.0)
+            } else {
+                s
+            };
+            let arc = shortest_hue_arc(h, warm_target);
+            let shift = if hue_shift_deg > 0.0 {
+                arc.clamp(-max_shift, max_shift) * t
+            } else {
+                t * hue_shift_deg / 360.0
+            };
+            let nh = (h + shift).rem_euclid(1.0);
+            (nl, ns, nh)
         };
-        let (nr, ng, nb) = hls_to_rgb(new_h, new_l, s);
+        let (nr, ng, nb) = hls_to_rgb(new_h, new_l, new_s);
         ramp.push([
             (nr * 255.0).clamp(0.0, 255.0) as u8,
             (ng * 255.0).clamp(0.0, 255.0) as u8,
@@ -348,6 +432,31 @@ pub fn create_ramp(
         ]);
     }
     ramp
+}
+
+pub fn shift_color_for_outline(rgba: Rgba, darken: f32, hue_shift_deg: f32) -> Rgba {
+    let (h, l, s) = rgb_to_hls(
+        rgba[0] as f32 / 255.0,
+        rgba[1] as f32 / 255.0,
+        rgba[2] as f32 / 255.0,
+    );
+    let d = darken.clamp(0.0, 0.95);
+    let nl = (l * (1.0 - d)).clamp(0.03, 0.9);
+    let ns = if s > 0.05 {
+        (s * 1.12).clamp(0.0, 1.0)
+    } else {
+        s
+    };
+    let max_shift = (hue_shift_deg.abs() / 360.0).min(0.25);
+    let arc = shortest_hue_arc(h, 245.0 / 360.0);
+    let nh = (h + arc.clamp(-max_shift, max_shift)).rem_euclid(1.0);
+    let (nr, ng, nb) = hls_to_rgb(nh, nl, ns);
+    [
+        (nr * 255.0).clamp(0.0, 255.0) as u8,
+        (ng * 255.0).clamp(0.0, 255.0) as u8,
+        (nb * 255.0).clamp(0.0, 255.0) as u8,
+        rgba[3],
+    ]
 }
 
 fn rgb_to_hls(r: f32, g: f32, b: f32) -> (f32, f32, f32) {

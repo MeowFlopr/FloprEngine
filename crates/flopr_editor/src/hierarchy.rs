@@ -10,6 +10,15 @@ enum DropAction {
     Reparent(Option<u64>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HierarchySortMode {
+    #[default]
+    CreationOrder,
+    NameAsc,
+    NameDesc,
+    TypeGroup,
+}
+
 impl EditorApp {
     pub(crate) fn draw_hierarchy(&mut self, ui: &mut egui::Ui) {
         let max_width = (ui.available_width() * 0.26).max(152.0);
@@ -28,7 +37,93 @@ impl EditorApp {
                                 ui.label(heading("Hierarchy", 15.0));
                             },
                             |ui| {
-                                self.draw_add_object(ui);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let parent_ids: Vec<u64> = self
+                                        .runtime
+                                        .world
+                                        .list_entities()
+                                        .into_iter()
+                                        .filter(|e| {
+                                            !self
+                                                .runtime
+                                                .world
+                                                .children_of(Some(e.id))
+                                                .is_empty()
+                                        })
+                                        .map(|e| e.id)
+                                        .collect();
+                                    let all_collapsed = !parent_ids.is_empty()
+                                        && parent_ids
+                                            .iter()
+                                            .all(|id| self.hierarchy_collapsed.contains(id));
+                                    let (collapse_icon, collapse_tip) = if all_collapsed {
+                                        (Icon::ChevronDown, "Expand all groups")
+                                    } else {
+                                        (Icon::ChevronRight, "Collapse all groups")
+                                    };
+                                    let collapse_btn = ui.add_enabled(
+                                        !parent_ids.is_empty(),
+                                        egui::Button::new(collapse_icon.tinted(MUTED))
+                                            .min_size(egui::vec2(22.0, 22.0)),
+                                    );
+                                    if describe_icon_button(collapse_btn, collapse_tip, false)
+                                        .clicked()
+                                    {
+                                        if all_collapsed {
+                                            self.hierarchy_collapsed.clear();
+                                        } else {
+                                            self.hierarchy_collapsed
+                                                .extend(parent_ids.iter().copied());
+                                        }
+                                    }
+
+                                    let sort_label = match self.hierarchy_sort {
+                                        HierarchySortMode::CreationOrder => "Sort",
+                                        HierarchySortMode::NameAsc => "A-Z",
+                                        HierarchySortMode::NameDesc => "Z-A",
+                                        HierarchySortMode::TypeGroup => "Type",
+                                    };
+                                    let sort_active = self.hierarchy_sort
+                                        != HierarchySortMode::CreationOrder
+                                        || !self.hierarchy_folders_first;
+                                    let sort_resp = ui
+                                        .menu_button(RichText::new(sort_label).small(), |ui| {
+                                            for (mode, label) in [
+                                                (
+                                                    HierarchySortMode::CreationOrder,
+                                                    "Creation order",
+                                                ),
+                                                (HierarchySortMode::NameAsc, "Name (A-Z)"),
+                                                (HierarchySortMode::NameDesc, "Name (Z-A)"),
+                                                (HierarchySortMode::TypeGroup, "By type"),
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.hierarchy_sort,
+                                                        mode,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ui.close();
+                                                }
+                                            }
+                                            ui.separator();
+                                            ui.checkbox(
+                                                &mut self.hierarchy_folders_first,
+                                                "Folders first",
+                                            );
+                                        })
+                                        .response;
+                                    describe_icon_button(
+                                        sort_resp,
+                                        "Sort hierarchy",
+                                        sort_active,
+                                    );
+
+                                    self.draw_add_object(ui);
+                                });
                             },
                         );
                     })
@@ -72,15 +167,23 @@ impl EditorApp {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         if filter.is_empty() {
-                            let roots = self.runtime.world.children_of(None);
+                            let mut roots = self.runtime.world.children_of(None);
+                            self.sort_hierarchy_ids(&mut roots);
                             for root_id in roots {
                                 self.collect_visible_tree(root_id, 0, &mut visible_order);
                             }
                         } else {
-                            for ent in self.runtime.world.list_entities() {
-                                if ent.name.to_lowercase().contains(&filter) {
-                                    visible_order.push((ent.id, 0));
-                                }
+                            let mut matches: Vec<u64> = self
+                                .runtime
+                                .world
+                                .list_entities()
+                                .into_iter()
+                                .filter(|ent| ent.name.to_lowercase().contains(&filter))
+                                .map(|ent| ent.id)
+                                .collect();
+                            self.sort_hierarchy_ids(&mut matches);
+                            for id in matches {
+                                visible_order.push((id, 0));
                             }
                         }
                         if visible_order.is_empty() {
@@ -185,13 +288,91 @@ impl EditorApp {
             });
     }
 
+    fn is_hierarchy_folder(&self, ent: &EntityData) -> bool {
+        ent.ui.is_none()
+            && ent.tilemap.is_none()
+            && ent.particles.is_none()
+            && ent.camera.is_none()
+            && ent.mesh.is_none()
+            && ent.sprite.is_none()
+            && (!self.runtime.world.children_of(Some(ent.id)).is_empty()
+                || ent.tag.eq_ignore_ascii_case("group")
+                || ent.tag.eq_ignore_ascii_case("folder"))
+    }
+
+    fn hierarchy_kind_rank(&self, ent: &EntityData) -> u8 {
+        if self.is_hierarchy_folder(ent) {
+            0
+        } else if ent.camera.is_some() {
+            1
+        } else if ent.tilemap.is_some() {
+            2
+        } else if ent.sprite.is_some() {
+            3
+        } else if ent.particles.is_some() {
+            4
+        } else if ent.mesh.is_some() {
+            5
+        } else if ent.ui.is_some() {
+            6
+        } else {
+            7
+        }
+    }
+
+    fn sort_hierarchy_ids(&self, ids: &mut [u64]) {
+        if ids.len() <= 1 {
+            return;
+        }
+        let sort_mode = self.hierarchy_sort;
+        let folders_first = self.hierarchy_folders_first;
+        ids.sort_by(|a_id, b_id| {
+            let a = self.runtime.world.get_entity_data(*a_id);
+            let b = self.runtime.world.get_entity_data(*b_id);
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    if folders_first {
+                        let fa = self.is_hierarchy_folder(&a);
+                        let fb = self.is_hierarchy_folder(&b);
+                        if fa != fb {
+                            return fb.cmp(&fa);
+                        }
+                    }
+                    match sort_mode {
+                        HierarchySortMode::CreationOrder => a.id.cmp(&b.id),
+                        HierarchySortMode::NameAsc => a
+                            .name
+                            .to_lowercase()
+                            .cmp(&b.name.to_lowercase())
+                            .then_with(|| a.id.cmp(&b.id)),
+                        HierarchySortMode::NameDesc => b
+                            .name
+                            .to_lowercase()
+                            .cmp(&a.name.to_lowercase())
+                            .then_with(|| a.id.cmp(&b.id)),
+                        HierarchySortMode::TypeGroup => self
+                            .hierarchy_kind_rank(&a)
+                            .cmp(&self.hierarchy_kind_rank(&b))
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                            .then_with(|| a.id.cmp(&b.id)),
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a_id.cmp(b_id),
+            }
+        });
+    }
+
     fn collect_visible_tree(&self, id: u64, depth: usize, out: &mut Vec<(u64, usize)>) {
         if self.runtime.world.get_entity_data(id).is_none() {
             return;
         }
         out.push((id, depth));
         if depth < 16 && !self.hierarchy_collapsed.contains(&id) {
-            for child_id in self.runtime.world.children_of(Some(id)) {
+            let mut children = self.runtime.world.children_of(Some(id));
+            self.sort_hierarchy_ids(&mut children);
+            for child_id in children {
                 self.collect_visible_tree(child_id, depth + 1, out);
             }
         }

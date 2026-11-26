@@ -341,7 +341,7 @@ impl EngineRuntime {
                     0,
                     args.get("name").and_then(|v| v.as_str()).unwrap_or("Entity"),
                 );
-                apply_entity_patch(&mut data, args)?;
+                apply_entity_patch(&self.world, &mut data, args)?;
                 let id = self.world.spawn_from_data(data.clone());
                 let created = self.world.get_entity_data(id);
                 Ok((json!({ "id": id, "entity": created }), None))
@@ -357,7 +357,7 @@ impl EngineRuntime {
                         0,
                         item.get("name").and_then(|v| v.as_str()).unwrap_or("Entity"),
                     );
-                    apply_entity_patch(&mut data, item)?;
+                    apply_entity_patch(&self.world, &mut data, item)?;
                     let id = self.world.spawn_from_data(data.clone());
                     let name = self
                         .world
@@ -375,7 +375,12 @@ impl EngineRuntime {
                     .world
                     .get_entity_data(id)
                     .ok_or_else(|| format!("Entity {id} not found"))?;
-                apply_entity_patch(&mut data, args)?;
+                apply_entity_patch(&self.world, &mut data, args)?;
+                if let Some(pid) = data.parent
+                    && (pid == id || self.world.would_create_cycle(id, pid))
+                {
+                    return Err(format!("Parenting entity {id} under {pid} creates a cycle"));
+                }
                 self.world
                     .update_entity_data(data.clone())
                     .map_err(|e| e.to_string())?;
@@ -393,7 +398,12 @@ impl EngineRuntime {
                         .world
                         .get_entity_data(id)
                         .ok_or_else(|| format!("Entity {id} not found"))?;
-                    apply_entity_patch(&mut data, item)?;
+                    apply_entity_patch(&self.world, &mut data, item)?;
+                    if let Some(pid) = data.parent
+                        && (pid == id || self.world.would_create_cycle(id, pid))
+                    {
+                        return Err(format!("Parenting entity {id} under {pid} creates a cycle"));
+                    }
                     let name = data.name.clone();
                     self.world
                         .update_entity_data(data)
@@ -969,6 +979,113 @@ impl EngineRuntime {
                     ))
                 }
             }
+            "generate_music" => {
+                let rel = require_str(args, "path")?;
+                let spec = parse_music_spec_from_args(args)?;
+                let save_spec = args
+                    .get("save_spec")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let play_preview = args
+                    .get("play_preview")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let full = self.resolve_project_path(rel)?;
+                let rendered = flopr_music::render_spec(&spec).map_err(|e| e.to_string())?;
+
+                let spec_path = if rel.to_ascii_lowercase().ends_with(".music.ron") {
+                    let ron_text = spec.to_ron_pretty().map_err(|e| e.to_string())?;
+                    if let Some(parent) = full.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::write(&full, ron_text).map_err(|e| e.to_string())?;
+                    Some(full.display().to_string())
+                } else {
+                    rendered.buffer.save_wav(&full).map_err(|e| e.to_string())?;
+                    if save_spec {
+                        let ron_text = spec.to_ron_pretty().map_err(|e| e.to_string())?;
+                        let sp = full.with_extension("music.ron");
+                        if let Some(parent) = sp.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        fs::write(&sp, ron_text).map_err(|e| e.to_string())?;
+                        Some(sp.display().to_string())
+                    } else {
+                        None
+                    }
+                };
+
+                self.audio
+                    .invalidate_audio(self.world.project_root.as_deref(), rel);
+                if play_preview {
+                    let _ = self.audio.play_sfx_buffer(&rendered.buffer, 0.7);
+                }
+
+                Ok((
+                    json!({
+                        "path": rel,
+                        "saved_path": full.display().to_string(),
+                        "spec_path": spec_path,
+                        "duration": rendered.buffer.duration(),
+                        "bpm": rendered.bpm,
+                        "bars": rendered.bars,
+                        "seamless_loop": rendered.seamless_loop,
+                        "sample_rate": rendered.buffer.sample_rate,
+                        "channels": 2,
+                        "peak": rendered.peak,
+                        "rms": rendered.rms,
+                        "crest_factor": rendered.crest_factor,
+                        "waveform": rendered.buffer.ascii_waveform(56, 9)
+                    }),
+                    None,
+                ))
+            }
+            "generate_art" => {
+                let rel = require_str(args, "path")?;
+                let spec: flopr_art::ArtSpec = serde_json::from_value(args.clone())
+                    .map_err(|e| format!("Invalid art spec: {e}"))?;
+                let save_spec = args
+                    .get("save_spec")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let rendered = flopr_art::render_spec(&spec).map_err(|e| e.to_string())?;
+                let full = self.resolve_project_path(rel)?;
+                rendered.canvas.save_png(&full).map_err(|e| e.to_string())?;
+                if let Some((_, _, renderer)) = gpu {
+                    renderer.invalidate_texture(self.world.project_root.as_deref(), rel);
+                }
+                let spec_path = if save_spec {
+                    let ron_text = spec.to_ron_pretty().map_err(|e| e.to_string())?;
+                    let sp = full.with_extension("art.ron");
+                    if let Some(parent) = sp.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::write(&sp, ron_text).map_err(|e| e.to_string())?;
+                    Some(sp.display().to_string())
+                } else {
+                    None
+                };
+                Ok((
+                    json!({
+                        "path": rel,
+                        "saved_path": full.display().to_string(),
+                        "spec_path": spec_path,
+                        "width": rendered.canvas.width(),
+                        "height": rendered.canvas.height(),
+                        "frame_size": [rendered.frame_width, rendered.frame_height],
+                        "sheet_grid": rendered.sheet_grid,
+                        "frame_count": rendered.frame_count,
+                        "pixel_art": false
+                    }),
+                    None,
+                ))
+            }
             "get_engine_api" => {
                 let api = json!({
                     "spawn_entity_fields": {
@@ -976,7 +1093,7 @@ impl EngineRuntime {
                         "tag": "string",
                         "active": "bool",
                         "persistent": "bool",
-                        "parent": "u64|null",
+                        "parent": "u64|string|null",
                         "position": "[x, y, z]",
                         "rotation_deg": "[rx, ry, rz]",
                         "scale": "[sx, sy, sz]",
@@ -1022,10 +1139,28 @@ impl EngineRuntime {
                     "pixel_sprite": {
                         "tool": "generate_pixel_sprite",
                         "palettes": flopr_pixel::Palette::builtin_names(),
-                        "ops": ["pixel", "rect", "circle", "ellipse", "line", "thick_line", "polygon", "shaded_sphere", "shaded_cylinder", "flood_fill", "mirror_horizontal", "mirror_vertical", "auto_outline", "auto_shadow", "palette_swap"],
-                        "filters": ["mirror_horizontal", "mirror_vertical", "auto_outline", "auto_shadow"],
+                        "ops": ["pixel", "rect", "rounded_rect", "circle", "ellipse", "line", "thick_line", "capsule", "bezier", "polygon", "shaded_sphere", "shaded_ellipse", "shaded_cylinder", "shaded_polygon", "dither_gradient", "noise_texture", "flood_fill", "mirror_horizontal", "mirror_vertical", "auto_outline", "selective_outline", "auto_shadow", "palette_swap", "shift", "layer"],
+                        "filters": ["mirror_horizontal", "mirror_vertical", "auto_outline", "selective_outline", "auto_shadow", "shift"],
                         "preview_scale": "optional integer > 1 for nearest-neighbor preview PNG",
                         "output": { "path": "string", "saved_path": "string", "preview_path": "string|null", "width": "u32", "height": "u32", "frame_size": "[fw, fh]", "sheet_grid": "[cols, rows]", "frame_count": "usize" }
+                    },
+                    "art": {
+                        "tool": "generate_art",
+                        "note": "Non-pixel stylized HD 2D vector/SDF renderer with SSAA, auto-normals, cel/soft-bevel/metallic shading, textures, tinted outlines, layer hierarchy, and keyframe animation. Use pixel_art: false on Sprite2D/UiNode.",
+                        "palettes": flopr_art::ArtPalette::builtin_names(),
+                        "shapes": ["circle", "ellipse", "rounded_box", "capsule", "polygon", "bezier", "star", "ring", "arc", "union", "smooth_union", "subtract", "smooth_subtract", "intersect", "smooth_intersect"],
+                        "shading_modes": ["flat", "soft_bevel", "cel", "metallic"],
+                        "textures": ["none", "grain", "paper", "stone", "wood", "brushed_metal", "halftone"],
+                        "blend_modes": ["normal", "multiply", "screen", "overlay", "add"],
+                        "layer_hierarchy": { "parent": "optional parent layer name", "pivot": "[px, py] default transform pivot" },
+                        "animation": {
+                            "frame_count": "1..=64",
+                            "loop_cycle": "bool",
+                            "easings": ["linear", "ease_in", "ease_out", "ease_in_out", "smooth_step", "bounce", "step"],
+                            "keyframes": [{ "t": "0.0..=1.0", "easing": "ease_in_out", "layer_transforms": "{ layer: { translate, rotate_deg, scale, pivot } }", "layer_opacities": "{ layer: 0.0..=1.0 }", "hide_layers": ["layer"], "show_layers": ["layer"] }]
+                        },
+                        "frame_overrides": ["layer_transforms", "layer_opacities", "hide_layers", "show_layers", "extra_layers"],
+                        "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "width": "u32", "height": "u32", "frame_size": "[fw, fh]", "sheet_grid": "[cols, rows]", "frame_count": "usize", "pixel_art": false }
                     },
                     "sfx": {
                         "tool": "generate_sfx",
@@ -1036,6 +1171,14 @@ impl EngineRuntime {
                         "effects": ["filter", "distortion", "bitcrush", "delay", "reverb", "chorus", "compressor"],
                         "formats": [".wav", ".sfx.ron"],
                         "output": { "path": "string", "saved_path": "string", "saved_paths": "string[]", "spec_path": "string|null", "duration": "f32", "sample_rate": "u32", "channels": 2, "peak": "f32", "rms": "f32", "crest_factor": "f32", "waveform": "string" }
+                    },
+                    "music": {
+                        "tool": "generate_music",
+                        "presets": flopr_music::builtin_presets(),
+                        "instruments": flopr_music::builtin_instruments(),
+                        "scales": ["natural_minor", "major", "harmonic_minor", "dorian", "phrygian", "mixolydian", "pentatonic_major", "pentatonic_minor", "blues"],
+                        "formats": [".wav", ".music.ron"],
+                        "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "duration": "f32", "bpm": "f32", "bars": "u32", "seamless_loop": "bool", "sample_rate": "u32", "channels": 2, "peak": "f32", "rms": "f32", "crest_factor": "f32", "waveform": "string" }
                     },
                     "example_script": "fn on_update(dt) {\n  let spd = get_param_or(\"speed\", 220.0);\n  let vx = 0.0;\n  if is_action_down(\"move_right\") { vx += spd; set_flip_x(false); }\n  if is_action_down(\"move_left\") { vx -= spd; set_flip_x(true); }\n  set_vx(vx);\n  if is_action_just_pressed(\"jump\") && is_grounded() { set_vy(460.0); play_sfx(\"assets/audio/jump.wav\", 0.6); }\n}"
                 });
@@ -1179,6 +1322,30 @@ fn parse_sfx_spec_from_args(args: &Value) -> Result<flopr_sfx::SfxSpec, String> 
     serde_json::from_value(Value::Object(obj)).map_err(|e| format!("Invalid sfx spec: {e}"))
 }
 
+fn parse_music_spec_from_args(args: &Value) -> Result<flopr_music::MusicSpec, String> {
+    let mut obj = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| String::from("Arguments must be a JSON object"))?;
+    if let Some(preset_str) = obj
+        .get("preset")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        let mut preset_obj = serde_json::Map::new();
+        preset_obj.insert(String::from("kind"), Value::String(preset_str));
+        for key in ["bpm", "root", "scale", "bars", "energy"] {
+            if let Some(val) = obj.get(key)
+                && !val.is_null()
+            {
+                preset_obj.insert(String::from(key), val.clone());
+            }
+        }
+        obj.insert(String::from("preset"), Value::Object(preset_obj));
+    }
+    serde_json::from_value(Value::Object(obj)).map_err(|e| format!("Invalid music spec: {e}"))
+}
+
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(|v| v.as_str())
@@ -1305,7 +1472,7 @@ fn parse_ui_anchor(s: &str) -> UiAnchor {
     }
 }
 
-fn apply_entity_patch(data: &mut EntityData, args: &Value) -> Result<(), String> {
+fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) -> Result<(), String> {
     if let Some(name) = args
         .get("new_name")
         .or_else(|| args.get("name"))
@@ -1329,6 +1496,19 @@ fn apply_entity_patch(data: &mut EntityData, args: &Value) -> Result<(), String>
             data.parent = None;
         } else if let Some(pid) = parent_val.as_u64() {
             data.parent = Some(pid);
+        } else if let Some(name) = parent_val.as_str() {
+            if name.is_empty() {
+                data.parent = None;
+            } else {
+                let pid = world
+                    .find_id_by_name(name)
+                    .ok_or_else(|| format!("Parent entity '{name}' not found"))?;
+                data.parent = Some(pid);
+            }
+        } else {
+            return Err(String::from(
+                "Invalid 'parent': expected integer id, entity name string, or null",
+            ));
         }
     }
     if let Some(tr_val) = args.get("transform") {
@@ -2658,7 +2838,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string" },
                     "tag": { "type": "string" },
-                    "parent": { "type": ["integer", "null"] },
+                    "parent": { "type": ["integer", "string", "null"] },
                     "position": { "type": "array", "items": { "type": "number" } },
                     "rotation_deg": { "type": "array", "items": { "type": "number" } },
                     "scale": { "type": "array", "items": { "type": "number" } },
@@ -2679,7 +2859,7 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "spawn_entities",
-            "description": "Batch spawn multiple entities using the same schema as spawn_entity, returning { entities: [{ id, name }], count }.",
+            "description": "Batch spawn multiple entities using the same schema as spawn_entity (parent accepts numeric id or entity name string, including groups created earlier in the same batch), returning { entities: [{ id, name }], count }.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2699,7 +2879,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "new_name": { "type": "string" },
                     "tag": { "type": "string" },
                     "active": { "type": "boolean" },
-                    "parent": { "type": ["integer", "null"] },
+                    "parent": { "type": ["integer", "string", "null"] },
                     "position": { "type": "array", "items": { "type": "number" } },
                     "rotation_deg": { "type": "array", "items": { "type": "number" } },
                     "scale": { "type": "array", "items": { "type": "number" } },
@@ -2871,7 +3051,7 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "generate_pixel_sprite",
-            "description": "Procedurally render a pixel-art sprite or spritesheet to PNG using built-in palettes, color ramps, geometric primitives, symmetry, and filters, returning sheet_grid for Sprite2D.",
+            "description": "Procedurally render a pixel-art sprite or spritesheet to PNG using built-in palettes, color ramps, geometric primitives, dithering, textures, selective outlines, symmetry, and filters, returning sheet_grid for Sprite2D.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2886,10 +3066,35 @@ pub fn mcp_tool_definitions() -> Value {
                     "mirror_horizontal": { "type": "boolean" },
                     "mirror_vertical": { "type": "boolean" },
                     "auto_outline": { "type": "string" },
+                    "selective_outline": { "type": "object" },
                     "auto_shadow": { "type": "object" },
+                    "shift": { "type": "array", "items": { "type": "integer" } },
                     "preview_scale": { "type": "integer" }
                 },
                 "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "generate_art",
+            "description": "Procedurally render stylized non-pixel HD 2D art or spritesheets to PNG using 2D SDFs, smooth-union CSG, auto-normals, cel/soft-bevel/metallic shading, surface textures, tinted outlines, and SSAA.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "ssaa": { "type": "integer" },
+                    "background": { "type": "string" },
+                    "light_dir": { "type": "array", "items": { "type": "number" } },
+                    "palette": { "type": "string", "enum": ["fantasy", "pastel", "hollow", "cyberpunk", "cozy", "cel_anime"] },
+                    "layers": { "type": "array" },
+                    "frames": { "type": "array" },
+                    "animation": { "type": "object" },
+                    "columns": { "type": "integer" },
+                    "post_grain": { "type": "number" },
+                    "save_spec": { "type": "boolean" }
+                },
+                "required": ["path", "layers"]
             }
         }),
         json!({
@@ -2914,6 +3119,38 @@ pub fn mcp_tool_definitions() -> Value {
                     "master_fx": { "type": "array" },
                     "normalize_target": { "type": "number" },
                     "soft_limit": { "type": "boolean" },
+                    "save_spec": { "type": "boolean" },
+                    "play_preview": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "generate_music",
+            "description": "Procedurally compose and synthesize seamless looping stereo game music tracks (genre presets or multi-track step-sequencer patterns and drum grids) to .wav or .music.ron, invalidate audio cache, and return metrics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "preset": { "description": "Genre preset string ('chiptune_action', 'chiptune_adventure', 'dungeon_ambient', 'boss_synth', 'cozy_town', 'sci_fi_exploration', 'lo_fi_menu', 'dark_horror') or preset object" },
+                    "bpm": { "type": "number" },
+                    "root": { "type": "string" },
+                    "scale": { "type": "string" },
+                    "bars": { "type": "integer" },
+                    "energy": { "type": "number" },
+                    "steps_per_beat": { "type": "integer" },
+                    "beats_per_bar": { "type": "integer" },
+                    "swing": { "type": "number" },
+                    "sample_rate": { "type": "integer" },
+                    "seed": { "type": "integer" },
+                    "seamless_loop": { "type": "boolean" },
+                    "tracks": { "type": "array" },
+                    "sections": { "type": "array" },
+                    "arrangement": { "type": "array" },
+                    "reverb": { "type": "object" },
+                    "delay": { "type": "object" },
+                    "master_fx": { "type": "array" },
+                    "normalize_target": { "type": "number" },
                     "save_spec": { "type": "boolean" },
                     "play_preview": { "type": "boolean" }
                 },
@@ -3330,6 +3567,129 @@ mod tests {
     }
 
     #[test]
+    fn generate_music_and_generate_art_create_assets() {
+        let dir = std::env::temp_dir().join("flopr_mcp_music_art_test");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut rt = EngineRuntime::new_headless();
+        let created = rt.execute_tool(
+            "create_project",
+            &json!({ "path": dir.display().to_string(), "name": "AssetTest", "view_mode": "2d" }),
+            None,
+        );
+        assert!(created.ok);
+
+        let wav_music = rt.execute_tool(
+            "generate_music",
+            &json!({
+                "path": "assets/audio/town.wav",
+                "preset": "cozy_town",
+                "bars": 1,
+                "sample_rate": 22050,
+                "save_spec": true
+            }),
+            None,
+        );
+        assert!(wav_music.ok, "{:?}", wav_music.error);
+        assert!(dir.join("assets/audio/town.wav").is_file());
+        assert!(dir.join("assets/audio/town.music.ron").is_file());
+        assert!(wav_music.result["duration"].as_f64().unwrap() > 1.0);
+
+        let ron_music = rt.execute_tool(
+            "generate_music",
+            &json!({
+                "path": "assets/audio/boss.music.ron",
+                "preset": "boss_synth",
+                "bars": 1,
+                "sample_rate": 22050
+            }),
+            None,
+        );
+        assert!(ron_music.ok, "{:?}", ron_music.error);
+        assert!(dir.join("assets/audio/boss.music.ron").is_file());
+        let music_errs = rt.audio.process_commands(
+            rt.world.project_root.as_deref(),
+            vec![flopr_core::AudioCommand::PlayMusic {
+                path: String::from("assets/audio/boss.music.ron"),
+                volume: 0.7,
+                looping: true,
+            }],
+        );
+        assert!(music_errs.is_empty(), "{music_errs:?}");
+
+        let art = rt.execute_tool(
+            "generate_art",
+            &json!({
+                "path": "assets/textures/orb.png",
+                "width": 128,
+                "height": 128,
+                "ssaa": 2,
+                "palette": "fantasy",
+                "layers": [
+                    {
+                        "name": "orb",
+                        "shape": { "shape": "circle", "cx": 64.0, "cy": 64.0, "r": 40.0 },
+                        "fill": { "type": "solid", "color": "emerald" },
+                        "shading": { "mode": "cel", "steps": 3, "bevel_px": 40.0 },
+                        "outline": { "width": 3.0 }
+                    }
+                ],
+                "frames": [
+                    {},
+                    { "layer_transforms": { "orb": { "translate": [0.0, -4.0] } } }
+                ],
+                "save_spec": true
+            }),
+            None,
+        );
+        assert!(art.ok, "{:?}", art.error);
+        assert!(dir.join("assets/textures/orb.png").is_file());
+        assert!(dir.join("assets/textures/orb.art.ron").is_file());
+        assert_eq!(art.result["sheet_grid"], json!([2, 1]));
+        assert_eq!(art.result["pixel_art"], json!(false));
+
+        let anim_art = rt.execute_tool(
+            "generate_art",
+            &json!({
+                "path": "assets/textures/arm_anim.png",
+                "width": 128,
+                "height": 128,
+                "ssaa": 1,
+                "palette": "fantasy",
+                "layers": [
+                    {
+                        "name": "arm",
+                        "pivot": [64.0, 64.0],
+                        "shape": { "shape": "capsule", "ax": 64.0, "ay": 64.0, "bx": 92.0, "by": 64.0, "ra": 8.0 },
+                        "fill": { "type": "solid", "color": "cobalt" }
+                    },
+                    {
+                        "name": "sword",
+                        "parent": "arm",
+                        "shape": { "shape": "circle", "cx": 96.0, "cy": 64.0, "r": 10.0 },
+                        "fill": { "type": "solid", "color": "gold" }
+                    }
+                ],
+                "animation": {
+                    "frame_count": 4,
+                    "loop_cycle": true,
+                    "keyframes": [
+                        { "t": 0.0, "easing": "ease_in_out", "layer_transforms": { "arm": { "rotate_deg": 0.0 } } },
+                        { "t": 0.5, "easing": "ease_in_out", "layer_transforms": { "arm": { "rotate_deg": -60.0 } } }
+                    ]
+                }
+            }),
+            None,
+        );
+        assert!(anim_art.ok, "{:?}", anim_art.error);
+        assert_eq!(anim_art.result["sheet_grid"], json!([4, 1]));
+        assert_eq!(anim_art.result["frame_count"], json!(4));
+        assert!(dir.join("assets/textures/arm_anim.png").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn batch_spawn_update_ui_ref_and_map_globals() {
         let dir = std::env::temp_dir().join("flopr_mcp_batch_test");
         let _ = fs::remove_dir_all(&dir);
@@ -3579,5 +3939,60 @@ mod tests {
         assert!(manifest.contains("flopr_player"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_by_name_in_spawn_and_update() {
+        let mut rt = EngineRuntime::new_headless();
+
+        let batch = rt.execute_tool(
+            "spawn_entities",
+            &json!({
+                "entities": [
+                    { "name": "Rooms", "tag": "group" },
+                    { "name": "Room0", "parent": "Rooms", "sprite": { "size": [32.0, 32.0] } }
+                ]
+            }),
+            None,
+        );
+        assert!(batch.ok, "batch failed: {:?}", batch.error);
+        let rooms_id = batch.result["entities"][0]["id"].as_u64().unwrap();
+        let room0_id = batch.result["entities"][1]["id"].as_u64().unwrap();
+        let room0 = rt.world.get_entity_data(room0_id).unwrap();
+        assert_eq!(room0.parent, Some(rooms_id));
+
+        let extra_group = rt.execute_tool(
+            "spawn_entity",
+            &json!({ "name": "Characters", "tag": "group" }),
+            None,
+        );
+        assert!(extra_group.ok);
+        let chars_id = extra_group.result["id"].as_u64().unwrap();
+
+        let reparent = rt.execute_tool(
+            "update_entity",
+            &json!({ "name": "Room0", "parent": "Characters" }),
+            None,
+        );
+        assert!(reparent.ok, "reparent failed: {:?}", reparent.error);
+        assert_eq!(
+            rt.world.get_entity_data(room0_id).unwrap().parent,
+            Some(chars_id)
+        );
+
+        let unparent = rt.execute_tool(
+            "update_entity",
+            &json!({ "name": "Room0", "parent": null }),
+            None,
+        );
+        assert!(unparent.ok);
+        assert_eq!(rt.world.get_entity_data(room0_id).unwrap().parent, None);
+
+        let missing = rt.execute_tool(
+            "spawn_entity",
+            &json!({ "name": "Orphan", "parent": "DoesNotExist" }),
+            None,
+        );
+        assert!(!missing.ok);
     }
 }

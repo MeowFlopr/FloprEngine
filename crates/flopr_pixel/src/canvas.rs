@@ -1,11 +1,35 @@
 use crate::PixelError;
-use crate::palette::{Rgba, TRANSPARENT};
+use crate::palette::{Palette, Rgba, TRANSPARENT, shift_color_for_outline};
 use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
 pub const MAX_CANVAS_DIM: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DitherPattern {
+    Bayer2x2,
+    #[default]
+    Bayer4x4,
+    Checker,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureStyle {
+    #[default]
+    Stone,
+    Grass,
+    Brick,
+    Wood,
+    Metal,
+    Speckle,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Canvas {
@@ -79,6 +103,31 @@ impl Canvas {
 
     pub fn draw_pixel(&mut self, x: i32, y: i32, color: Rgba) {
         self.set_pixel(x, y, color);
+    }
+
+    pub fn blend_pixel(&mut self, x: i32, y: i32, color: Rgba) {
+        if !self.in_bounds(x, y) || color[3] == 0 {
+            return;
+        }
+        if color[3] == 255 {
+            self.set_pixel(x, y, color);
+            return;
+        }
+        let bg = self.get_pixel(x, y);
+        if bg[3] == 0 {
+            self.set_pixel(x, y, color);
+            return;
+        }
+        let sa = color[3] as f32 / 255.0;
+        let da = (bg[3] as f32 / 255.0) * (1.0 - sa);
+        let oa = sa + da;
+        if oa > 0.0 {
+            let r = ((color[0] as f32 * sa + bg[0] as f32 * da) / oa) as u8;
+            let g = ((color[1] as f32 * sa + bg[1] as f32 * da) / oa) as u8;
+            let b = ((color[2] as f32 * sa + bg[2] as f32 * da) / oa) as u8;
+            let a = (oa * 255.0).clamp(0.0, 255.0) as u8;
+            self.set_pixel(x, y, [r, g, b, a]);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -561,6 +610,505 @@ impl Canvas {
         result
     }
 
+    pub fn shift(&self, dx: i32, dy: i32) -> Self {
+        let mut out = Self {
+            width: self.width,
+            height: self.height,
+            pixels: vec![TRANSPARENT; self.pixels.len()],
+        };
+        for y in 0..self.height as i32 {
+            for x in 0..self.width as i32 {
+                let px = self.get_pixel(x, y);
+                if px[3] > 0 {
+                    out.set_pixel(x + dx, y + dy, px);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn selective_outline(
+        &self,
+        darken: f32,
+        hue_shift_deg: f32,
+        diagonal: bool,
+        palette: Option<&Palette>,
+    ) -> Self {
+        let mut result = self.clone();
+        let ortho = [(0, 1), (0, -1), (1, 0), (-1, 0)];
+        let diag = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
+        for y in 0..self.height as i32 {
+            for x in 0..self.width as i32 {
+                if self.get_pixel(x, y)[3] > 0 {
+                    continue;
+                }
+                let mut sum_r = 0u32;
+                let mut sum_g = 0u32;
+                let mut sum_b = 0u32;
+                let mut count = 0u32;
+                for (dx, dy) in ortho {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    let p = self.get_pixel(nx, ny);
+                    if p[3] > 0 {
+                        sum_r += p[0] as u32;
+                        sum_g += p[1] as u32;
+                        sum_b += p[2] as u32;
+                        count += 1;
+                    }
+                }
+                if count == 0 && diagonal {
+                    for (dx, dy) in diag {
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        let p = self.get_pixel(nx, ny);
+                        if p[3] > 0 {
+                            sum_r += p[0] as u32;
+                            sum_g += p[1] as u32;
+                            sum_b += p[2] as u32;
+                            count += 1;
+                        }
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+                let denom = count.max(1);
+                let avg = [
+                    (sum_r / denom) as u8,
+                    (sum_g / denom) as u8,
+                    (sum_b / denom) as u8,
+                    255,
+                ];
+                let mut out_col = shift_color_for_outline(avg, darken, hue_shift_deg);
+                if let Some(pal) = palette {
+                    out_col = pal.nearest(out_col);
+                }
+                result.set_pixel(x, y, out_col);
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: Rgba,
+        fill: bool,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = radius.max(0).min(w / 2).min(h / 2);
+        if r == 0 {
+            self.draw_rect(x, y, w, h, color, fill);
+            return;
+        }
+        let x0 = x as f32;
+        let y0 = y as f32;
+        let x1 = (x + w - 1) as f32;
+        let y1 = (y + h - 1) as f32;
+        let rf = r as f32;
+
+        let dist_to_rounded = |px: f32, py: f32| -> f32 {
+            let cx = px.clamp(x0 + rf, x1 - rf);
+            let cy = py.clamp(y0 + rf, y1 - rf);
+            let dx = px - cx;
+            let dy = py - cy;
+            (dx * dx + dy * dy).sqrt() - rf
+        };
+
+        for py in y.max(0)..(y + h).min(self.height as i32) {
+            for px in x.max(0)..(x + w).min(self.width as i32) {
+                let d = dist_to_rounded(px as f32, py as f32);
+                if fill {
+                    if d <= 0.35 {
+                        self.set_pixel(px, py, color);
+                    }
+                } else if d <= 0.35 && d > -1.0 {
+                    self.set_pixel(px, py, color);
+                }
+            }
+        }
+    }
+
+    pub fn draw_capsule(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, color: Rgba) {
+        let r = radius.max(0);
+        if r == 0 {
+            self.draw_line(x0, y0, x1, y1, color);
+            return;
+        }
+        let ax = x0 as f32;
+        let ay = y0 as f32;
+        let bx = x1 as f32;
+        let by = y1 as f32;
+        let abx = bx - ax;
+        let aby = by - ay;
+        let len2 = abx * abx + aby * aby;
+        let min_x = (x0.min(x1) - r - 1).max(0);
+        let max_x = (x0.max(x1) + r + 1).min(self.width as i32 - 1);
+        let min_y = (y0.min(y1) - r - 1).max(0);
+        let max_y = (y0.max(y1) + r + 1).min(self.height as i32 - 1);
+        let thresh = r as f32 + 0.35;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let apx = px as f32 - ax;
+                let apy = py as f32 - ay;
+                let t = if len2 > 1e-6 {
+                    ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = ax + abx * t;
+                let cy = ay + aby * t;
+                let dx = px as f32 - cx;
+                let dy = py as f32 - cy;
+                if (dx * dx + dy * dy).sqrt() <= thresh {
+                    self.set_pixel(px, py, color);
+                }
+            }
+        }
+    }
+
+    pub fn draw_bezier(&mut self, points: &[(f32, f32)], thickness: i32, color: Rgba) {
+        if points.len() < 2 {
+            return;
+        }
+        if points.len() == 2 {
+            self.draw_thick_line(
+                points[0].0.round() as i32,
+                points[0].1.round() as i32,
+                points[1].0.round() as i32,
+                points[1].1.round() as i32,
+                thickness,
+                color,
+            );
+            return;
+        }
+        let eval = |t: f32| -> (f32, f32) {
+            if points.len() == 3 {
+                let u = 1.0 - t;
+                let w0 = u * u;
+                let w1 = 2.0 * u * t;
+                let w2 = t * t;
+                (
+                    w0 * points[0].0 + w1 * points[1].0 + w2 * points[2].0,
+                    w0 * points[0].1 + w1 * points[1].1 + w2 * points[2].1,
+                )
+            } else {
+                let u = 1.0 - t;
+                let w0 = u * u * u;
+                let w1 = 3.0 * u * u * t;
+                let w2 = 3.0 * u * t * t;
+                let w3 = t * t * t;
+                (
+                    w0 * points[0].0 + w1 * points[1].0 + w2 * points[2].0 + w3 * points[3].0,
+                    w0 * points[0].1 + w1 * points[1].1 + w2 * points[2].1 + w3 * points[3].1,
+                )
+            }
+        };
+
+        let mut approx_len = 0.0_f32;
+        for w in points.windows(2) {
+            let dx = w[1].0 - w[0].0;
+            let dy = w[1].1 - w[0].1;
+            approx_len += (dx * dx + dy * dy).sqrt();
+        }
+        let steps = ((approx_len * 2.0).ceil() as usize).clamp(12, 512);
+        let mut prev = eval(0.0);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let cur = eval(t);
+            self.draw_thick_line(
+                prev.0.round() as i32,
+                prev.1.round() as i32,
+                cur.0.round() as i32,
+                cur.1.round() as i32,
+                thickness,
+                color,
+            );
+            prev = cur;
+        }
+    }
+
+    pub fn draw_shaded_ellipse(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        rx: i32,
+        ry: i32,
+        ramp: &[Rgba],
+        light_dir: (f32, f32),
+    ) {
+        if ramp.is_empty() || rx <= 0 || ry <= 0 {
+            return;
+        }
+        let (lx, ly, lz) = normalize_light(light_dir);
+        let num_steps = ramp.len();
+        let rx_f = rx as f32;
+        let ry_f = ry as f32;
+        for dy in -ry..=ry {
+            for dx in -rx..=rx {
+                let nx = dx as f32 / rx_f;
+                let ny = dy as f32 / ry_f;
+                let r2 = nx * nx + ny * ny;
+                if r2 <= 1.0 {
+                    let nz = (1.0 - r2).max(0.0).sqrt();
+                    let dot = nx * lx + ny * ly + nz * lz;
+                    let norm_dot = ((dot + 0.2) / 1.2).clamp(0.0, 1.0);
+                    let idx = ((norm_dot * num_steps as f32) as usize).min(num_steps - 1);
+                    self.set_pixel(cx + dx, cy + dy, ramp[idx]);
+                }
+            }
+        }
+    }
+
+    pub fn draw_shaded_polygon(
+        &mut self,
+        points: &[(i32, i32)],
+        ramp: &[Rgba],
+        light_dir: (f32, f32),
+        bevel: f32,
+    ) {
+        if points.len() < 3 || ramp.is_empty() {
+            return;
+        }
+        let (lx, ly, lz) = normalize_light(light_dir);
+        let min_y = points.iter().map(|p| p.1).min().unwrap_or(0).max(0);
+        let max_y = points
+            .iter()
+            .map(|p| p.1)
+            .max()
+            .unwrap_or(0)
+            .min(self.height as i32 - 1);
+        let min_x = points.iter().map(|p| p.0).min().unwrap_or(0) as f32;
+        let max_x = points.iter().map(|p| p.0).max().unwrap_or(0) as f32;
+        let span = ((max_x - min_x).max((max_y - min_y) as f32)).max(1.0);
+        let bevel_dist = (bevel.clamp(0.05, 1.0) * span * 0.4).max(1.5);
+        let num_steps = ramp.len();
+        let n = points.len();
+
+        for y in min_y..=max_y {
+            let mut nodes = Vec::new();
+            for i in 0..n {
+                let p1 = points[i];
+                let p2 = points[(i + 1) % n];
+                if (p1.1 <= y && y < p2.1) || (p2.1 <= y && y < p1.1) {
+                    let xi = p1.0 as f32
+                        + ((y - p1.1) as f32) * ((p2.0 - p1.0) as f32) / ((p2.1 - p1.1) as f32);
+                    nodes.push(xi);
+                }
+            }
+            nodes.sort_by(|a, b| a.total_cmp(b));
+            for pair in nodes.as_chunks::<2>().0 {
+                let x_start = (pair[0].round() as i32).max(0);
+                let x_end = (pair[1].round() as i32).min(self.width as i32 - 1);
+                for x in x_start..=x_end {
+                    let px = x as f32;
+                    let py = y as f32;
+                    let mut best_d2 = f32::MAX;
+                    let mut best_nx = 0.0_f32;
+                    let mut best_ny = 0.0_f32;
+                    for i in 0..n {
+                        let a = points[i];
+                        let b = points[(i + 1) % n];
+                        let ax = a.0 as f32;
+                        let ay = a.1 as f32;
+                        let bx = b.0 as f32;
+                        let by = b.1 as f32;
+                        let abx = bx - ax;
+                        let aby = by - ay;
+                        let len2 = abx * abx + aby * aby;
+                        let t = if len2 > 1e-6 {
+                            (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let cx = ax + abx * t;
+                        let cy = ay + aby * t;
+                        let dx = cx - px;
+                        let dy = cy - py;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            let d = d2.sqrt();
+                            if d > 1e-4 {
+                                best_nx = dx / d;
+                                best_ny = dy / d;
+                            }
+                        }
+                    }
+                    let dist = best_d2.sqrt();
+                    let edge_factor = (1.0 - (dist / bevel_dist).clamp(0.0, 1.0)).powf(0.8);
+                    let nx = best_nx * edge_factor;
+                    let ny = best_ny * edge_factor;
+                    let nz = (1.0 - (nx * nx + ny * ny).min(0.95)).sqrt();
+                    let dot = nx * lx + ny * ly + nz * lz;
+                    let norm_dot = ((dot + 0.15) / 1.15).clamp(0.0, 1.0);
+                    let idx = ((norm_dot * num_steps as f32) as usize).min(num_steps - 1);
+                    self.set_pixel(x, y, ramp[idx]);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_dither_gradient(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ramp: &[Rgba],
+        pattern: DitherPattern,
+        vertical: bool,
+    ) {
+        if w <= 0 || h <= 0 || ramp.is_empty() {
+            return;
+        }
+        let bayer4: [[f32; 4]; 4] = [
+            [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
+            [12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0],
+            [3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0],
+            [15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0],
+        ];
+        let bayer2: [[f32; 2]; 2] = [[0.0 / 4.0, 2.0 / 4.0], [3.0 / 4.0, 1.0 / 4.0]];
+        let steps = ramp.len();
+        let x_end = (x + w).min(self.width as i32);
+        let y_end = (y + h).min(self.height as i32);
+
+        for py in y.max(0)..y_end {
+            for px in x.max(0)..x_end {
+                let u = if vertical {
+                    if h > 1 {
+                        (py - y) as f32 / (h - 1) as f32
+                    } else {
+                        0.0
+                    }
+                } else if w > 1 {
+                    (px - x) as f32 / (w - 1) as f32
+                } else {
+                    0.0
+                };
+                if steps == 1 {
+                    self.set_pixel(px, py, ramp[0]);
+                    continue;
+                }
+                let scaled = u.clamp(0.0, 1.0) * (steps - 1) as f32;
+                let base_idx = (scaled.floor() as usize).min(steps - 1);
+                let frac = scaled - base_idx as f32;
+                let threshold = match pattern {
+                    DitherPattern::Bayer2x2 => {
+                        bayer2[(py.rem_euclid(2)) as usize][(px.rem_euclid(2)) as usize]
+                    }
+                    DitherPattern::Bayer4x4 => {
+                        bayer4[(py.rem_euclid(4)) as usize][(px.rem_euclid(4)) as usize]
+                    }
+                    DitherPattern::Checker => {
+                        if (px + py).rem_euclid(2) == 0 {
+                            0.25
+                        } else {
+                            0.75
+                        }
+                    }
+                    DitherPattern::Horizontal => {
+                        if py.rem_euclid(2) == 0 {
+                            0.25
+                        } else {
+                            0.75
+                        }
+                    }
+                    DitherPattern::Vertical => {
+                        if px.rem_euclid(2) == 0 {
+                            0.25
+                        } else {
+                            0.75
+                        }
+                    }
+                };
+                let idx = if frac > threshold && base_idx + 1 < steps {
+                    base_idx + 1
+                } else {
+                    base_idx
+                };
+                self.set_pixel(px, py, ramp[idx]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_noise_texture(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        ramp: &[Rgba],
+        style: TextureStyle,
+        seed: u64,
+        scale: f32,
+    ) {
+        if w <= 0 || h <= 0 || ramp.is_empty() {
+            return;
+        }
+        let steps = ramp.len();
+        let sc = scale.max(0.25);
+        let x_end = (x + w).min(self.width as i32);
+        let y_end = (y + h).min(self.height as i32);
+
+        for py in y.max(0)..y_end {
+            for px in x.max(0)..x_end {
+                let lx = px - x;
+                let ly = py - y;
+                let v = match style {
+                    TextureStyle::Stone => {
+                        let n1 = value_noise_2d(lx as f32 / (4.0 * sc), ly as f32 / (4.0 * sc), seed);
+                        let n2 = value_noise_2d(lx as f32 / (2.0 * sc), ly as f32 / (2.0 * sc), seed ^ 0x517C);
+                        (n1 * 0.65 + n2 * 0.35).clamp(0.0, 1.0)
+                    }
+                    TextureStyle::Grass => {
+                        let blade = value_noise_2d(lx as f32 / (1.5 * sc), ly as f32 / (4.5 * sc), seed);
+                        let tuft = hash_2d(lx, ly, seed) * 0.25;
+                        (blade * 0.75 + tuft).clamp(0.0, 1.0)
+                    }
+                    TextureStyle::Brick => {
+                        let bh = (4.0 * sc).round().max(3.0) as i32;
+                        let bw = (8.0 * sc).round().max(4.0) as i32;
+                        let row = ly.div_euclid(bh);
+                        let offset = if row.rem_euclid(2) == 1 { bw / 2 } else { 0 };
+                        let bx = (lx + offset).rem_euclid(bw);
+                        let by = ly.rem_euclid(bh);
+                        if bx == 0 || by == 0 {
+                            0.08
+                        } else {
+                            let grain = value_noise_2d(lx as f32 / (2.5 * sc), ly as f32 / (2.5 * sc), seed);
+                            (0.35 + grain * 0.65).clamp(0.0, 1.0)
+                        }
+                    }
+                    TextureStyle::Wood => {
+                        let grain = value_noise_2d(lx as f32 / (8.0 * sc), ly as f32 / (1.5 * sc), seed);
+                        let streak = ((ly as f32 * 0.6 / sc + grain * 2.5).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                        (grain * 0.5 + streak * 0.5).clamp(0.0, 1.0)
+                    }
+                    TextureStyle::Metal => {
+                        let diag = ((lx + ly) as f32 / (6.0 * sc)).sin() * 0.25 + 0.5;
+                        let fine = value_noise_2d(lx as f32 / (1.5 * sc), ly as f32 / (3.0 * sc), seed);
+                        (diag * 0.55 + fine * 0.45).clamp(0.0, 1.0)
+                    }
+                    TextureStyle::Speckle => hash_2d(lx, ly, seed),
+                };
+                let idx = ((v * steps as f32) as usize).min(steps - 1);
+                self.set_pixel(px, py, ramp[idx]);
+            }
+        }
+    }
+
     pub fn upscale_nearest(&self, scale: u32) -> Result<Self, PixelError> {
         if scale <= 1 {
             return Ok(self.clone());
@@ -712,4 +1260,30 @@ fn normalize_light(light_dir: (f32, f32)) -> (f32, f32, f32) {
     } else {
         (lx / len, ly / len, lz / len)
     }
+}
+
+fn hash_2d(x: i32, y: i32, seed: u64) -> f32 {
+    let mut z = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as u32) as f32 / ((1u32 << 24) as f32)
+}
+
+fn value_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let a = hash_2d(ix, iy, seed);
+    let b = hash_2d(ix + 1, iy, seed);
+    let c = hash_2d(ix, iy + 1, seed);
+    let d = hash_2d(ix + 1, iy + 1, seed);
+    let top = a + (b - a) * ux;
+    let bot = c + (d - c) * ux;
+    top + (bot - top) * uy
 }

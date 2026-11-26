@@ -391,6 +391,9 @@ impl AudioEngine {
         pack: Option<&AssetPack>,
         rel: &str,
     ) -> Result<Arc<[u8]>, String> {
+        if is_music_ron(rel) {
+            return self.load_music_ron_bytes(project_root, pack, rel);
+        }
         if let Some(p) = pack
             && let Some(bytes) = p.read_bytes(rel)
         {
@@ -410,6 +413,37 @@ impl AudioEngine {
             .map_err(|e| format!("Failed to read audio {}: {e}", full.display()))?;
         let arc: Arc<[u8]> = Arc::from(raw);
         self.sfx_cache.insert(full, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    fn load_music_ron_bytes(
+        &mut self,
+        project_root: Option<&Path>,
+        pack: Option<&AssetPack>,
+        rel: &str,
+    ) -> Result<Arc<[u8]>, String> {
+        let pack_bytes = pack.and_then(|p| p.read_bytes(rel));
+        let key = if pack_bytes.is_some() {
+            PathBuf::from(format!("pack://{rel}"))
+        } else {
+            resolve_audio_path(project_root, rel)
+        };
+        if let Some(cached) = self.sfx_cache.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+        let text = if let Some(bytes) = pack_bytes {
+            String::from_utf8(bytes.to_vec())
+                .map_err(|e| format!("Invalid UTF-8 in {rel}: {e}"))?
+        } else {
+            fs::read_to_string(&key)
+                .map_err(|e| format!("Failed to read music spec {}: {e}", key.display()))?
+        };
+        let spec = flopr_music::MusicSpec::from_ron(&text)
+            .map_err(|e| format!("Failed to parse music spec {rel}: {e}"))?;
+        let rendered = flopr_music::render_spec(&spec)
+            .map_err(|e| format!("Failed to synthesize music {rel}: {e}"))?;
+        let arc: Arc<[u8]> = Arc::from(rendered.buffer.to_wav_bytes());
+        self.sfx_cache.insert(key, Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -897,6 +931,10 @@ fn is_sfx_ron(rel: &str) -> bool {
     rel.to_ascii_lowercase().ends_with(".sfx.ron")
 }
 
+fn is_music_ron(rel: &str) -> bool {
+    rel.to_ascii_lowercase().ends_with(".music.ron")
+}
+
 fn resolve_audio_path(project_root: Option<&Path>, rel: &str) -> PathBuf {
     let p = PathBuf::from(rel);
     if p.is_absolute() {
@@ -1153,6 +1191,39 @@ mod tests {
                 .play_pcm(&interleaved, rendered.buffer.sample_rate, 2, 0.7)
                 .is_ok()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn music_ron_loads_caches_and_invalidates() {
+        let dir = std::env::temp_dir().join("flopr_audio_music_ron_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut spec =
+            flopr_music::MusicSpec::from_preset(flopr_music::MusicPresetKind::LoFiMenu, 77);
+        if let Some(p) = &mut spec.preset {
+            p.bars = Some(1);
+        }
+        let rel = "theme.music.ron";
+        let full = dir.join(rel);
+        fs::write(&full, spec.to_ron_pretty().unwrap()).unwrap();
+
+        let mut engine = AudioEngine::new_silent();
+        let errs = engine.process_commands(
+            Some(&dir),
+            vec![AudioCommand::PlayMusic {
+                path: String::from(rel),
+                volume: 0.7,
+                looping: true,
+            }],
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(engine.sfx_cache.contains_key(&full));
+
+        engine.invalidate_audio(Some(&dir), rel);
+        assert!(!engine.sfx_cache.contains_key(&full));
 
         let _ = fs::remove_dir_all(&dir);
     }

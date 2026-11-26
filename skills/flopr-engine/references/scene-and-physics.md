@@ -3,45 +3,56 @@
 ## Camera and Coordinates
 
 - World space is Y-up with origin `[0.0, 0.0]` at the center of the initial camera view.
-- Use `Camera` with `mode: "ortho2d"`, `zoom: 1.0`, `active: true`, and optional `virtual_height` for resolution-independent scaling.
+- Use `Camera` with `mode: "ortho2d"`, `zoom: 1.0`, and `active: true`.
+- Set `virtual_height` (e.g. `360.0`) on `Camera` for resolution-independent 2D scaling across window sizes.
 - Set `follow_target` to the player entity name, `follow_smooth` (default `8.0`), `bounds_min` / `bounds_max` to clamp camera movement, and `clear_color` for the backdrop.
 
-## Sprites, Pixel Art, Lighting, and Animation
+## Sprites, Pixel Art, Layers, and Animation
 
-- Use `generate_pixel_sprite` to create procedural PNGs and spritesheets with built-in palettes (`edg32`, `pico8`, `db16`, `sweetie16`, `db32`, `gameboy`), `ramps`, `ops`, `frames`, `auto_outline`, and `preview_scale`.
-- `layer: i32` draws low to high. Put backgrounds on negative layers, gameplay on `0..10`, foreground on higher layers. Enable `y_sort: true` for top-down depth sorting by Y.
-- Set `pixel_art: true` for crisp nearest-neighbor filtering, `sheet_grid: [cols, rows]` with 0-based `frame`, optional `nine_slice`, `clip_rect`, and custom WGSL `shader` + `shader_params`.
-- `SpriteAnimation` supports `clips: { name: { start_frame, end_frame, fps, looping } }` and `current_clip`. `AnimationPlayer` supports keyframe tracks, events, and crossfade blending (`crossfade_anim_player`).
-- Use `set_scene_settings` to configure `light2d_ambient` and `post_process` (bloom, vignette, chromatic aberration, tint), and attach `PointLight2D` components to entities.
+- Use `generate_pixel_sprite` to create procedural PNGs and spritesheets with built-in palettes (`edg32`, `pico8`, `db16`, `sweetie16`, `db32`, `gameboy`), `ramps`, `ops`, `frames`, `auto_outline`, and `preview_scale` (for crisp upscaled inspection via `read_file`).
+- `layer: i32` draws low to high. Put backgrounds on negative layers, gameplay on `0..10`, foreground on higher layers.
+- Set `pixel_art: true` for crisp nearest-neighbor filtering and `sheet_grid: [cols, rows]` with 0-based `frame`.
+- `Sprite2D` also supports `y_sort: true` (top-down depth sorting by Y), `nine_slice: [l, t, r, b]`, `clip_rect: [x, y, w, h]`, and custom WGSL `shader` + `shader_params: [x, y, z, w]`.
+- `SpriteAnimation` supports `clips: { name: { start_frame, end_frame, fps, looping } }` and `current_clip` (falls back to `start_frame..=end_frame` if `clips` is empty).
+- `AnimationPlayer` (`anim_player`) drives keyframe timelines (`Position`, `RotationZ`, `Scale`, `SpriteColor`, `SpriteFrame`, `LightIntensity`) with clip events and `crossfade_anim_player`.
 - Use `blend_mode: "additive"` on sprites or particles for glow, fire, and magic effects, and `parallax_factor` below `[1.0, 1.0]` for parallax backgrounds.
+- `ParticleEmitter2D` supports continuous `rate` or `one_shot` bursts triggered from script via `emit_particles` or `emit_particles_on`.
+
+## 2D Lighting and Post-Processing
+
+- Configure scene-wide `light2d_ambient: [r, g, b, a]` (or `null` to disable) and `post_process` (`bloom_intensity`, `bloom_threshold`, `vignette`, `chromatic_aberration`, `tint`) via `set_scene_settings`.
+- Attach `light2d` (`PointLight2D`: `color`, `intensity`, `radius`, `enabled`) to entities; update dynamically from Rhai via `set_light`, `set_light_enabled`, and `set_entity_light`.
 
 ## 2D Physics
 
-- Shapes: `box` (`half_extents: [hw, hh]`, rotated OBB supported) and `circle` (`radius`).
+- Shapes: `box` (`half_extents: [hw, hh]`) and `circle` (`radius`). Box colliders are axis-aligned (AABB, not rotated).
 - Top-down characters: place `collider2d.offset` at the character's feet (for example `[0.0, -sprite_h * 0.25]` with smaller `half_extents`) so heads/torsos can overlap upper walls naturally without getting snagged.
-- Flags: `is_static: true` for walls and floors, `is_trigger: true` for pickups and zones, `is_one_way: true` for jump-through platforms, `ccd: true` for per-body continuous collision detection on fast bullets or high-speed bodies.
-- RigidBody2D supports `gravity_scale`, `drag`, `max_speed`, `mass`, and `friction`; `restitution` is honored on both dynamic and static colliders.
+- Flags: `is_static: true` for walls and floors, `is_trigger: true` for pickups and zones (fires trigger callbacks without physical push), `is_one_way: true` for jump-through platforms, `ccd: true` for fast bullets or high-speed bodies.
 - Filtering: use bitmasks `layer` and `mask` to control which groups collide.
-- Platformer setup: `gravity_scale: 1.0`; check `is_grounded()` before jumping. Moving platforms automatically carry bodies resting on top.
+- Platformer setup: `gravity_scale: 1.0`; check `is_grounded()` before jumping.
 - Top-down setup: `gravity_scale: 0.0`; keep `drag: 0.0` if script overwrites `set_velocity` each frame.
 
 ## TileMap2D
 
-- Use `set_tiles` to paint tiles as `[col, row, tile_id]`.
+- Use `set_tiles` to paint tiles as `tiles: [[col, row, tile_id]]`, `fill_rect: { x0, y0, x1, y1, tile }`, or `clear`.
 - When `solid: true` and `solid_tiles` is empty, every placed tile is solid. Populate `solid_tiles` to mix decorative and solid tiles in one map.
-- `find_path` / `find_path_by_id` run A* grid pathfinding honoring `is_tile_solid`, and `raycast` uses fast DDA traversal across tilemaps.
+- Built-in A* grid pathfinding is available via `find_path(tilemap_name, sx, sy, gx, gy, allow_diagonal)`.
 
 ## Batch Scene Building, Prefabs, and Hierarchy
 
 - Use `spawn_entities` and `update_entities` to create or modify multiple entities in one MCP call.
-- Set `parent` to attach child entities (weapons, hitboxes, visual attachments, UI children) or organize groups (`tag: "group"`).
-- `save_prefab` saves the root entity and its children. `spawn_prefab` instantiates the full hierarchy at `(x, y)` with optional `name` and parameter overrides.
+- Organize scenes with logical folder groups (`tag: "group"`, `active: true`, `position: [0.0, 0.0, 0.0]`, e.g., `Systems`, `Rooms`/`World`, `Characters`, `Props`, `Projectiles`, `UI`) instead of leaving dozens of entities flat at the root.
+- Set `parent` to attach child entities (weapons, hitboxes, visual attachments, UI children) or place entities inside folders. `parent` in `spawn_entity`, `spawn_entities`, `update_entity`, and `update_entities` accepts a numeric ID, an entity name string (including group entities created earlier in the same `spawn_entities` batch), or `null` to unparent.
+- Parenting screen-anchored `ui` entities under a non-UI `tag: "group"` folder keeps their HUD/UI anchor layout unchanged.
+- Set `persistent: true` to survive `load_scene(...)` transitions.
+- `save_prefab` saves the root entity and its children. `spawn_prefab` instantiates the full hierarchy at `(x, y)`.
 
 ## UI Layout
 
-- `create_project` defaults `ui_reference_size` to `[1280.0, 720.0]` for consistent HUD scaling across window sizes and mobile screens.
+- `create_project` defaults `ui_reference_size` to `[1280.0, 720.0]` for consistent HUD scaling across window sizes.
 - Position UI with `anchor` (`top_left`, `center`, `bottom_right`, etc.), `offset`, and `size`.
-- `Label` supports `align` (`"left"`, `"center"`, `"right"`), `wrap: true`, `visible_chars` (typewriter effect), and `[color=...]` rich-text tags.
-- `HBox`, `VBox`, `GridContainer`, `ScrollContainer`, and `Margin` handle responsive containers, while `Slider`, `Toggle`, `TextInput`, and textured/nine-slice `Button` provide interactive controls with keyboard/gamepad focus navigation.
-- Fade any `UiElement` using `set_ui_alpha` or `tween_entity(id, "alpha", target, duration, easing)`.
+- `Label` supports rich text tags (`[color=#RRGGBB]...[/color]` or named colors like `red`, `gold`, `cyan`), `align` (`"left"`, `"center"`, `"right"`), `wrap: true` (wraps to `size[0]`), and `visible_chars` (UTF-8 char count for typewriter text).
+- Use `HBox`, `VBox`, `Margin`, `ScrollContainer`, and `GridContainer` parent entities to lay out child UI elements cleanly with `spacing` and `padding`.
+- `Button` supports `texture` and `nine_slice` (also supported on `Image`) and fires its `event` string (`on_event` or `is_ui_button_clicked`). Interactive widgets `Slider`, `Toggle`, and `TextInput` work with `get_ui_value` / `set_ui_value` and `get_focused_ui` / `set_focused_ui`.
+- Fade any `UiElement` (`Panel`, `Label`, `Image`, `Button`, `ProgressBar`, containers) using `set_ui_alpha` or `tween_entity(id, "alpha", target, duration, easing)`.
 - Custom TTF/OTF fonts are supported via `font` on labels/buttons or `default_font` in `project.ron`.

@@ -2,10 +2,16 @@ pub mod canvas;
 pub mod palette;
 pub mod spec;
 
-pub use canvas::{Canvas, MAX_CANVAS_DIM, pack_spritesheet, save_spritesheet};
-pub use palette::{Palette, Rgba, TRANSPARENT, create_ramp, hex_to_rgba, parse_color, rgba_to_hex};
+pub use canvas::{
+    Canvas, DitherPattern, MAX_CANVAS_DIM, TextureStyle, pack_spritesheet, save_spritesheet,
+};
+pub use palette::{
+    Palette, Rgba, TRANSPARENT, create_ramp, hex_to_rgba, parse_color, rgba_to_hex,
+    shift_color_for_outline,
+};
 pub use spec::{
-    DrawOp, FrameSpec, RampInput, RampSpec, RenderedSprite, ShadowSpec, SpriteSpec, render_spec,
+    DrawOp, FrameSpec, RampInput, RampSpec, RenderedSprite, SelectiveOutlineSpec, ShadowSpec,
+    SpriteSpec, render_spec,
 };
 
 use thiserror::Error;
@@ -41,19 +47,111 @@ mod tests {
 
     #[test]
     fn builtin_palettes_and_hue_shifted_ramps() {
-        for name in ["pico8", "db16", "sweetie16", "db32", "edg32"] {
+        for name in ["pico8", "db16", "sweetie16", "db32", "edg32", "gameboy"] {
             let pal = Palette::load(name).unwrap();
             assert!(!pal.colors().is_empty());
         }
         let edg = Palette::load("edg32").unwrap();
         assert_eq!(edg.colors().len(), 32);
-        assert!(edg.get("obsidian").is_some());
+        assert_eq!(edg.get("obsidian"), Some([0x18, 0x14, 0x25, 255]));
+        assert_eq!(edg.get("brick"), Some([0xbe, 0x4a, 0x2f, 255]));
+        assert_eq!(edg.get("deep_black"), Some([0x18, 0x14, 0x25, 255]));
+        assert_eq!(edg.get("sky"), Some([0x2c, 0xe8, 0xf5, 255]));
+
+        let nearest_red = edg.nearest([220, 40, 50, 255]);
+        assert_ne!(nearest_red, [0xff, 0xff, 0xff, 255]);
 
         let ramp = create_ramp([56, 183, 100, 255], 5, 0.5, 0.4, 15.0);
         assert_eq!(ramp.len(), 5);
         assert_ne!(ramp[0], ramp[4]);
         let lum = |c: Rgba| c[0] as u32 + c[1] as u32 + c[2] as u32;
         assert!(lum(ramp[0]) < lum(ramp[4]));
+    }
+
+    #[test]
+    fn upgraded_ops_selout_dither_noise_and_layers() {
+        let spec = SpriteSpec {
+            width: 32,
+            height: 32,
+            palette: Some(String::from("edg32")),
+            ramps: HashMap::new(),
+            ops: vec![
+                DrawOp::DitherGradient {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 16,
+                    ramp: RampInput::Colors(vec![
+                        String::from("cobalt"),
+                        String::from("azure"),
+                        String::from("cyan"),
+                    ]),
+                    pattern: DitherPattern::Bayer4x4,
+                    vertical: true,
+                },
+                DrawOp::NoiseTexture {
+                    x: 16,
+                    y: 0,
+                    w: 16,
+                    h: 16,
+                    ramp: RampInput::Colors(vec![
+                        String::from("dark_plum"),
+                        String::from("slate"),
+                        String::from("silver"),
+                    ]),
+                    style: TextureStyle::Stone,
+                    seed: 42,
+                    scale: 1.0,
+                },
+                DrawOp::ShadedPolygon {
+                    points: vec![[8, 18], [24, 18], [20, 29], [12, 29]],
+                    ramp: RampInput::Colors(vec![
+                        String::from("crimson"),
+                        String::from("ruby"),
+                        String::from("orange"),
+                        String::from("yellow"),
+                    ]),
+                    light_dir: [-0.6, -0.6],
+                    bevel: 0.6,
+                },
+                DrawOp::Layer {
+                    ops: vec![DrawOp::Capsule {
+                        x0: 10,
+                        y0: 22,
+                        x1: 22,
+                        y1: 22,
+                        radius: 2,
+                        color: String::from("lime"),
+                    }],
+                    offset: [0, -1],
+                    blend_alpha: true,
+                    auto_outline: None,
+                    selective_outline: Some(SelectiveOutlineSpec::default()),
+                },
+            ],
+            frames: vec![
+                FrameSpec {
+                    base_shift: Some([0, 0]),
+                    ..Default::default()
+                },
+                FrameSpec {
+                    base_shift: Some([0, -1]),
+                    ..Default::default()
+                },
+            ],
+            columns: Some(2),
+            mirror_horizontal: None,
+            mirror_vertical: None,
+            auto_outline: None,
+            selective_outline: None,
+            auto_shadow: None,
+            shift: None,
+        };
+        let rendered = render_spec(&spec).unwrap();
+        assert_eq!(rendered.sheet_grid, [2, 1]);
+        assert_eq!(rendered.canvas.width(), 64);
+        assert_eq!(rendered.canvas.height(), 32);
+        assert_ne!(rendered.canvas.get_pixel(16, 21), TRANSPARENT);
     }
 
     #[test]
@@ -182,7 +280,9 @@ mod tests {
             mirror_horizontal: None,
             mirror_vertical: None,
             auto_outline: Some(String::from("obsidian")),
+            selective_outline: None,
             auto_shadow: None,
+            shift: None,
         };
         let rendered = render_spec(&spec).unwrap();
         assert_eq!(rendered.sheet_grid, [2, 1]);
