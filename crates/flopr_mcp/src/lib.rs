@@ -849,6 +849,126 @@ impl EngineRuntime {
                     None,
                 ))
             }
+            "generate_sfx" => {
+                let rel = require_str(args, "path")?;
+                let spec = parse_sfx_spec_from_args(args)?;
+                let variations = args
+                    .get("variations")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 16) as usize;
+                let save_spec = args
+                    .get("save_spec")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let play_preview = args
+                    .get("play_preview")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let full = self.resolve_project_path(rel)?;
+
+                if rel.to_ascii_lowercase().ends_with(".sfx.ron") {
+                    let rendered = flopr_sfx::render_spec(&spec).map_err(|e| e.to_string())?;
+                    let ron_text = spec.to_ron_pretty().map_err(|e| e.to_string())?;
+                    if let Some(parent) = full.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::write(&full, ron_text).map_err(|e| e.to_string())?;
+                    self.audio
+                        .invalidate_audio(self.world.project_root.as_deref(), rel);
+                    if play_preview {
+                        let _ = self.audio.play_sfx_buffer(&rendered.buffer, 0.8);
+                    }
+                    let full_str = full.display().to_string();
+                    Ok((
+                        json!({
+                            "path": rel,
+                            "saved_path": full_str,
+                            "saved_paths": [full_str],
+                            "spec_path": full_str,
+                            "duration": rendered.buffer.duration(),
+                            "sample_rate": rendered.buffer.sample_rate,
+                            "channels": 2,
+                            "peak": rendered.peak,
+                            "rms": rendered.rms,
+                            "crest_factor": rendered.crest_factor,
+                            "waveform": rendered.buffer.ascii_waveform(56, 9)
+                        }),
+                        None,
+                    ))
+                } else {
+                    let mut saved_paths = Vec::new();
+                    let first = if variations > 1 {
+                        let rendered_list = flopr_sfx::render_variations(&spec, variations)
+                            .map_err(|e| e.to_string())?;
+                        let p = Path::new(rel);
+                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("sfx");
+                        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("wav");
+                        for (i, r) in rendered_list.iter().enumerate() {
+                            let rel_i = match p.parent() {
+                                Some(parent) if !parent.as_os_str().is_empty() => format!(
+                                    "{}/{}_{}.{}",
+                                    parent.display().to_string().replace('\\', "/"),
+                                    stem,
+                                    i + 1,
+                                    ext
+                                ),
+                                _ => format!("{}_{}.{}", stem, i + 1, ext),
+                            };
+                            let full_i = self.resolve_project_path(&rel_i)?;
+                            r.buffer.save_wav(&full_i).map_err(|e| e.to_string())?;
+                            self.audio
+                                .invalidate_audio(self.world.project_root.as_deref(), &rel_i);
+                            saved_paths.push(full_i.display().to_string());
+                        }
+                        rendered_list.into_iter().next().unwrap()
+                    } else {
+                        let rendered = flopr_sfx::render_spec(&spec).map_err(|e| e.to_string())?;
+                        rendered.buffer.save_wav(&full).map_err(|e| e.to_string())?;
+                        self.audio
+                            .invalidate_audio(self.world.project_root.as_deref(), rel);
+                        saved_paths.push(full.display().to_string());
+                        rendered
+                    };
+
+                    let spec_path = if save_spec {
+                        let ron_text = spec.to_ron_pretty().map_err(|e| e.to_string())?;
+                        let sp = full.with_extension("sfx.ron");
+                        if let Some(parent) = sp.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        fs::write(&sp, ron_text).map_err(|e| e.to_string())?;
+                        Some(sp.display().to_string())
+                    } else {
+                        None
+                    };
+
+                    if play_preview {
+                        let _ = self.audio.play_sfx_buffer(&first.buffer, 0.8);
+                    }
+
+                    Ok((
+                        json!({
+                            "path": rel,
+                            "saved_path": saved_paths[0],
+                            "saved_paths": saved_paths,
+                            "spec_path": spec_path,
+                            "duration": first.buffer.duration(),
+                            "sample_rate": first.buffer.sample_rate,
+                            "channels": 2,
+                            "peak": first.peak,
+                            "rms": first.rms,
+                            "crest_factor": first.crest_factor,
+                            "waveform": first.buffer.ascii_waveform(56, 9)
+                        }),
+                        None,
+                    ))
+                }
+            }
             "get_engine_api" => {
                 let api = json!({
                     "spawn_entity_fields": {
@@ -906,6 +1026,16 @@ impl EngineRuntime {
                         "filters": ["mirror_horizontal", "mirror_vertical", "auto_outline", "auto_shadow"],
                         "preview_scale": "optional integer > 1 for nearest-neighbor preview PNG",
                         "output": { "path": "string", "saved_path": "string", "preview_path": "string|null", "width": "u32", "height": "u32", "frame_size": "[fw, fh]", "sheet_grid": "[cols, rows]", "frame_count": "usize" }
+                    },
+                    "sfx": {
+                        "tool": "generate_sfx",
+                        "presets": flopr_sfx::builtin_presets(),
+                        "styles": ["modern", "retro"],
+                        "surfaces": ["grass", "stone", "metal", "wood", "dirt", "snow"],
+                        "sources": ["osc", "noise", "fm", "modal", "pluck", "arpeggio"],
+                        "effects": ["filter", "distortion", "bitcrush", "delay", "reverb", "chorus", "compressor"],
+                        "formats": [".wav", ".sfx.ron"],
+                        "output": { "path": "string", "saved_path": "string", "saved_paths": "string[]", "spec_path": "string|null", "duration": "f32", "sample_rate": "u32", "channels": 2, "peak": "f32", "rms": "f32", "crest_factor": "f32", "waveform": "string" }
                     },
                     "example_script": "fn on_update(dt) {\n  let spd = get_param_or(\"speed\", 220.0);\n  let vx = 0.0;\n  if is_action_down(\"move_right\") { vx += spd; set_flip_x(false); }\n  if is_action_down(\"move_left\") { vx -= spd; set_flip_x(true); }\n  set_vx(vx);\n  if is_action_just_pressed(\"jump\") && is_grounded() { set_vy(460.0); play_sfx(\"assets/audio/jump.wav\", 0.6); }\n}"
                 });
@@ -1020,6 +1150,33 @@ fn script_map_to_json(map: &BTreeMap<String, ScriptValue>) -> Value {
         obj.insert(k.clone(), script_value_to_json(v));
     }
     Value::Object(obj)
+}
+
+fn parse_sfx_spec_from_args(args: &Value) -> Result<flopr_sfx::SfxSpec, String> {
+    let mut obj = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| String::from("Arguments must be a JSON object"))?;
+    if let Some(preset_str) = obj.get("preset").and_then(|v| v.as_str()).map(str::to_string) {
+        let mut preset_obj = serde_json::Map::new();
+        preset_obj.insert(String::from("kind"), Value::String(preset_str));
+        for key in [
+            "style",
+            "duration",
+            "pitch_hz",
+            "intensity",
+            "metallic",
+            "surface",
+        ] {
+            if let Some(val) = obj.get(key)
+                && !val.is_null()
+            {
+                preset_obj.insert(String::from(key), val.clone());
+            }
+        }
+        obj.insert(String::from("preset"), Value::Object(preset_obj));
+    }
+    serde_json::from_value(Value::Object(obj)).map_err(|e| format!("Invalid sfx spec: {e}"))
 }
 
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -2736,6 +2893,34 @@ pub fn mcp_tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "generate_sfx",
+            "description": "Procedurally synthesize stereo game sound effects (presets or multi-layer DSP/Modal/FM/Karplus-Strong recipes) to .wav or .sfx.ron, invalidate audio cache, and return audio metrics and ASCII waveform.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "preset": { "description": "Preset name string (e.g. 'laser', 'explosion', 'coin', 'hit', 'footstep', 'sword', 'magic') or preset object" },
+                    "style": { "type": "string", "enum": ["modern", "retro"] },
+                    "surface": { "type": "string", "enum": ["grass", "stone", "metal", "wood", "dirt", "snow"] },
+                    "duration": { "type": "number" },
+                    "pitch_hz": { "type": "number" },
+                    "intensity": { "type": "number" },
+                    "metallic": { "type": "boolean" },
+                    "sample_rate": { "type": "integer" },
+                    "seed": { "type": "integer" },
+                    "variation": { "type": "number" },
+                    "variations": { "type": "integer" },
+                    "layers": { "type": "array" },
+                    "master_fx": { "type": "array" },
+                    "normalize_target": { "type": "number" },
+                    "soft_limit": { "type": "boolean" },
+                    "save_spec": { "type": "boolean" },
+                    "play_preview": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
             "name": "set_scene_settings",
             "description": "Configure scene-wide 2D ambient lighting, post-processing effects (bloom, vignette, chromatic aberration, tint), and 3D ambient/directional light.",
             "inputSchema": {
@@ -3070,6 +3255,76 @@ mod tests {
         let pimg = flopr_pixel::Canvas::from_png(ppath).unwrap();
         assert_eq!(pimg.width(), 32);
         assert_eq!(pimg.height(), 32);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_sfx_creates_wav_ron_and_variations() {
+        let dir = std::env::temp_dir().join("flopr_mcp_sfx_test");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut rt = EngineRuntime::new_headless();
+        let created = rt.execute_tool(
+            "create_project",
+            &json!({ "path": dir.display().to_string(), "name": "SfxTest", "view_mode": "2d" }),
+            None,
+        );
+        assert!(created.ok);
+
+        let laser = rt.execute_tool(
+            "generate_sfx",
+            &json!({
+                "path": "assets/audio/laser.wav",
+                "preset": "laser",
+                "style": "modern",
+                "save_spec": true
+            }),
+            None,
+        );
+        assert!(laser.ok, "{:?}", laser.error);
+        assert!(dir.join("assets/audio/laser.wav").is_file());
+        assert!(dir.join("assets/audio/laser.sfx.ron").is_file());
+        assert!(laser.result["duration"].as_f64().unwrap() > 0.05);
+
+        let ron_res = rt.execute_tool(
+            "generate_sfx",
+            &json!({
+                "path": "assets/audio/step.sfx.ron",
+                "preset": "footstep",
+                "surface": "metal",
+                "variation": 0.25
+            }),
+            None,
+        );
+        assert!(ron_res.ok, "{:?}", ron_res.error);
+        assert!(dir.join("assets/audio/step.sfx.ron").is_file());
+
+        let errs = rt.audio.process_commands(
+            rt.world.project_root.as_deref(),
+            vec![flopr_core::AudioCommand::PlaySfx {
+                path: String::from("assets/audio/step.sfx.ron"),
+                volume: 0.8,
+                pitch: 1.0,
+            }],
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let vars = rt.execute_tool(
+            "generate_sfx",
+            &json!({
+                "path": "assets/audio/hit.wav",
+                "preset": "hit",
+                "variations": 3,
+                "variation": 0.25
+            }),
+            None,
+        );
+        assert!(vars.ok, "{:?}", vars.error);
+        assert_eq!(vars.result["saved_paths"].as_array().unwrap().len(), 3);
+        assert!(dir.join("assets/audio/hit_1.wav").is_file());
+        assert!(dir.join("assets/audio/hit_2.wav").is_file());
+        assert!(dir.join("assets/audio/hit_3.wav").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

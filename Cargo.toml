@@ -5,6 +5,7 @@ members = [
     "crates/flopr_script",
     "crates/flopr_render",
     "crates/flopr_audio",
+    "crates/flopr_sfx",
     "crates/flopr_pixel",
     "crates/flopr_mcp",
     "crates/flopr_editor",
@@ -13,7 +14,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 
 [workspace.dependencies]

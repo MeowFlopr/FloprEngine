@@ -523,6 +523,33 @@ impl EditorApp {
                                 }
                             }
                         }
+                        "ron" if rel.to_ascii_lowercase().ends_with(".sfx.ron") => {
+                            let resp = ui
+                                .button(&name)
+                                .on_hover_text("Click to preview, double-click or right-click to edit in SFX Studio");
+                            if resp.clicked() {
+                                let errs = self.runtime.audio.process_commands(
+                                    self.runtime.world.project_root.as_deref(),
+                                    vec![AudioCommand::PlaySfx {
+                                        path: rel.clone(),
+                                        volume: 0.8,
+                                        pitch: 1.0,
+                                    }],
+                                );
+                                for e in errs {
+                                    self.runtime.world.log(LogLevel::Warn, "audio", e);
+                                }
+                            }
+                            if resp.double_clicked() {
+                                self.open_sfx_in_editor(&rel);
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Open in SFX Studio").clicked() {
+                                    self.open_sfx_in_editor(&rel);
+                                    ui.close();
+                                }
+                            });
+                        }
                         _ => {
                             ui.label(RichText::new(name).small().color(MUTED))
                                 .on_hover_text(&rel);

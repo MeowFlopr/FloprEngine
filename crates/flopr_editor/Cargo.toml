@@ -13,6 +13,7 @@ flopr_mcp = { path = "../flopr_mcp" }
 flopr_pixel = { path = "../flopr_pixel" }
 flopr_render = { path = "../flopr_render" }
 flopr_script = { path = "../flopr_script" }
+flopr_sfx = { path = "../flopr_sfx" }
 image.workspace = true
 pollster.workspace = true
 rfd = "0.14"

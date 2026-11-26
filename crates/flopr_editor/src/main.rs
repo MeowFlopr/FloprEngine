@@ -11,6 +11,7 @@ mod profiler;
 mod project_files;
 mod script_editor;
 mod settings_ui;
+mod sfx_editor;
 mod sprite_editor;
 mod templates;
 mod undo;
@@ -308,6 +309,7 @@ pub(crate) struct EditorApp {
     export_state: ExportModalState,
     pub(crate) egui_textures: HashMap<PathBuf, egui::TextureHandle>,
     pub(crate) sprite_editor: sprite_editor::SpriteEditorState,
+    pub(crate) sfx_editor: sfx_editor::SfxEditorState,
     pub(crate) pending_texture_invalidations: Vec<String>,
     last_window_title: String,
     pub(crate) selected_id: Option<u64>,
@@ -428,6 +430,7 @@ impl EditorApp {
             export_state: ExportModalState::default(),
             egui_textures: HashMap::new(),
             sprite_editor: sprite_editor::SpriteEditorState::default(),
+            sfx_editor: sfx_editor::SfxEditorState::default(),
             pending_texture_invalidations: Vec::new(),
             last_window_title: String::new(),
             selected_id: Some(1),
@@ -495,6 +498,7 @@ impl EditorApp {
             || self.show_new_scene_modal
             || self.show_save_as_modal
             || self.sprite_editor.open
+            || self.sfx_editor.open
     }
 
     fn open_project_into_editor(&mut self, path: PathBuf) -> Result<(), String> {
@@ -1359,6 +1363,7 @@ impl EditorApp {
             }
         }
         self.draw_sprite_editor_window(ctx, self.last_dt);
+        self.draw_sfx_editor_window(ctx);
     }
 
     pub(crate) fn select_viewport(&mut self, tab: ViewportTab) {
@@ -1637,6 +1642,10 @@ impl EditorApp {
                 }
                 if ui.button("Sprite Editor").clicked() {
                     self.sprite_editor.open = !self.sprite_editor.open;
+                    ui.close();
+                }
+                if ui.button("SFX Studio").clicked() {
+                    self.sfx_editor.open = !self.sfx_editor.open;
                     ui.close();
                 }
             });

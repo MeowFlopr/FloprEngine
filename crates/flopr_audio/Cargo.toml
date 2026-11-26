@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 flopr_core = { path = "../flopr_core" }
+flopr_sfx = { path = "../flopr_sfx" }
 rodio.workspace = true

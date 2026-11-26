@@ -56,6 +56,8 @@ pub struct AudioEngine {
     init_error: Option<String>,
     unavailable_warned: bool,
     sfx_cache: HashMap<PathBuf, Arc<[u8]>>,
+    sfx_variants_cache: HashMap<PathBuf, Vec<Arc<[u8]>>>,
+    sfx_rr_cursor: HashMap<PathBuf, usize>,
     master_volume: f32,
     sfx_volume: f32,
     music_volume: f32,
@@ -106,6 +108,8 @@ impl AudioEngine {
                         init_error: None,
                         unavailable_warned: false,
                         sfx_cache: HashMap::new(),
+                        sfx_variants_cache: HashMap::new(),
+                        sfx_rr_cursor: HashMap::new(),
                         master_volume: 1.0,
                         sfx_volume: 1.0,
                         music_volume: 1.0,
@@ -129,6 +133,8 @@ impl AudioEngine {
             init_error: Some(err),
             unavailable_warned: false,
             sfx_cache: HashMap::new(),
+            sfx_variants_cache: HashMap::new(),
+            sfx_rr_cursor: HashMap::new(),
             master_volume: 1.0,
             sfx_volume: 1.0,
             music_volume: 1.0,
@@ -146,6 +152,8 @@ impl AudioEngine {
             init_error: None,
             unavailable_warned: false,
             sfx_cache: HashMap::new(),
+            sfx_variants_cache: HashMap::new(),
+            sfx_rr_cursor: HashMap::new(),
             master_volume: 1.0,
             sfx_volume: 1.0,
             music_volume: 1.0,
@@ -187,6 +195,19 @@ impl AudioEngine {
 
     pub fn clear_cache(&mut self) {
         self.sfx_cache.clear();
+        self.sfx_variants_cache.clear();
+        self.sfx_rr_cursor.clear();
+    }
+
+    pub fn invalidate_audio(&mut self, project_root: Option<&Path>, rel: &str) {
+        let full = resolve_audio_path(project_root, rel);
+        let pack_key = PathBuf::from(format!("pack://{rel}"));
+        self.sfx_cache.remove(&full);
+        self.sfx_cache.remove(&pack_key);
+        self.sfx_variants_cache.remove(&full);
+        self.sfx_variants_cache.remove(&pack_key);
+        self.sfx_rr_cursor.remove(&full);
+        self.sfx_rr_cursor.remove(&pack_key);
     }
 
     pub fn stop_all(&mut self) {
@@ -392,6 +413,113 @@ impl AudioEngine {
         Ok(arc)
     }
 
+    fn load_sfx_bytes(
+        &mut self,
+        project_root: Option<&Path>,
+        pack: Option<&AssetPack>,
+        rel: &str,
+    ) -> Result<Arc<[u8]>, String> {
+        if !is_sfx_ron(rel) {
+            return self.load_bytes(project_root, pack, rel);
+        }
+
+        let pack_bytes = pack.and_then(|p| p.read_bytes(rel));
+        let key = if pack_bytes.is_some() {
+            PathBuf::from(format!("pack://{rel}"))
+        } else {
+            resolve_audio_path(project_root, rel)
+        };
+
+        if let Some(variants) = self.sfx_variants_cache.get(&key)
+            && !variants.is_empty()
+        {
+            let cursor = self.sfx_rr_cursor.entry(key).or_insert(0);
+            let idx = *cursor % variants.len();
+            *cursor = (idx + 1) % variants.len();
+            return Ok(Arc::clone(&variants[idx]));
+        }
+
+        let text = if let Some(bytes) = pack_bytes {
+            String::from_utf8(bytes.to_vec())
+                .map_err(|e| format!("Invalid UTF-8 in {rel}: {e}"))?
+        } else {
+            fs::read_to_string(&key)
+                .map_err(|e| format!("Failed to read sfx spec {}: {e}", key.display()))?
+        };
+
+        let spec = flopr_sfx::SfxSpec::from_ron(&text)
+            .map_err(|e| format!("Failed to parse sfx spec {rel}: {e}"))?;
+
+        let rendered_list = if spec.variation > 1e-5 {
+            flopr_sfx::render_variations(&spec, 4)
+        } else {
+            flopr_sfx::render_spec(&spec).map(|r| vec![r])
+        }
+        .map_err(|e| format!("Failed to synthesize {rel}: {e}"))?;
+
+        let variants: Vec<Arc<[u8]>> = rendered_list
+            .into_iter()
+            .map(|r| Arc::from(r.buffer.to_wav_bytes()))
+            .collect();
+        let first = Arc::clone(&variants[0]);
+        let next_cursor = 1 % variants.len();
+        self.sfx_variants_cache.insert(key.clone(), variants);
+        self.sfx_rr_cursor.insert(key, next_cursor);
+        Ok(first)
+    }
+
+    pub fn play_sfx_buffer(
+        &mut self,
+        buffer: &flopr_sfx::AudioBuffer,
+        volume: f32,
+    ) -> Result<(), String> {
+        let bytes: Arc<[u8]> = Arc::from(buffer.to_wav_bytes());
+        let gain = (volume.max(0.0) * self.sfx_volume * self.master_volume).clamp(0.0, 4.0);
+        if let Some(tx) = &self.worker_tx {
+            tx.send(AudioWorkerMsg::PlaySfx {
+                bytes,
+                rel: String::from("<memory>"),
+                gain,
+                speed: 1.0,
+                pan: 0.0,
+            })
+            .map_err(|_| String::from("Audio worker disconnected"))?;
+            Ok(())
+        } else {
+            let _ = Decoder::new(Cursor::new(bytes))
+                .map_err(|e| format!("Audio decode error (<memory>): {e}"))?;
+            self.report_unavailable_once()
+        }
+    }
+
+    pub fn play_pcm(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+        channels: u16,
+        volume: f32,
+    ) -> Result<(), String> {
+        let buf = if channels <= 1 {
+            flopr_sfx::AudioBuffer::from_mono(samples.to_vec(), sample_rate)
+        } else {
+            let ch = channels as usize;
+            let frames = samples.len() / ch;
+            let mut left = Vec::with_capacity(frames);
+            let mut right = Vec::with_capacity(frames);
+            for i in 0..frames {
+                let base = i * ch;
+                left.push(samples[base]);
+                right.push(samples[base + 1]);
+            }
+            flopr_sfx::AudioBuffer {
+                left,
+                right,
+                sample_rate,
+            }
+        };
+        self.play_sfx_buffer(&buf, volume)
+    }
+
     fn report_unavailable_once(&mut self) -> Result<(), String> {
         if !self.silent && !self.unavailable_warned {
             self.unavailable_warned = true;
@@ -421,7 +549,7 @@ impl AudioEngine {
         pitch: f32,
         pan: f32,
     ) -> Result<(), String> {
-        let bytes = self.load_bytes(project_root, pack, rel)?;
+        let bytes = self.load_sfx_bytes(project_root, pack, rel)?;
         let gain = (volume.max(0.0) * self.sfx_volume * self.master_volume).clamp(0.0, 4.0);
         let speed = pitch.clamp(0.25, 4.0);
         let clamped_pan = pan.clamp(-1.0, 1.0);
@@ -765,6 +893,10 @@ fn audio_worker_loop(
     }
 }
 
+fn is_sfx_ron(rel: &str) -> bool {
+    rel.to_ascii_lowercase().ends_with(".sfx.ron")
+}
+
 fn resolve_audio_path(project_root: Option<&Path>, rel: &str) -> PathBuf {
     let p = PathBuf::from(rel);
     if p.is_absolute() {
@@ -969,6 +1101,59 @@ mod tests {
         assert!(errs.is_empty());
         engine.stop_all();
         engine.clear_cache();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfx_ron_playback_round_robin_and_invalidate() {
+        let dir = std::env::temp_dir().join("flopr_audio_sfx_ron_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut spec = flopr_sfx::SfxSpec::from_preset(flopr_sfx::PresetKind::Hit);
+        spec.variation = 0.25;
+        let ron_text = spec.to_ron_pretty().unwrap();
+        let rel = "hit.sfx.ron";
+        let full = dir.join(rel);
+        fs::write(&full, ron_text).unwrap();
+
+        let mut engine = AudioEngine::new_silent();
+        let errs1 = engine.process_commands(
+            Some(&dir),
+            vec![AudioCommand::PlaySfx {
+                path: String::from(rel),
+                volume: 0.8,
+                pitch: 1.0,
+            }],
+        );
+        assert!(errs1.is_empty(), "{errs1:?}");
+        assert_eq!(engine.sfx_variants_cache.get(&full).map(|v| v.len()), Some(4));
+        assert_eq!(engine.sfx_rr_cursor.get(&full).copied(), Some(1));
+
+        let errs2 = engine.process_commands(
+            Some(&dir),
+            vec![AudioCommand::PlaySfx {
+                path: String::from(rel),
+                volume: 0.8,
+                pitch: 1.0,
+            }],
+        );
+        assert!(errs2.is_empty(), "{errs2:?}");
+        assert_eq!(engine.sfx_rr_cursor.get(&full).copied(), Some(2));
+
+        engine.invalidate_audio(Some(&dir), rel);
+        assert!(!engine.sfx_variants_cache.contains_key(&full));
+        assert!(!engine.sfx_rr_cursor.contains_key(&full));
+
+        let rendered = flopr_sfx::render_spec(&spec).unwrap();
+        assert!(engine.play_sfx_buffer(&rendered.buffer, 0.7).is_ok());
+        let interleaved = rendered.buffer.to_interleaved_f32();
+        assert!(
+            engine
+                .play_pcm(&interleaved, rendered.buffer.sample_rate, 2, 0.7)
+                .is_ok()
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
