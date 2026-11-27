@@ -228,9 +228,12 @@ fn build_platformer_2d_scene() -> SceneData {
             align: UiTextAlign::Left,
             wrap: false,
             visible_chars: None,
+            shadow_color: None,
+            shadow_offset: [0.0, 0.0],
         },
         layer: 1,
         visible: true,
+        ..Default::default()
     });
 
     SceneData {
@@ -327,9 +330,12 @@ fn build_topdown_2d_scene() -> SceneData {
             align: UiTextAlign::Left,
             wrap: false,
             visible_chars: None,
+            shadow_color: None,
+            shadow_offset: [0.0, 0.0],
         },
         layer: 1,
         visible: true,
+        ..Default::default()
     });
 
     SceneData {

@@ -88,6 +88,10 @@ fn default_vec2_one() -> [f32; 2] {
     [1.0, 1.0]
 }
 
+fn default_pivot() -> [f32; 2] {
+    [0.5, 0.5]
+}
+
 fn default_particle_rate() -> f32 {
     20.0
 }
@@ -197,7 +201,7 @@ fn default_max_input_len() -> u32 {
 }
 
 fn default_android_package() -> String {
-    String::from("com.floprengine.game")
+    String::from("com.flopr.game")
 }
 
 fn default_android_version_code() -> u32 {
@@ -252,6 +256,73 @@ impl Default for AndroidConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StartupLogoMode {
+    #[default]
+    EngineLogo,
+    CustomImage,
+    None,
+}
+
+fn default_startup_bg() -> [f32; 4] {
+    [0.055, 0.067, 0.094, 1.0]
+}
+
+fn default_startup_accent() -> [f32; 4] {
+    [0.616, 0.510, 1.0, 1.0]
+}
+
+fn default_fade_out_secs() -> f32 {
+    0.25
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartupConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub logo_mode: StartupLogoMode,
+    #[serde(default)]
+    pub custom_logo_path: Option<String>,
+    #[serde(default = "default_startup_bg")]
+    pub background_color: [f32; 4],
+    #[serde(default = "default_startup_accent")]
+    pub accent_color: [f32; 4],
+    #[serde(default = "default_true")]
+    pub show_progress_bar: bool,
+    #[serde(default = "default_true")]
+    pub show_title: bool,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default = "default_true")]
+    pub skippable: bool,
+    #[serde(default)]
+    pub min_duration: f32,
+    #[serde(default = "default_fade_out_secs")]
+    pub fade_out_secs: f32,
+    #[serde(default = "default_true")]
+    pub scene_transition_overlay: bool,
+}
+
+impl Default for StartupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            logo_mode: StartupLogoMode::EngineLogo,
+            custom_logo_path: None,
+            background_color: default_startup_bg(),
+            accent_color: default_startup_accent(),
+            show_progress_bar: true,
+            show_title: true,
+            subtitle: None,
+            skippable: true,
+            min_duration: 0.0,
+            fade_out_secs: default_fade_out_secs(),
+            scene_transition_overlay: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectConfig {
     pub name: String,
@@ -274,6 +345,8 @@ pub struct ProjectConfig {
     pub default_font: Option<String>,
     #[serde(default)]
     pub android: AndroidConfig,
+    #[serde(default)]
+    pub startup: StartupConfig,
 }
 
 impl Default for ProjectConfig {
@@ -291,6 +364,7 @@ impl Default for ProjectConfig {
             ui_reference_size: [0.0, 0.0],
             default_font: None,
             android: AndroidConfig::default(),
+            startup: StartupConfig::default(),
         }
     }
 }
@@ -386,6 +460,10 @@ pub struct Sprite2D {
     pub uv_offset: [f32; 2],
     #[serde(default)]
     pub y_sort: bool,
+    #[serde(default = "default_pivot")]
+    pub pivot: [f32; 2],
+    #[serde(default)]
+    pub y_sort_offset: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nine_slice: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,6 +491,8 @@ impl Default for Sprite2D {
             uv_scale: [1.0, 1.0],
             uv_offset: [0.0, 0.0],
             y_sort: false,
+            pivot: [0.5, 0.5],
+            y_sort_offset: 0.0,
             nine_slice: None,
             clip_rect: None,
             shader: None,
@@ -873,6 +953,18 @@ pub enum UiKind {
         color: [f32; 4],
         border_color: [f32; 4],
         border_width: f32,
+        #[serde(default)]
+        corner_radius: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        texture: Option<String>,
+        #[serde(default = "default_true")]
+        pixel_art: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nine_slice: Option<[f32; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_color: Option<[f32; 4]>,
+        #[serde(default)]
+        shadow_offset: [f32; 2],
     },
     Label {
         text: String,
@@ -886,6 +978,10 @@ pub enum UiKind {
         wrap: bool,
         #[serde(default)]
         visible_chars: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_color: Option<[f32; 4]>,
+        #[serde(default)]
+        shadow_offset: [f32; 2],
     },
     ProgressBar {
         value: f32,
@@ -908,6 +1004,14 @@ pub enum UiKind {
         pixel_art: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nine_slice: Option<[f32; 4]>,
+        #[serde(default)]
+        corner_radius: f32,
+        #[serde(default)]
+        border_color: [f32; 4],
+        #[serde(default)]
+        border_width: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pressed_color: Option<[f32; 4]>,
     },
     Image {
         texture: String,
@@ -1123,6 +1227,10 @@ pub struct UiElement {
     pub layer: i32,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default = "default_true")]
+    pub show_focus_ring: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_color: Option<[f32; 4]>,
 }
 
 impl Default for UiElement {
@@ -1139,9 +1247,13 @@ impl Default for UiElement {
                 align: UiTextAlign::Left,
                 wrap: false,
                 visible_chars: None,
+                shadow_color: None,
+                shadow_offset: [0.0, 0.0],
             },
             layer: 0,
             visible: true,
+            show_focus_ring: true,
+            focus_color: None,
         }
     }
 }
@@ -1171,23 +1283,43 @@ impl UiElement {
             UiKind::Panel {
                 color,
                 border_color,
+                shadow_color,
                 ..
             } => {
                 color[3] = a;
                 border_color[3] = a;
+                if let Some(sc) = shadow_color {
+                    sc[3] = a;
+                }
             }
-            UiKind::Label { color, .. } | UiKind::Image { color, .. } => {
+            UiKind::Label {
+                color,
+                shadow_color,
+                ..
+            } => {
+                color[3] = a;
+                if let Some(sc) = shadow_color {
+                    sc[3] = a;
+                }
+            }
+            UiKind::Image { color, .. } => {
                 color[3] = a;
             }
             UiKind::Button {
                 color,
                 hover_color,
                 text_color,
+                border_color,
+                pressed_color,
                 ..
             } => {
                 color[3] = a;
                 hover_color[3] = a;
                 text_color[3] = a;
+                border_color[3] = a;
+                if let Some(pc) = pressed_color {
+                    pc[3] = a;
+                }
             }
             UiKind::ProgressBar {
                 fill_color,
@@ -1236,6 +1368,35 @@ impl UiElement {
             }
         }
     }
+
+    pub fn set_color(&mut self, c: [f32; 4]) {
+        match &mut self.kind {
+            UiKind::Panel { color, .. }
+            | UiKind::Label { color, .. }
+            | UiKind::Image { color, .. }
+            | UiKind::Button { color, .. } => {
+                *color = c;
+            }
+            UiKind::ProgressBar { fill_color, .. } => {
+                *fill_color = c;
+            }
+            UiKind::HBox { bg_color, .. }
+            | UiKind::VBox { bg_color, .. }
+            | UiKind::Margin { bg_color, .. }
+            | UiKind::ScrollContainer { bg_color, .. }
+            | UiKind::GridContainer { bg_color, .. }
+            | UiKind::TextInput { bg_color, .. } => {
+                *bg_color = c;
+            }
+            UiKind::Slider { fill_color, .. } => {
+                *fill_color = c;
+            }
+            UiKind::Toggle { check_color, .. } => {
+                *check_color = c;
+            }
+        }
+    }
+
     pub fn resolve_rect(&self, viewport_w: f32, viewport_h: f32) -> [f32; 4] {
         self.resolve_rect_scaled(viewport_w, viewport_h, [0.0, 0.0]).0
     }
@@ -1595,6 +1756,14 @@ impl Default for CameraMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CameraAspectMode {
+    #[default]
+    Expand,
+    Fit,
+    Cover,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
     pub mode: CameraMode,
@@ -1610,6 +1779,10 @@ pub struct Camera {
     pub bounds_max: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_width: Option<f32>,
+    #[serde(default)]
+    pub aspect_mode: CameraAspectMode,
 }
 
 impl Default for Camera {
@@ -1623,6 +1796,8 @@ impl Default for Camera {
             bounds_min: None,
             bounds_max: None,
             virtual_height: None,
+            virtual_width: None,
+            aspect_mode: CameraAspectMode::default(),
         }
     }
 }

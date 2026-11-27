@@ -1,7 +1,8 @@
 use crate::components::{
-    AnimKeyframe, AnimTrack, AnimTrackTarget, AnimationPlayer, Camera, CameraMode, Collider2D,
-    ColliderShape2D, EntityMeta, KeyframeValue, Particle2D, ParticleEmitter2D, PointLight2D,
-    RigidBody2D, Sprite2D, SpriteAnimation, TileMap2D, Transform, UiElement, UiKind, Velocity,
+    AnimKeyframe, AnimTrack, AnimTrackTarget, AnimationPlayer, Camera, CameraAspectMode,
+    CameraMode, Collider2D, ColliderShape2D, EntityMeta, KeyframeValue, Particle2D,
+    ParticleEmitter2D, PointLight2D, RigidBody2D, Sprite2D, SpriteAnimation, TileMap2D, Transform,
+    UiElement, UiKind, Velocity,
 };
 use crate::world::EngineWorld;
 use glam::{Vec2, Vec3};
@@ -404,6 +405,8 @@ impl EngineWorld {
 
     pub fn step_ui_buttons(&mut self) {
         self.clicked_ui_buttons.clear();
+        self.hovered_ui_elements.clear();
+        self.hovered_ui_ids.clear();
         let vw = self.viewport_size[0].max(1) as f32;
         let vh = self.viewport_size[1].max(1) as f32;
         let resolved = self.resolve_all_ui_rects(vw, vh);
@@ -420,6 +423,14 @@ impl EngineWorld {
             let Some(&(rect, scale)) = resolved.get(&meta.id) else {
                 continue;
             };
+            if mx >= rect[0]
+                && mx <= rect[0] + rect[2]
+                && my >= rect[1]
+                && my <= rect[1] + rect[3]
+            {
+                self.hovered_ui_elements.insert(meta.name.clone());
+                self.hovered_ui_ids.insert(meta.id);
+            }
             match &ui.kind {
                 UiKind::Button { .. } | UiKind::Toggle { .. } | UiKind::Slider { .. } => {
                     focusables.push((ui.layer, meta.id, meta.name.clone(), rect, false));
@@ -1752,9 +1763,11 @@ impl EngineWorld {
             tr_2d.position[2] = 0.0;
             let inv = tr_2d.matrix().inverse();
             let local = inv.transform_point3(p);
-            let hw = sp.size[0] * 0.5;
-            let hh = sp.size[1] * 0.5;
-            if local.x.abs() <= hw && local.y.abs() <= hh {
+            let min_x = -sp.size[0] * sp.pivot[0];
+            let max_x = sp.size[0] * (1.0 - sp.pivot[0]);
+            let min_y = -sp.size[1] * sp.pivot[1];
+            let max_y = sp.size[1] * (1.0 - sp.pivot[1]);
+            if local.x >= min_x && local.x <= max_x && local.y >= min_y && local.y <= max_y {
                 sprite_hits.push((sp.layer, wz, meta.id));
             }
         }
@@ -1859,8 +1872,8 @@ impl EngineWorld {
             let wt = self.world_transform(meta.id);
             let (cx, cy, hx, hy) = if let Some(s) = sp {
                 (
-                    wt.position[0],
-                    wt.position[1],
+                    wt.position[0] + (0.5 - s.pivot[0]) * s.size[0] * wt.scale[0],
+                    wt.position[1] + (0.5 - s.pivot[1]) * s.size[1] * wt.scale[1],
                     (s.size[0] * 0.5 * wt.scale[0].abs()).max(1.0),
                     (s.size[1] * 0.5 * wt.scale[1].abs()).max(1.0),
                 )
@@ -1900,25 +1913,50 @@ impl EngineWorld {
     ) -> [f32; 2] {
         let w = viewport_size[0].max(1) as f32;
         let h = viewport_size[1].max(1) as f32;
-        let (center, zoom, virtual_h) = if let Some((c, z)) = cam_override {
-            (c, z.max(0.05), h)
-        } else if let Some((tr, cam)) = self.active_camera() {
-            match cam.mode {
-                CameraMode::Ortho2D { zoom } => (
-                    [tr.position[0], tr.position[1]],
-                    zoom.max(0.05),
-                    cam.virtual_height.filter(|&vh| vh > 1.0).unwrap_or(h),
-                ),
-                CameraMode::Perspective3D { .. } => ([0.0, 0.0], 1.0, h),
+        if let Some((c, z)) = cam_override {
+            let zoom = z.max(0.05);
+            let half_h = (h * 0.5) / zoom;
+            let half_w = half_h * (w / h);
+            let ndc_x = (viewport_px[0] / w) * 2.0 - 1.0;
+            let ndc_y = 1.0 - (viewport_px[1] / h) * 2.0;
+            return [c[0] + ndc_x * half_w, c[1] + ndc_y * half_h];
+        }
+        if let Some((tr, cam)) = self.active_camera() {
+            if let CameraMode::Ortho2D { zoom } = cam.mode {
+                let z = zoom.max(0.05);
+                let vp = self.compute_camera_viewport_rect(w, h);
+                let vp_w = vp[2].max(1.0);
+                let vp_h = vp[3].max(1.0);
+                let vp_aspect = vp_w / vp_h;
+                let base_h = cam.virtual_height.filter(|&vh| vh > 1.0).unwrap_or(vp_h);
+                let (half_w, half_h) = match cam.aspect_mode {
+                    CameraAspectMode::Expand | CameraAspectMode::Fit => {
+                        let hh = (base_h * 0.5) / z;
+                        (hh * vp_aspect, hh)
+                    }
+                    CameraAspectMode::Cover => {
+                        let target_aspect = self.camera_target_aspect(&cam);
+                        let base_w = cam
+                            .virtual_width
+                            .filter(|&vw| vw > 1.0)
+                            .unwrap_or(base_h * target_aspect);
+                        let cover_scale = (vp_w / base_w).max(vp_h / base_h).max(1e-4);
+                        ((vp_w / cover_scale * 0.5) / z, (vp_h / cover_scale * 0.5) / z)
+                    }
+                };
+                let ndc_x = ((viewport_px[0] - vp[0]) / vp_w) * 2.0 - 1.0;
+                let ndc_y = 1.0 - ((viewport_px[1] - vp[1]) / vp_h) * 2.0;
+                return [
+                    tr.position[0] + ndc_x * half_w,
+                    tr.position[1] + ndc_y * half_h,
+                ];
             }
-        } else {
-            ([0.0, 0.0], 1.0, h)
-        };
-        let half_h = (virtual_h * 0.5) / zoom;
+        }
+        let half_h = h * 0.5;
         let half_w = half_h * (w / h);
         let ndc_x = (viewport_px[0] / w) * 2.0 - 1.0;
         let ndc_y = 1.0 - (viewport_px[1] / h) * 2.0;
-        [center[0] + ndc_x * half_w, center[1] + ndc_y * half_h]
+        [ndc_x * half_w, ndc_y * half_h]
     }
 
     pub fn overlap_circle_2d(

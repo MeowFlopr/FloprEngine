@@ -1,9 +1,10 @@
 use crate::components::{
-    AnimationPlayer, AudioCommand, Camera, Collider2D, EasingKind, EntityData, EntityMeta,
-    ExtraScripts, LogEntry, LogLevel, Mesh3D, ParticleEmitter2D, PointLight2D,
-    PostProcessSettings, PrefabData, ProjectConfig, RigidBody2D, SceneData, Script, ScriptTimer,
-    ScriptTween, ScriptValue, Sprite2D, SpriteAnimation, TileMap2D, Transform, TweenProperty,
-    UiElement, UiKind, Velocity, ViewMode, WindowCommand, default_gravity, default_input_map,
+    AnimationPlayer, AudioCommand, Camera, CameraAspectMode, CameraMode, Collider2D, EasingKind,
+    EntityData, EntityMeta, ExtraScripts, LogEntry, LogLevel, Mesh3D, ParticleEmitter2D,
+    PointLight2D, PostProcessSettings, PrefabData, ProjectConfig, RigidBody2D, SceneData, Script,
+    ScriptTimer, ScriptTween, ScriptValue, Sprite2D, SpriteAnimation, TileMap2D, Transform,
+    TweenProperty, UiElement, UiKind, Velocity, ViewMode, WindowCommand, default_gravity,
+    default_input_map,
 };
 use crate::input::InputState;
 use crate::pack::AssetPack;
@@ -80,6 +81,8 @@ pub struct EngineWorld {
     pub vsync: bool,
     pub scene_generation: u64,
     pub clicked_ui_buttons: BTreeSet<String>,
+    pub hovered_ui_elements: BTreeSet<String>,
+    pub hovered_ui_ids: BTreeSet<u64>,
     pub focused_ui_id: Option<u64>,
     pub logs: VecDeque<LogEntry>,
     pub project_root: Option<PathBuf>,
@@ -143,6 +146,8 @@ impl EngineWorld {
             vsync: true,
             scene_generation: 0,
             clicked_ui_buttons: BTreeSet::new(),
+            hovered_ui_elements: BTreeSet::new(),
+            hovered_ui_ids: BTreeSet::new(),
             focused_ui_id: None,
             logs: VecDeque::with_capacity(256),
             project_root: None,
@@ -551,11 +556,11 @@ impl EngineWorld {
         Ok(())
     }
 
-    fn apply_loaded_pack(
+    pub fn open_pack_manifest_only(
         &mut self,
         pack: Arc<AssetPack>,
         project_root: Option<PathBuf>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<String> {
         let raw_manifest = pack
             .read_string("project.ron")
             .ok_or_else(|| CoreError::Pack(String::from("Missing project.ron in pack")))?;
@@ -574,7 +579,18 @@ impl EngineWorld {
         self.pending_additive_scenes.clear();
         self.pending_audio.clear();
         self.clicked_ui_buttons.clear();
+        self.hovered_ui_elements.clear();
+        self.hovered_ui_ids.clear();
         self.clear_runtime_events();
+        Ok(scene_rel)
+    }
+
+    fn apply_loaded_pack(
+        &mut self,
+        pack: Arc<AssetPack>,
+        project_root: Option<PathBuf>,
+    ) -> CoreResult<()> {
+        let scene_rel = self.open_pack_manifest_only(pack, project_root)?;
         self.load_scene(&scene_rel)
     }
 
@@ -710,11 +726,47 @@ impl EngineWorld {
         self.time_scale = saved_time_scale;
     }
 
+    pub fn camera_target_aspect(&self, cam: &Camera) -> f32 {
+        if let (Some(vw), Some(vh)) = (
+            cam.virtual_width.filter(|&w| w > 1.0),
+            cam.virtual_height.filter(|&h| h > 1.0),
+        ) {
+            return vw / vh;
+        }
+        let ref_size = self.ui_reference_size();
+        if ref_size[0] > 1.0 && ref_size[1] > 1.0 {
+            return ref_size[0] / ref_size[1];
+        }
+        16.0 / 9.0
+    }
+
+    pub fn compute_camera_viewport_rect(&self, width: f32, height: f32) -> [f32; 4] {
+        let w = width.max(1.0);
+        let h = height.max(1.0);
+        if let Some((_, cam)) = self.active_camera()
+            && matches!(cam.mode, CameraMode::Ortho2D { .. })
+            && cam.aspect_mode == CameraAspectMode::Fit
+        {
+            let target_aspect = self.camera_target_aspect(&cam);
+            let cur_aspect = w / h;
+            if cur_aspect > target_aspect {
+                let vw = (h * target_aspect).max(1.0);
+                let vx = (w - vw) * 0.5;
+                return [vx, 0.0, vw, h];
+            }
+            let vh = (w / target_aspect).max(1.0);
+            let vy = (h - vh) * 0.5;
+            return [0.0, vy, w, vh];
+        }
+        [0.0, 0.0, w, h]
+    }
+
     pub fn resolve_all_ui_rects(&self, viewport_w: f32, viewport_h: f32) -> HashMap<u64, ([f32; 4], f32)> {
+        let bounds = self.compute_camera_viewport_rect(viewport_w, viewport_h);
         let ref_size = self.ui_reference_size();
         let scale = if ref_size[0] > 0.0 && ref_size[1] > 0.0 {
-            (viewport_w / ref_size[0])
-                .min(viewport_h / ref_size[1])
+            (bounds[2] / ref_size[0])
+                .min(bounds[3] / ref_size[1])
                 .max(0.1)
         } else {
             1.0
@@ -743,7 +795,7 @@ impl EngineWorld {
         if let Some(roots) = children_map.get(&None) {
             for &(_, root_id) in roots {
                 if let Some((_, ui)) = ui_nodes.get(&root_id) {
-                    let rect = ui.resolve_rect_in_bounds([0.0, 0.0, viewport_w, viewport_h], scale);
+                    let rect = ui.resolve_rect_in_bounds(bounds, scale);
                     resolved.insert(root_id, (rect, scale));
                     layout_ui_children(root_id, rect, scale, &ui_nodes, &children_map, &mut resolved, 0);
                 }
@@ -801,17 +853,21 @@ impl EngineWorld {
         clips
     }
 
-    pub fn open_project(&mut self, root: impl AsRef<Path>) -> CoreResult<()> {
-        let root_path = root.as_ref().to_path_buf();
-        let manifest_path = root_path.join("project.ron");
+    pub fn peek_project_config_dir(root: impl AsRef<Path>) -> CoreResult<ProjectConfig> {
+        let manifest_path = root.as_ref().join("project.ron");
         let raw = fs::read_to_string(&manifest_path)?;
-        let config: ProjectConfig = ron::from_str(&raw)?;
+        Ok(ron::from_str(&raw)?)
+    }
+
+    pub fn open_project_manifest_only(&mut self, root: impl AsRef<Path>) -> CoreResult<String> {
+        let root_path = root.as_ref().to_path_buf();
+        let config = Self::peek_project_config_dir(&root_path)?;
         let scene_rel = config.start_scene.clone();
         self.gravity = config.gravity;
         self.input_map = config.input_map.clone();
         self.fullscreen = config.fullscreen;
         self.vsync = config.vsync;
-        self.project_root = Some(root_path.clone());
+        self.project_root = Some(root_path);
         self.asset_pack = None;
         self.project_config = Some(config);
         self.globals.clear();
@@ -820,7 +876,15 @@ impl EngineWorld {
         self.pending_additive_scenes.clear();
         self.pending_audio.clear();
         self.clicked_ui_buttons.clear();
+        self.hovered_ui_elements.clear();
+        self.hovered_ui_ids.clear();
         self.clear_runtime_events();
+        Ok(scene_rel)
+    }
+
+    pub fn open_project(&mut self, root: impl AsRef<Path>) -> CoreResult<()> {
+        let root_path = root.as_ref().to_path_buf();
+        let scene_rel = self.open_project_manifest_only(&root_path)?;
         self.load_scene_file(root_path.join(scene_rel))?;
         self.log(
             LogLevel::Info,
@@ -1068,6 +1132,8 @@ impl EngineWorld {
         self.scene_generation = self.scene_generation.wrapping_add(1);
         self.clear_runtime_events();
         self.clicked_ui_buttons.clear();
+        self.hovered_ui_elements.clear();
+        self.hovered_ui_ids.clear();
         self.focused_ui_id = None;
         let mut max_id = 0u64;
         for entity_data in &scene.entities {
@@ -1983,6 +2049,60 @@ impl EngineWorld {
             return false;
         };
         self.set_ui_alpha_by_id(target_id, alpha)
+    }
+
+    pub fn set_ui_color_by_id(&mut self, id: u64, color: [f32; 4]) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(entity) {
+            ui.set_color(color);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_ui_color_by_name(&mut self, name: &str, color: [f32; 4]) -> bool {
+        let Some(target_id) = self.find_id_by_name(name) else {
+            return false;
+        };
+        self.set_ui_color_by_id(target_id, color)
+    }
+
+    pub fn set_ui_offset_by_id(&mut self, id: u64, offset: [f32; 2]) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(entity) {
+            ui.offset = offset;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_ui_offset_by_name(&mut self, name: &str, offset: [f32; 2]) -> bool {
+        let Some(target_id) = self.find_id_by_name(name) else {
+            return false;
+        };
+        self.set_ui_offset_by_id(target_id, offset)
+    }
+
+    pub fn set_ui_size_by_id(&mut self, id: u64, size: [f32; 2]) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(entity) {
+            ui.size = [size[0].max(1.0), size[1].max(1.0)];
+            return true;
+        }
+        false
+    }
+
+    pub fn set_ui_size_by_name(&mut self, name: &str, size: [f32; 2]) -> bool {
+        let Some(target_id) = self.find_id_by_name(name) else {
+            return false;
+        };
+        self.set_ui_size_by_id(target_id, size)
     }
 
     pub fn is_entity_grounded(&self, id: u64) -> bool {

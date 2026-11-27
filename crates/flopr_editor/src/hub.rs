@@ -143,23 +143,10 @@ pub fn draw_hub(
         .frame(editor_panel().inner_margin(13))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (mark, _) = ui.allocate_exact_size(Vec2::new(20.0, 22.0), egui::Sense::hover());
-                let origin = mark.left_top().to_vec2();
-                for (x, y, width) in [(5.0, 4.0, 14.0), (1.0, 12.0, 11.0)] {
-                    let pos = |x, y| egui::pos2(x, y) + origin;
-                    ui.painter().add(egui::Shape::convex_polygon(
-                        vec![
-                            pos(x + 3.0, y),
-                            pos(x + width, y),
-                            pos(x + width - 3.0, y + 6.0),
-                            pos(x, y + 6.0),
-                        ],
-                        ACCENT,
-                        egui::Stroke::NONE,
-                    ));
-                }
+                let (mark, _) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), egui::Sense::hover());
+                crate::icon::paint_flopr_logo(ui.painter(), mark, 1.0);
                 ui.vertical(|ui| {
-                    ui.label(heading("FloprEngine", 19.0));
+                    ui.label(heading("Flopr", 19.0));
                 });
             });
 
@@ -184,7 +171,7 @@ pub fn draw_hub(
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.label(
-                    RichText::new(concat!("FloprEngine ", env!("CARGO_PKG_VERSION")))
+                    RichText::new(concat!("Flopr ", env!("CARGO_PKG_VERSION")))
                         .small()
                         .color(MUTED),
                 )

@@ -353,45 +353,135 @@ pub(crate) fn describe_icon_button(response: Response, label: &str, selected: bo
     response.on_hover_text(label).on_disabled_hover_text(label)
 }
 
-pub fn build_window_icon() -> Option<winit::window::Icon> {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            let dx = (x as f32 - 15.5).abs();
-            let dy = (y as f32 - 15.5).abs();
-            let inside_bg = dx <= 14.5
-                && dy <= 14.5
-                && (dx <= 11.5 || dy <= 11.5 || (dx - 11.5).hypot(dy - 11.5) <= 3.0);
-            if !inside_bg {
-                continue;
-            }
-            let xf = x as f32;
-            let yf = y as f32;
-            let bar1 = (8.0..=14.0).contains(&yf)
-                && xf >= (10.0 - (yf - 8.0) * 0.5)
-                && xf <= (25.0 - (yf - 8.0) * 0.5);
-            let bar2 = (18.0..=24.0).contains(&yf)
-                && xf >= (6.0 - (yf - 18.0) * 0.5)
-                && xf <= (19.0 - (yf - 18.0) * 0.5);
-            if bar1 || bar2 {
-                rgba[idx] = 157;
-                rgba[idx + 1] = 130;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-            } else if dx > 13.5 || dy > 13.5 {
-                rgba[idx] = 47;
-                rgba[idx + 1] = 53;
-                rgba[idx + 2] = 69;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = 20;
-                rgba[idx + 1] = 24;
-                rgba[idx + 2] = 36;
-                rgba[idx + 3] = 255;
-            }
-        }
+pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
+    let p = progress.clamp(0.0, 1.0);
+    let ease = |start: f32, end: f32| -> f32 {
+        let t = ((p - start) / (end - start).max(0.001)).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    };
+    let tint = |c: Color32, a: f32| -> Color32 {
+        let alpha = (c.a() as f32 * a.clamp(0.0, 1.0)).round() as u8;
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+    };
+
+    let t_shell = ease(0.0, 0.35);
+    let t_cavity = ease(0.18, 0.58);
+    let t_cube = ease(0.28, 0.72);
+    let t_front = ease(0.45, 0.95);
+
+    let base_scale = rect.width().min(rect.height()) * 0.44;
+    let scale = base_scale * (0.86 + 0.14 * t_shell);
+    let center = rect.center();
+    let origin = center + Vec2::new(0.0, scale);
+    let iso = |u: f32, v: f32, h: f32| -> egui::Pos2 {
+        let c = 0.866_025_4 * scale;
+        let s = 0.5 * scale;
+        egui::pos2(
+            origin.x + (u - v) * c,
+            origin.y - (u + v) * s - h * scale,
+        )
+    };
+    let poly = |pts: Vec<egui::Pos2>, fill: Color32, stroke: Stroke| {
+        painter.add(Shape::convex_polygon(pts, fill, stroke));
+    };
+
+    if t_shell > 0.01 {
+        let hex = vec![
+            iso(1.0, 1.0, 1.0),
+            iso(1.0, 0.0, 1.0),
+            iso(1.0, 0.0, 0.0),
+            iso(0.0, 0.0, 0.0),
+            iso(0.0, 1.0, 0.0),
+            iso(0.0, 1.0, 1.0),
+        ];
+        poly(
+            hex,
+            tint(Color32::from_rgb(17, 21, 40), t_shell),
+            Stroke::new(
+                (scale * 0.055).max(1.0),
+                tint(Color32::from_rgb(99, 102, 241), 0.78 * t_shell),
+            ),
+        );
     }
-    winit::window::Icon::from_rgba(rgba, size, size).ok()
+
+    if t_cavity > 0.01 {
+        let glow_center = iso(0.65, 0.25, 0.36);
+        painter.circle_filled(
+            glow_center,
+            scale * 0.34 * t_cavity,
+            tint(Color32::from_rgba_unmultiplied(124, 58, 237, 80), t_cavity),
+        );
+        let shelf = vec![
+            iso(0.84, 0.92, 0.56),
+            iso(0.84, 0.04, 0.56),
+            iso(0.34, 0.04, 0.56),
+            iso(0.34, 0.92, 0.56),
+        ];
+        poly(
+            shelf,
+            tint(Color32::from_rgb(79, 172, 245), t_cavity),
+            Stroke::NONE,
+        );
+    }
+
+    if t_cube > 0.01 {
+        let left_wall = vec![
+            iso(0.04, 0.92, 0.96),
+            iso(0.04, 0.04, 0.96),
+            iso(0.04, 0.04, 0.04),
+            iso(0.04, 0.92, 0.04),
+        ];
+        poly(
+            left_wall,
+            tint(Color32::from_rgb(64, 58, 198), t_cube),
+            Stroke::NONE,
+        );
+
+        let top_roof = vec![
+            iso(0.96, 0.92, 0.96),
+            iso(0.96, 0.04, 0.96),
+            iso(0.04, 0.04, 0.96),
+            iso(0.04, 0.92, 0.96),
+        ];
+        poly(
+            top_roof,
+            tint(Color32::from_rgb(138, 178, 248), t_cube),
+            Stroke::NONE,
+        );
+    }
+
+    if t_front > 0.01 {
+        let lift = (1.0 - t_front) * 0.08;
+        let v = 0.04;
+        let stem = vec![
+            iso(0.04, v, 0.04 + lift),
+            iso(0.04, v, 0.96 + lift),
+            iso(0.34, v, 0.96 + lift),
+            iso(0.34, v, 0.04 + lift),
+        ];
+        let top_arm = vec![
+            iso(0.34, v, 0.72 + lift),
+            iso(0.34, v, 0.96 + lift),
+            iso(0.96, v, 0.96 + lift),
+            iso(0.96, v, 0.72 + lift),
+        ];
+        let mid_arm = vec![
+            iso(0.34, v, 0.34 + lift),
+            iso(0.34, v, 0.56 + lift),
+            iso(0.84, v, 0.56 + lift),
+            iso(0.84, v, 0.34 + lift),
+        ];
+        let front_fill = tint(Color32::from_rgb(232, 224, 255), t_front);
+        let arm_fill = tint(Color32::from_rgb(206, 192, 252), t_front);
+        poly(top_arm, arm_fill, Stroke::NONE);
+        poly(mid_arm, arm_fill, Stroke::NONE);
+        poly(stem, front_fill, Stroke::NONE);
+    }
+}
+
+pub fn build_window_icon() -> Option<winit::window::Icon> {
+    let img = image::load_from_memory(flopr_core::FLOPR_LOGO_256_PNG).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
 }

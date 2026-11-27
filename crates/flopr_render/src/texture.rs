@@ -19,6 +19,7 @@ pub struct TextureCache {
     sampler_linear_repeat: wgpu::Sampler,
     white_bind_group: wgpu::BindGroup,
     font_bind_group: wgpu::BindGroup,
+    brand_logo_bind_group: Option<wgpu::BindGroup>,
     gpu_textures: HashMap<PathBuf, CachedGpuTexture>,
     bind_groups: HashMap<(PathBuf, bool, bool), wgpu::BindGroup>,
 }
@@ -118,6 +119,7 @@ impl TextureCache {
             sampler_linear_repeat,
             white_bind_group,
             font_bind_group,
+            brand_logo_bind_group: None,
             gpu_textures: HashMap::new(),
             bind_groups: HashMap::new(),
         }
@@ -129,6 +131,32 @@ impl TextureCache {
 
     pub fn font_bind_group(&self) -> &wgpu::BindGroup {
         &self.font_bind_group
+    }
+
+    pub fn ensure_brand_logo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.brand_logo_bind_group.is_some() {
+            return;
+        }
+        if let Ok(img) = image::load_from_memory(flopr_core::FLOPR_LOGO_256_PNG) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            self.brand_logo_bind_group = Some(create_bind_group_from_rgba(
+                device,
+                queue,
+                &self.bind_group_layout,
+                &self.sampler_linear,
+                w,
+                h,
+                rgba.as_raw(),
+                "flopr_brand_logo",
+            ));
+        }
+    }
+
+    pub fn brand_logo_bind_group(&self) -> &wgpu::BindGroup {
+        self.brand_logo_bind_group
+            .as_ref()
+            .unwrap_or(&self.white_bind_group)
     }
 
     pub fn create_linear_texture_and_bind_group(

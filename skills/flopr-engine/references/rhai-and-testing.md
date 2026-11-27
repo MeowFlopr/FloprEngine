@@ -15,7 +15,7 @@
 - Entity lookup & spawning: `find_id(name) -> int` (`-1` if not found); `find_by_name(name)` returns a `Map` with `.id`, `.name`, `.tag`, `.active`, `.x`, `.y`, `.z`, `.vx`, `.vy` (or `()`); `find_by_tag(tag)` returns active matches; `spawn_prefab(path, x, y[, name][, params])`.
 - Spatial queries & pathfinding: `raycast` / `raycast_mask`, `overlap_circle` / `overlap_box` / `point_query` (plus `*_mask`), and `find_path(tilemap_name, sx, sy, gx, gy, allow_diagonal)`.
 - Named animation clips: configure `clips` (`start_frame`, `end_frame`, `fps`, `looping`) on `SpriteAnimation` and switch cleanly with `play_anim("run")`, `stop_anim()`, and `get_anim()`. Calling `play_anim(clip)` on the already-playing clip keeps the current frame timer intact.
-- UI dialogue and transitions: use `set_ui_text(name, text)`, `set_ui_visible_chars(name, count)` (negative resets to show all; UTF-8/Cyrillic safe), `set_ui_alpha(name, alpha)`, `get_ui_value` / `set_ui_value`, and `tween_entity(id, "alpha", 0.0, 0.4, "ease_out")` on `Sprite2D` or `UiElement`.
+- UI dialogue and transitions: use `set_ui_text(name, text)`, `set_ui_visible_chars(name, count)` (negative resets to show all; UTF-8/Cyrillic safe), `set_ui_alpha(name, alpha)`, `set_ui_color(name, r, g, b, a)`, `set_ui_offset(name, x, y)`, `set_ui_size(name, w, h)` (plus `*_by_id` variants), `is_ui_hovered(name)` / `is_ui_hovered_by_id(id)`, `get_ui_value` / `set_ui_value`, and `tween_entity(id, "alpha", 0.0, 0.4, "ease_out")` on `Sprite2D` or `UiElement`.
 - Audio: `play_sfx_at(path, x, y, vol, max_dist)` + `set_audio_listener(x, y)` for spatial audio, `crossfade_music`, `play_ambient` / `stop_ambient`, plus `set_master_volume(v)`, `set_sfx_volume(v)`, and `set_music_volume(v)`.
 - Read per-entity tuning values with `get_param_or("key", default)` so prefabs and scene instances stay configurable without duplicating scripts.
 - Touch, mobile & gamepad: `touch_count()`, `touches()`, `touches_just_started()`, `touches_just_ended()`, `is_mobile()`, `platform()`, and `gamepad_axis` / `is_gamepad_down` / `is_gamepad_just_pressed`.
@@ -32,7 +32,7 @@
 2. Call `set_play_state` with `playing: true`.
 3. Use `simulate_input` (keyboard, mouse, and `touch_id` / `touch_phase` / `touch_pos`) and `step_simulation` (for example 10 to 60 frames) to test movement, jumping, collisions, triggers, combat/balance, animations, and UI widgets.
 4. Call `get_logs` and fix every error or warning before finishing.
-5. Call `screenshot` (supports `show_colliders: true` and `show_grid: true` for hitbox/layout checks) to render an offscreen PNG, then inspect it with `read_file` to verify camera framing, sprite visibility, layering, and HUD readability.
+5. Call `screenshot` (supports `show_colliders: true` and `show_grid: true` for hitbox/layout checks) to render an offscreen PNG, then inspect the returned image (or the saved PNG via your image-viewing tool) to verify camera framing, sprite visibility, layering, and HUD readability.
 6. Call `set_play_state` with `playing: false` when done testing.
 
 ## Export

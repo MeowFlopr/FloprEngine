@@ -1,4 +1,4 @@
-# Туториал по созданию 2D-игр в FloprEngine
+# Туториал по созданию 2D-игр в Flopr
 
 [English](TUTORIAL.md) | [Русский](TUTORIAL.ru.md)
 

@@ -319,6 +319,119 @@ impl EngineRuntime {
                     None,
                 ))
             }
+            "set_project_settings" => {
+                if self.world.project_config.is_none() {
+                    return Err(String::from("No project loaded"));
+                }
+                if let Some(cfg) = self.world.project_config.as_mut() {
+                    if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
+                        cfg.name = n.to_string();
+                    }
+                    if let Some(s) = args.get("start_scene").and_then(|v| v.as_str()) {
+                        cfg.start_scene = s.to_string();
+                    }
+                    if let Some(df) = args.get("default_font") {
+                        cfg.default_font = if df.is_null() {
+                            None
+                        } else {
+                            df.as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(ToString::to_string)
+                        };
+                    }
+                    if let Some(ws) = args.get("window_size").and_then(parse_u32_pair) {
+                        cfg.window_size = [ws[0].max(64), ws[1].max(64)];
+                    }
+                    if let Some(fs) = args.get("fullscreen").and_then(|v| v.as_bool()) {
+                        cfg.fullscreen = fs;
+                        self.world.fullscreen = fs;
+                    }
+                    if let Some(vs) = args.get("vsync").and_then(|v| v.as_bool()) {
+                        cfg.vsync = vs;
+                        self.world.vsync = vs;
+                    }
+                    if let Some(urs) = args.get("ui_reference_size").and_then(parse_vec2) {
+                        cfg.ui_reference_size = [urs[0].max(0.0), urs[1].max(0.0)];
+                    }
+                    if let Some(g) = args.get("gravity").and_then(parse_vec2) {
+                        cfg.gravity = g;
+                        self.world.gravity = g;
+                    }
+                    if let Some(im) = args.get("input_map").and_then(|v| v.as_object()) {
+                        for (action, keys_val) in im {
+                            if keys_val.is_null() {
+                                cfg.input_map.remove(action);
+                                self.world.input_map.remove(action);
+                            } else if let Some(arr) = keys_val.as_array() {
+                                let keys: Vec<String> = arr
+                                    .iter()
+                                    .filter_map(|k| k.as_str().map(ToString::to_string))
+                                    .collect();
+                                cfg.input_map.insert(action.clone(), keys.clone());
+                                self.world.input_map.insert(action.clone(), keys);
+                            }
+                        }
+                    }
+                    if let Some(st) = args.get("startup").and_then(|v| v.as_object()) {
+                        if let Some(v) = st.get("enabled").and_then(|v| v.as_bool()) {
+                            cfg.startup.enabled = v;
+                        }
+                        if let Some(mode) = st.get("logo_mode").and_then(|v| v.as_str()) {
+                            cfg.startup.logo_mode = match mode.trim().to_ascii_lowercase().as_str() {
+                                "custom_image" | "custom" => flopr_core::StartupLogoMode::CustomImage,
+                                "none" => flopr_core::StartupLogoMode::None,
+                                _ => flopr_core::StartupLogoMode::EngineLogo,
+                            };
+                        }
+                        if let Some(v) = st.get("custom_logo_path") {
+                            cfg.startup.custom_logo_path = if v.is_null() {
+                                None
+                            } else {
+                                v.as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(ToString::to_string)
+                            };
+                        }
+                        if let Some(c) = st.get("background_color").and_then(parse_color) {
+                            cfg.startup.background_color = c;
+                        }
+                        if let Some(c) = st.get("accent_color").and_then(parse_color) {
+                            cfg.startup.accent_color = c;
+                        }
+                        if let Some(v) = st.get("show_progress_bar").and_then(|v| v.as_bool()) {
+                            cfg.startup.show_progress_bar = v;
+                        }
+                        if let Some(v) = st.get("show_title").and_then(|v| v.as_bool()) {
+                            cfg.startup.show_title = v;
+                        }
+                        if let Some(v) = st.get("subtitle") {
+                            cfg.startup.subtitle = if v.is_null() {
+                                None
+                            } else {
+                                v.as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(ToString::to_string)
+                            };
+                        }
+                        if let Some(v) = st.get("skippable").and_then(|v| v.as_bool()) {
+                            cfg.startup.skippable = v;
+                        }
+                        if let Some(v) = st.get("min_duration").and_then(|v| v.as_f64()) {
+                            cfg.startup.min_duration = (v as f32).clamp(0.0, 10.0);
+                        }
+                        if let Some(v) = st.get("fade_out_secs").and_then(|v| v.as_f64()) {
+                            cfg.startup.fade_out_secs = (v as f32).clamp(0.0, 2.0);
+                        }
+                        if let Some(v) = st.get("scene_transition_overlay").and_then(|v| v.as_bool()) {
+                            cfg.startup.scene_transition_overlay = v;
+                        }
+                    }
+                }
+                self.world
+                    .save_project_config()
+                    .map_err(|e| e.to_string())?;
+                Ok((json!({ "project_config": self.world.project_config }), None))
+            }
             "query_entities" => {
                 let name_filter = args.get("name_contains").and_then(|v| v.as_str());
                 let tag_filter = args.get("tag").and_then(|v| v.as_str());
@@ -665,7 +778,7 @@ impl EngineRuntime {
                         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{game_title}</title>\n<style>html,body{{margin:0;height:100%;background:#0e1118;color:#e6edf7;font-family:sans-serif;display:flex;align-items:center;justify-content:center}}canvas{{width:100%;height:100%;max-width:1280px;max-height:720px;background:#000}}</style>\n</head>\n<body>\n<canvas id=\"flopr-canvas\"></canvas>\n<script type=\"module\" src=\"wasm_loader.js\"></script>\n</body>\n</html>\n"
                     );
                     let loader_js = "async function bootFloprWasm() {\n  const resp = await fetch('game.fpk');\n  if (!resp.ok) throw new Error('Failed to load game.fpk');\n  const packBytes = new Uint8Array(await resp.arrayBuffer());\n  window.FLOPR_PACK_BYTES = packBytes;\n  const wasmMod = await import('./flopr_player.js');\n  await wasmMod.default();\n}\nbootFloprWasm().catch((err) => console.error(err));\n";
-                    let readme = "FloprEngine WASM Web Bundle\n1. Install wasm target: rustup target add wasm32-unknown-unknown\n2. Install wasm-bindgen-cli: cargo install wasm-bindgen-cli\n3. Build player: cargo build -p flopr_player --target wasm32-unknown-unknown --release\n4. Bind JS glue into this folder: wasm-bindgen target/wasm32-unknown-unknown/release/flopr_player.wasm --out-dir <export_dir> --target web\n5. Serve this folder over HTTP (e.g. python -m http.server).\n";
+                    let readme = "Flopr WASM Web Bundle\n1. Install wasm target: rustup target add wasm32-unknown-unknown\n2. Install wasm-bindgen-cli: cargo install wasm-bindgen-cli\n3. Build player: cargo build -p flopr_player --target wasm32-unknown-unknown --release\n4. Bind JS glue into this folder: wasm-bindgen target/wasm32-unknown-unknown/release/flopr_player.wasm --out-dir <export_dir> --target web\n5. Serve this folder over HTTP (e.g. python -m http.server).\n";
                     let html_path = out_dir.join("index.html");
                     let js_path = out_dir.join("wasm_loader.js");
                     let readme_path = out_dir.join("README_WASM.txt");
@@ -1097,7 +1210,7 @@ impl EngineRuntime {
                         "position": "[x, y, z]",
                         "rotation_deg": "[rx, ry, rz]",
                         "scale": "[sx, sy, sz]",
-                        "sprite": { "size": "[w, h]", "color": "[r, g, b, a]", "layer": "i32", "texture": "string|null", "flip_x": "bool", "flip_y": "bool", "pixel_art": "bool", "sheet_grid": "[cols, rows]", "frame": "u32", "blend_mode": "alpha|additive", "parallax_factor": "[px, py]", "uv_scale": "[su, sv]", "uv_offset": "[ou, ov]", "y_sort": "bool", "nine_slice": "[l, t, r, b]|null", "clip_rect": "[x, y, w, h]|null", "shader": "string|null", "shader_params": "[x, y, z, w]" },
+                        "sprite": { "size": "[w, h]", "pivot": "[px, py] ([0.5,0.5]=center, [0.5,0]=bottom-center)", "color": "[r, g, b, a] (sRGB 0..1)", "layer": "i32", "texture": "string|null", "flip_x": "bool", "flip_y": "bool", "pixel_art": "bool", "sheet_grid": "[cols, rows]", "frame": "u32", "blend_mode": "alpha|additive", "parallax_factor": "[px, py]", "uv_scale": "[su, sv]", "uv_offset": "[ou, ov]", "y_sort": "bool", "y_sort_offset": "f32 (local Y foot offset for y_sort)", "nine_slice": "[l, t, r, b]|null", "clip_rect": "[x, y, w, h]|null", "shader": "string|null", "shader_params": "[x, y, z, w]" },
                         "animation": {
                             "fps": "f32",
                             "start_frame": "u32",
@@ -1115,11 +1228,13 @@ impl EngineRuntime {
                             "size": "[w, h]",
                             "layer": "i32",
                             "visible": "bool",
+                            "show_focus_ring": "bool",
+                            "focus_color": "[r, g, b, a]",
                             "kind": "panel|label|progress_bar|button|image|hbox|vbox|margin",
-                            "label_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "font": "string|null", "align": "left|center|right", "wrap": "bool", "visible_chars": "u32|null" },
-                            "panel_fields": { "color": "[r, g, b, a]", "border_color": "[r, g, b, a]", "border_width": "f32" },
+                            "label_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "font": "string|null", "align": "left|center|right", "wrap": "bool", "visible_chars": "u32|null", "shadow_color": "[r, g, b, a]|null", "shadow_offset": "[x, y]" },
+                            "panel_fields": { "color": "[r, g, b, a]", "border_color": "[r, g, b, a]", "border_width": "f32", "corner_radius": "f32", "texture": "string|null", "pixel_art": "bool", "nine_slice": "[l, t, r, b]|null", "shadow_color": "[r, g, b, a]|null", "shadow_offset": "[x, y]" },
                             "progress_bar_fields": { "value": "f32", "max": "f32", "fill_color": "[r, g, b, a]", "bg_color": "[r, g, b, a]" },
-                            "button_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "hover_color": "[r, g, b, a]", "text_color": "[r, g, b, a]", "event": "string", "font": "string|null", "texture": "string|null", "pixel_art": "bool", "nine_slice": "[l, t, r, b]|null" },
+                            "button_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "hover_color": "[r, g, b, a]", "pressed_color": "[r, g, b, a]|null", "border_color": "[r, g, b, a]", "border_width": "f32", "corner_radius": "f32", "text_color": "[r, g, b, a]", "event": "string", "font": "string|null", "texture": "string|null", "pixel_art": "bool", "nine_slice": "[l, t, r, b]|null" },
                             "image_fields": { "texture": "string", "color": "[r, g, b, a]", "pixel_art": "bool", "sheet_grid": "[cols, rows]", "frame": "u32", "nine_slice": "[l, t, r, b]|null" },
                             "container_fields": { "spacing": "f32", "padding": "f32|[h, v]|[l, t, r, b]", "bg_color": "[r, g, b, a]" }
                         },
@@ -1127,7 +1242,7 @@ impl EngineRuntime {
                         "velocity": { "linear": "[vx, vy, vz]", "angular_deg": "[ax, ay, az]" },
                         "collider2d": { "shape": "box|circle", "radius": "f32", "half_extents": "[hw, hh]", "offset": "[ox, oy]", "is_static": "bool", "is_trigger": "bool", "is_one_way": "bool", "ccd": "bool", "restitution": "f32", "layer": "u32", "mask": "u32" },
                         "rigidbody2d": { "gravity_scale": "f32", "drag": "f32", "max_speed": "f32", "mass": "f32", "friction": "f32" },
-                        "camera": { "mode": "ortho2d|perspective3d", "zoom": "f32", "virtual_height": "f32|null", "fov_deg": "f32", "target": "[x, y, z]", "active": "bool", "clear_color": "[r, g, b, a]", "follow_target": "string|null", "follow_smooth": "f32", "bounds_min": "[x, y]|null", "bounds_max": "[x, y]|null" },
+                        "camera": { "mode": "ortho2d|perspective3d", "zoom": "f32", "virtual_width": "f32|null", "virtual_height": "f32|null", "aspect_mode": "expand|fit|cover", "fov_deg": "f32", "target": "[x, y, z]", "active": "bool", "clear_color": "[r, g, b, a] (sRGB 0..1)", "follow_target": "string|null", "follow_smooth": "f32", "bounds_min": "[x, y]|null", "bounds_max": "[x, y]|null" },
                         "light2d": { "color": "[r, g, b]", "intensity": "f32", "radius": "f32", "enabled": "bool" },
                         "anim_player": { "current_clip": "string", "playing": "bool", "speed": "f32", "clips": "{ clip: { duration, looping, tracks, events } }" },
                         "script_path": "string|null",
@@ -1539,6 +1654,9 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             if let Some(size) = sp_val.get("size").and_then(parse_vec2) {
                 sp.size = size;
             }
+            if let Some(pivot) = sp_val.get("pivot").and_then(parse_vec2) {
+                sp.pivot = pivot;
+            }
             if let Some(color) = sp_val.get("color").and_then(parse_color) {
                 sp.color = color;
             }
@@ -1588,6 +1706,9 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             }
             if let Some(ys) = sp_val.get("y_sort").and_then(|v| v.as_bool()) {
                 sp.y_sort = ys;
+            }
+            if let Some(yso) = sp_val.get("y_sort_offset").and_then(|v| v.as_f64()) {
+                sp.y_sort_offset = yso as f32;
             }
             if let Some(ns) = sp_val.get("nine_slice") {
                 sp.nine_slice = if ns.is_null() {
@@ -1825,6 +1946,12 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             if let Some(vis) = ui_val.get("visible").and_then(|v| v.as_bool()) {
                 ui.visible = vis;
             }
+            if let Some(sfr) = ui_val.get("show_focus_ring").and_then(|v| v.as_bool()) {
+                ui.show_focus_ring = sfr;
+            }
+            if let Some(fc) = ui_val.get("focus_color") {
+                ui.focus_color = if fc.is_null() { None } else { parse_color(fc) };
+            }
             let kind_name = ui_val.get("kind").and_then(|v| v.as_str());
             if let Some(kn) = kind_name {
                 ui.kind = match kn.to_ascii_lowercase().as_str() {
@@ -1841,6 +1968,25 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .get("border_width")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(2.0) as f32,
+                        corner_radius: ui_val
+                            .get("corner_radius")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0) as f32,
+                        texture: ui_val
+                            .get("texture")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToString::to_string),
+                        pixel_art: ui_val
+                            .get("pixel_art")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
+                        nine_slice: parse_padding(ui_val.get("nine_slice")),
+                        shadow_color: ui_val.get("shadow_color").and_then(parse_color),
+                        shadow_offset: ui_val
+                            .get("shadow_offset")
+                            .and_then(parse_vec2)
+                            .unwrap_or([0.0, 2.0]),
                     },
                     "progress_bar" | "progressbar" => UiKind::ProgressBar {
                         value: ui_val.get("value").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32,
@@ -1896,6 +2042,19 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .and_then(|v| v.as_bool())
                             .unwrap_or(true),
                         nine_slice: parse_padding(ui_val.get("nine_slice")),
+                        corner_radius: ui_val
+                            .get("corner_radius")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0) as f32,
+                        border_color: ui_val
+                            .get("border_color")
+                            .and_then(parse_color)
+                            .unwrap_or([0.0; 4]),
+                        border_width: ui_val
+                            .get("border_width")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0) as f32,
+                        pressed_color: ui_val.get("pressed_color").and_then(parse_color),
                     },
                     "image" => UiKind::Image {
                         texture: ui_val
@@ -2109,6 +2268,11 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .get("visible_chars")
                             .and_then(|v| v.as_u64())
                             .map(|n| n as u32),
+                        shadow_color: ui_val.get("shadow_color").and_then(parse_color),
+                        shadow_offset: ui_val
+                            .get("shadow_offset")
+                            .and_then(parse_vec2)
+                            .unwrap_or([0.0, 0.0]),
                     },
                 };
             } else {
@@ -2121,6 +2285,8 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         align,
                         wrap,
                         visible_chars,
+                        shadow_color,
+                        shadow_offset,
                     } => {
                         if let Some(t) = ui_val.get("text").and_then(|v| v.as_str()) {
                             *text = t.to_string();
@@ -2150,6 +2316,12 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                                 vc.as_u64().map(|n| n as u32)
                             };
                         }
+                        if let Some(sc) = ui_val.get("shadow_color") {
+                            *shadow_color = if sc.is_null() { None } else { parse_color(sc) };
+                        }
+                        if let Some(so) = ui_val.get("shadow_offset").and_then(parse_vec2) {
+                            *shadow_offset = so;
+                        }
                     }
                     UiKind::ProgressBar {
                         value,
@@ -2174,6 +2346,12 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         color,
                         border_color,
                         border_width,
+                        corner_radius,
+                        texture,
+                        pixel_art,
+                        nine_slice,
+                        shadow_color,
+                        shadow_offset,
                     } => {
                         if let Some(c) = ui_val.get("color").and_then(parse_color) {
                             *color = c;
@@ -2183,6 +2361,31 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         }
                         if let Some(bw) = ui_val.get("border_width").and_then(|v| v.as_f64()) {
                             *border_width = bw as f32;
+                        }
+                        if let Some(cr) = ui_val.get("corner_radius").and_then(|v| v.as_f64()) {
+                            *corner_radius = cr as f32;
+                        }
+                        if let Some(tval) = ui_val.get("texture") {
+                            *texture = tval
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(ToString::to_string);
+                        }
+                        if let Some(pa) = ui_val.get("pixel_art").and_then(|v| v.as_bool()) {
+                            *pixel_art = pa;
+                        }
+                        if let Some(ns_val) = ui_val.get("nine_slice") {
+                            *nine_slice = if ns_val.is_null() {
+                                None
+                            } else {
+                                parse_padding(Some(ns_val))
+                            };
+                        }
+                        if let Some(sc) = ui_val.get("shadow_color") {
+                            *shadow_color = if sc.is_null() { None } else { parse_color(sc) };
+                        }
+                        if let Some(so) = ui_val.get("shadow_offset").and_then(parse_vec2) {
+                            *shadow_offset = so;
                         }
                     }
                     UiKind::Button {
@@ -2196,6 +2399,10 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         texture,
                         pixel_art,
                         nine_slice,
+                        corner_radius,
+                        border_color,
+                        border_width,
+                        pressed_color,
                     } => {
                         if let Some(t) = ui_val.get("text").and_then(|v| v.as_str()) {
                             *text = t.to_string();
@@ -2236,6 +2443,18 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             } else {
                                 parse_padding(Some(ns_val))
                             };
+                        }
+                        if let Some(cr) = ui_val.get("corner_radius").and_then(|v| v.as_f64()) {
+                            *corner_radius = cr as f32;
+                        }
+                        if let Some(c) = ui_val.get("border_color").and_then(parse_color) {
+                            *border_color = c;
+                        }
+                        if let Some(bw) = ui_val.get("border_width").and_then(|v| v.as_f64()) {
+                            *border_width = bw as f32;
+                        }
+                        if let Some(pc) = ui_val.get("pressed_color") {
+                            *pressed_color = if pc.is_null() { None } else { parse_color(pc) };
                         }
                     }
                     UiKind::Image {
@@ -2592,11 +2811,25 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             if let Some(bmax) = cam_val.get("bounds_max") {
                 cam.bounds_max = if bmax.is_null() { None } else { parse_vec2(bmax) };
             }
+            if let Some(vw) = cam_val.get("virtual_width") {
+                cam.virtual_width = if vw.is_null() {
+                    None
+                } else {
+                    vw.as_f64().map(|v| (v as f32).max(1.0))
+                };
+            }
             if let Some(vh) = cam_val.get("virtual_height") {
                 cam.virtual_height = if vh.is_null() {
                     None
                 } else {
                     vh.as_f64().map(|v| (v as f32).max(1.0))
+                };
+            }
+            if let Some(am) = cam_val.get("aspect_mode").and_then(|v| v.as_str()) {
+                cam.aspect_mode = match am.to_ascii_lowercase().as_str() {
+                    "fit" => flopr_core::CameraAspectMode::Fit,
+                    "cover" => flopr_core::CameraAspectMode::Cover,
+                    _ => flopr_core::CameraAspectMode::Expand,
                 };
             }
             if let Some(mode_str) = cam_val.get("mode").and_then(|v| v.as_str()) {
@@ -2737,7 +2970,7 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "open_project",
-            "description": "Open an existing FloprEngine project directory containing project.ron.",
+            "description": "Open an existing Flopr project directory containing project.ron.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -2746,7 +2979,7 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "create_project",
-            "description": "Create and open a new FloprEngine project directory with project.ron, scenes/main.ron, scripts/, prefabs/, assets/textures/, assets/audio/.",
+            "description": "Create and open a new Flopr project directory with project.ron, scenes/main.ron, scripts/, prefabs/, assets/textures/, assets/audio/.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3176,6 +3409,41 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "ambient_color": { "type": "array", "items": { "type": "number" } },
                     "light_dir": { "type": "array", "items": { "type": "number" } }
+                }
+            }
+        }),
+        json!({
+            "name": "set_project_settings",
+            "description": "Update project-wide settings in project.ron (default_font, window_size, fullscreen, vsync, ui_reference_size, gravity, input_map, startup, start_scene, name) and persist to disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "start_scene": { "type": "string" },
+                    "default_font": { "description": "Relative TTF/OTF path, \"system\", or null to clear" },
+                    "window_size": { "type": "array", "items": { "type": "integer" } },
+                    "fullscreen": { "type": "boolean" },
+                    "vsync": { "type": "boolean" },
+                    "ui_reference_size": { "type": "array", "items": { "type": "number" } },
+                    "gravity": { "type": "array", "items": { "type": "number" } },
+                    "input_map": { "type": "object" },
+                    "startup": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "logo_mode": { "type": "string", "enum": ["engine_logo", "custom_image", "none"] },
+                            "custom_logo_path": { "description": "Relative image path or null" },
+                            "background_color": { "type": "array", "items": { "type": "number" } },
+                            "accent_color": { "type": "array", "items": { "type": "number" } },
+                            "show_progress_bar": { "type": "boolean" },
+                            "show_title": { "type": "boolean" },
+                            "subtitle": { "description": "Optional subtitle or null" },
+                            "skippable": { "type": "boolean" },
+                            "min_duration": { "type": "number" },
+                            "fade_out_secs": { "type": "number" },
+                            "scene_transition_overlay": { "type": "boolean" }
+                        }
+                    }
                 }
             }
         }),
@@ -3994,5 +4262,113 @@ mod tests {
             None,
         );
         assert!(!missing.ok);
+    }
+
+    #[test]
+    fn set_project_settings_and_new_fields_roundtrip() {
+        let dir = std::env::temp_dir().join("flopr_mcp_project_settings_test");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut rt = EngineRuntime::new_headless();
+        let created = rt.execute_tool(
+            "create_project",
+            &json!({ "name": "SettingsTest", "path": dir.display().to_string() }),
+            None,
+        );
+        assert!(created.ok);
+
+        let updated = rt.execute_tool(
+            "set_project_settings",
+            &json!({
+                "default_font": "assets/fonts/ui.ttf",
+                "window_size": [1600, 900],
+                "fullscreen": true,
+                "vsync": false,
+                "ui_reference_size": [1920.0, 1080.0],
+                "gravity": [0.0, 0.0],
+                "startup": {
+                    "enabled": true,
+                    "logo_mode": "custom_image",
+                    "custom_logo_path": "assets/textures/splash.png",
+                    "min_duration": 0.4,
+                    "scene_transition_overlay": false
+                }
+            }),
+            None,
+        );
+        assert!(updated.ok, "set_project_settings failed: {:?}", updated.error);
+
+        let mut rt2 = EngineRuntime::new_headless();
+        rt2.open_project(&dir).unwrap();
+        let cfg = rt2.world.project_config.as_ref().unwrap();
+        assert_eq!(cfg.default_font.as_deref(), Some("assets/fonts/ui.ttf"));
+        assert_eq!(cfg.window_size, [1600, 900]);
+        assert!(cfg.fullscreen);
+        assert!(!cfg.vsync);
+        assert_eq!(cfg.ui_reference_size, [1920.0, 1080.0]);
+        assert_eq!(cfg.gravity, [0.0, 0.0]);
+        assert_eq!(
+            cfg.startup.logo_mode,
+            flopr_core::StartupLogoMode::CustomImage
+        );
+        assert_eq!(
+            cfg.startup.custom_logo_path.as_deref(),
+            Some("assets/textures/splash.png")
+        );
+        assert_eq!(cfg.startup.min_duration, 0.4);
+        assert!(!cfg.startup.scene_transition_overlay);
+
+        let sp = rt2.execute_tool(
+            "spawn_entities",
+            &json!({
+                "entities": [
+                    {
+                        "name": "Prop",
+                        "sprite": { "size": [32.0, 64.0], "pivot": [0.5, 0.0], "y_sort": true, "y_sort_offset": -4.0 }
+                    },
+                    {
+                        "name": "Cam",
+                        "camera": { "mode": "ortho2d", "virtual_width": 640.0, "virtual_height": 360.0, "aspect_mode": "fit" }
+                    },
+                    {
+                        "name": "Card",
+                        "ui": { "kind": "panel", "show_focus_ring": false, "focus_color": [1.0, 0.0, 0.0, 1.0], "corner_radius": 10.0, "shadow_color": [0.0, 0.0, 0.0, 0.5], "shadow_offset": [3.0, 4.0] }
+                    },
+                    {
+                        "name": "Btn",
+                        "ui": { "kind": "button", "pressed_color": [0.1, 0.2, 0.3, 1.0], "border_width": 2.0, "corner_radius": 6.0 }
+                    },
+                    {
+                        "name": "Lbl",
+                        "ui": { "kind": "label", "shadow_color": [0.0, 0.0, 0.0, 0.8], "shadow_offset": [1.0, 2.0] }
+                    }
+                ]
+            }),
+            None,
+        );
+        assert!(sp.ok, "spawn failed: {:?}", sp.error);
+
+        let prop = rt2.world.get_entity_data(sp.result["entities"][0]["id"].as_u64().unwrap()).unwrap();
+        let ps = prop.sprite.unwrap();
+        assert_eq!(ps.pivot, [0.5, 0.0]);
+        assert_eq!(ps.y_sort_offset, -4.0);
+
+        let cam = rt2.world.get_entity_data(sp.result["entities"][1]["id"].as_u64().unwrap()).unwrap();
+        let cc = cam.camera.unwrap();
+        assert_eq!(cc.virtual_width, Some(640.0));
+        assert_eq!(cc.aspect_mode, flopr_core::CameraAspectMode::Fit);
+
+        let card = rt2.world.get_entity_data(sp.result["entities"][2]["id"].as_u64().unwrap()).unwrap().ui.unwrap();
+        assert!(!card.show_focus_ring);
+        assert_eq!(card.focus_color, Some([1.0, 0.0, 0.0, 1.0]));
+        assert!(matches!(card.kind, UiKind::Panel { corner_radius, shadow_color, shadow_offset, .. } if (corner_radius - 10.0).abs() < 1e-4 && shadow_color.is_some() && shadow_offset == [3.0, 4.0]));
+
+        let btn = rt2.world.get_entity_data(sp.result["entities"][3]["id"].as_u64().unwrap()).unwrap().ui.unwrap();
+        assert!(matches!(btn.kind, UiKind::Button { corner_radius, border_width, pressed_color, .. } if (corner_radius - 6.0).abs() < 1e-4 && (border_width - 2.0).abs() < 1e-4 && pressed_color.is_some()));
+
+        let lbl = rt2.world.get_entity_data(sp.result["entities"][4]["id"].as_u64().unwrap()).unwrap().ui.unwrap();
+        assert!(matches!(lbl.kind, UiKind::Label { shadow_color, shadow_offset, .. } if shadow_color.is_some() && shadow_offset == [1.0, 2.0]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

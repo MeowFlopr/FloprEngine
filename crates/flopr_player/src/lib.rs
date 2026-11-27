@@ -1,6 +1,6 @@
 use flopr_audio::AudioEngine;
-use flopr_core::{EngineWorld, LogLevel, WindowCommand};
-use flopr_render::{RenderOptions, SceneRenderer};
+use flopr_core::{AssetPack, EngineWorld, LogLevel, StartupConfig, WindowCommand};
+use flopr_render::{LoadingOverlayState, RenderOptions, SceneRenderer};
 use flopr_script::ScriptHost;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,10 +20,23 @@ struct PlayerGpu {
     renderer: SceneRenderer,
 }
 
+#[derive(Clone)]
 pub enum PlayerSource {
     ProjectDir(PathBuf),
     PackFile(PathBuf),
     PackBytes(Vec<u8>),
+}
+
+enum BootPhase {
+    OpenSource(PlayerSource),
+    LoadScene {
+        scene_rel: String,
+        is_project_dir: bool,
+    },
+    CompileScripts,
+    WarmupGpu,
+    HoldOrFade,
+    Playing,
 }
 
 pub struct PlayerApp {
@@ -38,6 +51,12 @@ pub struct PlayerApp {
     gpu: Option<PlayerGpu>,
     last_frame: Instant,
     accum_dt: f32,
+    boot_phase: BootPhase,
+    boot_elapsed: f32,
+    boot_fade_elapsed: Option<f32>,
+    boot_skipped: bool,
+    pending_scene_transition: Option<String>,
+    scene_transition_fade: Option<f32>,
 }
 
 impl PlayerApp {
@@ -48,31 +67,18 @@ impl PlayerApp {
             eprintln!("[audio] {err}");
             world.log(LogLevel::Warn, "audio", err.to_string());
         }
-        let mut scripts = ScriptHost::new();
-        let res = match &source {
-            PlayerSource::ProjectDir(p) => world.open_project(p),
-            PlayerSource::PackFile(p) => world.open_pack(p),
-            PlayerSource::PackBytes(bytes) => world.open_pack_bytes(bytes),
-        };
-        if let Err(err) = res {
-            let label = match &source {
-                PlayerSource::ProjectDir(p) | PlayerSource::PackFile(p) => p.display().to_string(),
-                PlayerSource::PackBytes(bytes) => format!("embedded pack ({} bytes)", bytes.len()),
-            };
-            world.log(
-                LogLevel::Error,
-                "player",
-                format!("Failed to open {label}: {err}"),
-            );
-        } else {
-            scripts.reload_if_changed(&mut world);
+        if let PlayerSource::ProjectDir(ref dir) = source
+            && let Ok(cfg) = EngineWorld::peek_project_config_dir(dir)
+        {
+            world.fullscreen = cfg.fullscreen;
+            world.vsync = cfg.vsync;
+            world.project_config = Some(cfg);
         }
-        world.playing = true;
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         let gilrs = gilrs::Gilrs::new().ok();
         Self {
             world,
-            scripts,
+            scripts: ScriptHost::new(),
             audio,
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             gilrs,
@@ -82,16 +88,137 @@ impl PlayerApp {
             gpu: None,
             last_frame: Instant::now(),
             accum_dt: 0.0,
+            boot_phase: BootPhase::OpenSource(source),
+            boot_elapsed: 0.0,
+            boot_fade_elapsed: None,
+            boot_skipped: false,
+            pending_scene_transition: None,
+            scene_transition_fade: None,
+        }
+    }
+
+    fn startup_config(&self) -> StartupConfig {
+        self.world
+            .project_config
+            .as_ref()
+            .map(|c| c.startup.clone())
+            .unwrap_or_default()
+    }
+
+    fn game_title(&self) -> &str {
+        self.world
+            .project_config
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Flopr")
+    }
+
+    fn run_one_boot_stage(&mut self, gpu: &mut PlayerGpu) -> bool {
+        let phase = std::mem::replace(&mut self.boot_phase, BootPhase::HoldOrFade);
+        match phase {
+            BootPhase::OpenSource(source) => {
+                let res = match &source {
+                    PlayerSource::ProjectDir(p) => {
+                        self.world.open_project_manifest_only(p).map(|s| (s, true))
+                    }
+                    PlayerSource::PackFile(p) => AssetPack::from_file(p).and_then(|pack| {
+                        self.world
+                            .open_pack_manifest_only(Arc::new(pack), p.parent().map(PathBuf::from))
+                            .map(|s| (s, false))
+                    }),
+                    PlayerSource::PackBytes(bytes) => AssetPack::from_bytes(bytes).and_then(|pack| {
+                        self.world
+                            .open_pack_manifest_only(Arc::new(pack), None)
+                            .map(|s| (s, false))
+                    }),
+                };
+                match res {
+                    Ok((scene_rel, is_project_dir)) => {
+                        gpu.window.set_title(self.game_title());
+                        #[cfg(not(target_os = "android"))]
+                        if let Some(cfg) = &self.world.project_config {
+                            let mode = if cfg.fullscreen {
+                                Some(winit::window::Fullscreen::Borderless(None))
+                            } else {
+                                None
+                            };
+                            gpu.window.set_fullscreen(mode);
+                            gpu.surface_config.present_mode = if cfg.vsync {
+                                wgpu::PresentMode::AutoVsync
+                            } else {
+                                wgpu::PresentMode::AutoNoVsync
+                            };
+                            gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                        }
+                        self.boot_phase = BootPhase::LoadScene {
+                            scene_rel,
+                            is_project_dir,
+                        };
+                    }
+                    Err(err) => {
+                        let label = match &source {
+                            PlayerSource::ProjectDir(p) | PlayerSource::PackFile(p) => {
+                                p.display().to_string()
+                            }
+                            PlayerSource::PackBytes(bytes) => {
+                                format!("embedded pack ({} bytes)", bytes.len())
+                            }
+                        };
+                        self.world.log(
+                            LogLevel::Error,
+                            "player",
+                            format!("Failed to open {label}: {err}"),
+                        );
+                        self.boot_phase = BootPhase::HoldOrFade;
+                    }
+                }
+                true
+            }
+            BootPhase::LoadScene {
+                scene_rel,
+                is_project_dir,
+            } => {
+                let res = if is_project_dir {
+                    let root = self
+                        .world
+                        .project_root
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    self.world.load_scene_file(root.join(&scene_rel))
+                } else {
+                    self.world.load_scene(&scene_rel)
+                };
+                if let Err(err) = res {
+                    self.world.log(
+                        LogLevel::Error,
+                        "player",
+                        format!("Failed to load start scene '{scene_rel}': {err}"),
+                    );
+                }
+                self.boot_phase = BootPhase::CompileScripts;
+                true
+            }
+            BootPhase::CompileScripts => {
+                self.scripts.reload_if_changed(&mut self.world);
+                self.boot_phase = BootPhase::WarmupGpu;
+                true
+            }
+            BootPhase::WarmupGpu => {
+                gpu.renderer
+                    .warmup_world_textures(&gpu.device, &gpu.queue, &self.world);
+                self.boot_phase = BootPhase::HoldOrFade;
+                false
+            }
+            other => {
+                self.boot_phase = other;
+                false
+            }
         }
     }
 
     fn init_gpu(&mut self, event_loop: &ActiveEventLoop) {
-        let title = self
-            .world
-            .project_config
-            .as_ref()
-            .map(|c| c.name.as_str())
-            .unwrap_or("FloprPlayer");
+        let title = self.game_title();
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes().with_title(title);
         #[cfg(not(target_os = "android"))]
@@ -219,27 +346,83 @@ impl PlayerApp {
             poll_gilrs_into_input(gilrs, &mut self.gamepad_ids, &mut self.world.input);
         }
 
-        self.world.input.mouse_world =
-            self.world
-                .screen_to_world_2d(self.world.input.mouse_pos, self.world.viewport_size, None);
-
-        let fixed_dt = self
-            .world
-            .project_config
-            .as_ref()
-            .map(|c| c.fixed_dt)
-            .unwrap_or(1.0 / 60.0);
-        self.accum_dt += dt;
-        let mut steps = 0;
-        while self.accum_dt >= fixed_dt && steps < 4 {
-            self.step_simulation(fixed_dt);
-            self.accum_dt -= fixed_dt;
-            steps += 1;
-        }
-
         let Some(mut gpu) = self.gpu.take() else {
             return;
         };
+
+        let mut startup = self.startup_config();
+        if !startup.enabled
+            && !matches!(self.boot_phase, BootPhase::Playing)
+        {
+            while self.run_one_boot_stage(&mut gpu) {}
+            self.boot_phase = BootPhase::Playing;
+            self.world.playing = true;
+            self.boot_fade_elapsed = None;
+            startup = self.startup_config();
+        }
+
+        if let Some(next_scene) = self.pending_scene_transition.take() {
+            if let Err(err) = self.world.load_scene(&next_scene) {
+                self.world.log(
+                    LogLevel::Error,
+                    "script",
+                    format!("Failed to load scene '{next_scene}': {err}"),
+                );
+            } else {
+                self.scripts.reload_if_changed(&mut self.world);
+                gpu.renderer
+                    .warmup_world_textures(&gpu.device, &gpu.queue, &self.world);
+            }
+            self.scene_transition_fade = if startup.fade_out_secs > 0.0 {
+                Some(0.0)
+            } else {
+                None
+            };
+        }
+
+        let is_booting = !matches!(self.boot_phase, BootPhase::Playing);
+        if is_booting {
+            self.boot_elapsed += dt;
+            if matches!(self.boot_phase, BootPhase::HoldOrFade)
+                && (self.boot_elapsed >= startup.min_duration.max(0.0) || self.boot_skipped)
+            {
+                self.boot_phase = BootPhase::Playing;
+                self.world.playing = true;
+                self.boot_fade_elapsed = if startup.fade_out_secs > 0.0 {
+                    Some(0.0)
+                } else {
+                    None
+                };
+            }
+        }
+
+        if matches!(self.boot_phase, BootPhase::Playing) {
+            self.world.input.mouse_world = self.world.screen_to_world_2d(
+                self.world.input.mouse_pos,
+                self.world.viewport_size,
+                None,
+            );
+
+            let fixed_dt = self
+                .world
+                .project_config
+                .as_ref()
+                .map(|c| c.fixed_dt)
+                .unwrap_or(1.0 / 60.0);
+            self.accum_dt += dt;
+            let mut steps = 0;
+            while self.accum_dt >= fixed_dt && steps < 4 {
+                self.step_simulation(fixed_dt);
+                if startup.scene_transition_overlay
+                    && self.world.pending_scene_load.is_some()
+                {
+                    self.pending_scene_transition = self.world.pending_scene_load.take();
+                    break;
+                }
+                self.accum_dt -= fixed_dt;
+                steps += 1;
+            }
+        }
 
         let win_cmds = self.world.take_window_commands();
         for cmd in win_cmds {
@@ -322,25 +505,138 @@ impl PlayerApp {
                 label: Some("player_frame_encoder"),
             });
 
-        gpu.renderer.render_world(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            &frame_view,
-            gpu.surface_config.width,
-            gpu.surface_config.height,
-            &self.world,
-            RenderOptions {
-                show_grid: false,
-                show_colliders: false,
-                show_camera_bounds: false,
-                show_ui: true,
-                ..Default::default()
-            },
-        );
+        let title = self.game_title().to_string();
+        match &self.boot_phase {
+            BootPhase::Playing => {
+                gpu.renderer.render_world(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &frame_view,
+                    gpu.surface_config.width,
+                    gpu.surface_config.height,
+                    &self.world,
+                    RenderOptions {
+                        show_grid: false,
+                        show_colliders: false,
+                        show_camera_bounds: false,
+                        show_ui: true,
+                        ..Default::default()
+                    },
+                );
+
+                if self.pending_scene_transition.is_some() {
+                    let overlay = LoadingOverlayState {
+                        config: &startup,
+                        title: &title,
+                        stage_label: "Loading scene...",
+                        progress: 0.48,
+                        elapsed: 0.15,
+                        overlay_alpha: 1.0,
+                        clear_background: false,
+                    };
+                    gpu.renderer.render_loading_overlay(
+                        &gpu.device,
+                        &gpu.queue,
+                        &mut encoder,
+                        &frame_view,
+                        gpu.surface_config.width,
+                        gpu.surface_config.height,
+                        &self.world,
+                        &overlay,
+                    );
+                } else if let Some(fade_t) = self.boot_fade_elapsed.as_mut() {
+                    *fade_t += dt;
+                    let dur = startup.fade_out_secs.max(0.05);
+                    let alpha = (1.0 - (*fade_t / dur)).clamp(0.0, 1.0);
+                    if alpha > 0.004 {
+                        let overlay = LoadingOverlayState {
+                            config: &startup,
+                            title: &title,
+                            stage_label: "Ready",
+                            progress: 1.0,
+                            elapsed: self.boot_elapsed + *fade_t,
+                            overlay_alpha: alpha,
+                            clear_background: false,
+                        };
+                        gpu.renderer.render_loading_overlay(
+                            &gpu.device,
+                            &gpu.queue,
+                            &mut encoder,
+                            &frame_view,
+                            gpu.surface_config.width,
+                            gpu.surface_config.height,
+                            &self.world,
+                            &overlay,
+                        );
+                    } else {
+                        self.boot_fade_elapsed = None;
+                    }
+                } else if let Some(fade_t) = self.scene_transition_fade.as_mut() {
+                    *fade_t += dt;
+                    let dur = startup.fade_out_secs.min(0.22).max(0.05);
+                    let alpha = (1.0 - (*fade_t / dur)).clamp(0.0, 1.0);
+                    if alpha > 0.004 {
+                        let overlay = LoadingOverlayState {
+                            config: &startup,
+                            title: &title,
+                            stage_label: "Ready",
+                            progress: 1.0,
+                            elapsed: 0.25 + *fade_t,
+                            overlay_alpha: alpha,
+                            clear_background: false,
+                        };
+                        gpu.renderer.render_loading_overlay(
+                            &gpu.device,
+                            &gpu.queue,
+                            &mut encoder,
+                            &frame_view,
+                            gpu.surface_config.width,
+                            gpu.surface_config.height,
+                            &self.world,
+                            &overlay,
+                        );
+                    } else {
+                        self.scene_transition_fade = None;
+                    }
+                }
+            }
+            phase => {
+                let (progress, label) = match phase {
+                    BootPhase::OpenSource(_) => (0.18, "Loading project..."),
+                    BootPhase::LoadScene { .. } => (0.48, "Loading scene..."),
+                    BootPhase::CompileScripts => (0.76, "Compiling scripts..."),
+                    BootPhase::WarmupGpu => (0.94, "Preparing textures..."),
+                    BootPhase::HoldOrFade => (1.0, "Ready"),
+                    BootPhase::Playing => (1.0, ""),
+                };
+                let overlay = LoadingOverlayState {
+                    config: &startup,
+                    title: &title,
+                    stage_label: label,
+                    progress,
+                    elapsed: self.boot_elapsed,
+                    overlay_alpha: 1.0,
+                    clear_background: true,
+                };
+                gpu.renderer.render_loading_overlay(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &frame_view,
+                    gpu.surface_config.width,
+                    gpu.surface_config.height,
+                    &self.world,
+                    &overlay,
+                );
+            }
+        }
 
         gpu.queue.submit(Some(encoder.finish()));
         gpu.queue.present(frame);
+        if !matches!(self.boot_phase, BootPhase::Playing | BootPhase::HoldOrFade) {
+            self.run_one_boot_stage(&mut gpu);
+        }
         gpu.window.request_redraw();
         self.gpu = Some(gpu);
     }
@@ -408,8 +704,14 @@ impl ApplicationHandler for PlayerApp {
                         } else {
                             Some(winit::window::Fullscreen::Borderless(None))
                         };
+                        self.world.fullscreen = next.is_some();
                         gpu.window.set_fullscreen(next);
                     }
+                }
+                if state == ElementState::Pressed && self.startup_config().skippable {
+                    self.boot_skipped = true;
+                    self.boot_fade_elapsed = None;
+                    self.scene_transition_fade = None;
                 }
                 if state == ElementState::Pressed
                     && let Some(txt) = text
@@ -432,6 +734,11 @@ impl ApplicationHandler for PlayerApp {
                         .screen_to_world_2d(mp, self.world.viewport_size, None);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed && self.startup_config().skippable {
+                    self.boot_skipped = true;
+                    self.boot_fade_elapsed = None;
+                    self.scene_transition_fade = None;
+                }
                 let btn = match button {
                     MouseButton::Left => Some("left"),
                     MouseButton::Right => Some("right"),
@@ -451,6 +758,11 @@ impl ApplicationHandler for PlayerApp {
                     .screen_to_world_2d(pos, self.world.viewport_size, None);
                 match touch.phase {
                     TouchPhase::Started => {
+                        if self.startup_config().skippable {
+                            self.boot_skipped = true;
+                            self.boot_fade_elapsed = None;
+                            self.scene_transition_fade = None;
+                        }
                         self.world.input.on_touch_start(touch.id, pos, world_pos);
                         if self.primary_touch_id.is_none() {
                             self.primary_touch_id = Some(touch.id);
@@ -684,33 +996,10 @@ fn gilrs_axis_name(axis: gilrs::Axis) -> Option<&'static str> {
 
 #[cfg(not(target_os = "android"))]
 fn build_window_icon() -> Option<winit::window::Icon> {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            let xf = x as f32;
-            let yf = y as f32;
-            let bar1 = (8.0..=14.0).contains(&yf)
-                && xf >= (10.0 - (yf - 8.0) * 0.5)
-                && xf <= (25.0 - (yf - 8.0) * 0.5);
-            let bar2 = (18.0..=24.0).contains(&yf)
-                && xf >= (6.0 - (yf - 18.0) * 0.5)
-                && xf <= (19.0 - (yf - 18.0) * 0.5);
-            if bar1 || bar2 {
-                rgba[idx] = 157;
-                rgba[idx + 1] = 130;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = 20;
-                rgba[idx + 1] = 24;
-                rgba[idx + 2] = 36;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    winit::window::Icon::from_rgba(rgba, size, size).ok()
+    let img = image::load_from_memory(flopr_core::FLOPR_LOGO_256_PNG).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
 }
 
 #[cfg(not(target_os = "android"))]

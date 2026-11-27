@@ -2,7 +2,7 @@
 
 [English](ANDROID.md) | [Русский](ANDROID.ru.md)
 
-FloprEngine runs on Android (`arm64-v8a`) via `flopr_player` compiled as a native `cdylib` (`android_main` / `android-activity` + `winit` + `wgpu`), loading all assets and scripts directly from `app/src/main/assets/game.fpk`.
+Flopr runs on Android (`arm64-v8a`) via `flopr_player` compiled as a native `cdylib` (`android_main` / `android-activity` + `winit` + `wgpu`), loading all assets and scripts directly from `app/src/main/assets/game.fpk`.
 
 ## 1. Configure Android Settings
 
@@ -11,7 +11,7 @@ In the Editor, open **Project -> Project Settings -> Android** (stored under `an
 - **Version**: `version_name` (e.g. `"1.0.0"`) and integer `version_code`
 - **SDK**: `min_sdk` (default `26`, Android 8.0+) and `target_sdk` (default `35`)
 - **Orientation**: `landscape`, `portrait`, or `sensor`
-- **Icon Path**: Optional relative path to a PNG launcher icon (a default FloprEngine icon is generated if omitted)
+- **Icon Path**: Optional relative path to a PNG launcher icon (the default Flopr icon is used if omitted)
 
 ## 2. Multi-Touch & Platform API in Rhai
 

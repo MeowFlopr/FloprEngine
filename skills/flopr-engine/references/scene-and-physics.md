@@ -4,15 +4,16 @@
 
 - World space is Y-up with origin `[0.0, 0.0]` at the center of the initial camera view.
 - Use `Camera` with `mode: "ortho2d"`, `zoom: 1.0`, and `active: true`.
-- Set `virtual_height` (e.g. `360.0`) on `Camera` for resolution-independent 2D scaling across window sizes.
-- Set `follow_target` to the player entity name, `follow_smooth` (default `8.0`), `bounds_min` / `bounds_max` to clamp camera movement, and `clear_color` for the backdrop.
+- Set `virtual_height` (e.g. `360.0`) and optional `virtual_width` on `Camera` for resolution-independent 2D scaling across window sizes, and choose `aspect_mode`: `"expand"` (fills window, default), `"fit"` (preserves exact target aspect with pure-black letterbox/pillarbox bars and anchors UI cleanly inside the safe `fit` rect), or `"cover"` (scales to fill and crops overflow).
+- Set `follow_target` to the player entity name, `follow_smooth` (default `8.0`), `bounds_min` / `bounds_max` to clamp camera movement, and `clear_color` (sRGB `[0.0..1.0]`) for the backdrop.
 
 ## Sprites, Pixel Art, Layers, and Animation
 
-- Use `generate_pixel_sprite` to create procedural PNGs and spritesheets with built-in palettes (`edg32`, `pico8`, `db16`, `sweetie16`, `db32`, `gameboy`), `ramps`, `ops`, `frames`, `auto_outline`, and `preview_scale` (for crisp upscaled inspection via `read_file`).
+- Use `generate_pixel_sprite` to create procedural PNGs and spritesheets with built-in palettes (`edg32`, `pico8`, `db16`, `sweetie16`, `db32`, `gameboy`), `ramps`, `ops`, `frames`, `auto_outline`, and `preview_scale` (for crisp upscaled preview inspection).
+- All `[r, g, b, a]` colors on sprites, lights, particles, and UI are sRGB values in `[0.0..1.0]`.
 - `layer: i32` draws low to high. Put backgrounds on negative layers, gameplay on `0..10`, foreground on higher layers.
 - Set `pixel_art: true` for crisp nearest-neighbor filtering and `sheet_grid: [cols, rows]` with 0-based `frame`.
-- `Sprite2D` also supports `y_sort: true` (top-down depth sorting by Y), `nine_slice: [l, t, r, b]`, `clip_rect: [x, y, w, h]`, and custom WGSL `shader` + `shader_params: [x, y, z, w]`.
+- `Sprite2D` supports `pivot` (`[0.5, 0.5]` center default, or `[0.5, 0.0]` bottom-center for top-down characters/furniture/props), `y_sort: true` (top-down depth sorting by Y), `y_sort_offset` (local Y foot baseline added to `position.y` during Y-sorting), `nine_slice: [l, t, r, b]`, `clip_rect: [x, y, w, h]`, and custom WGSL `shader` + `shader_params: [x, y, z, w]`.
 - `SpriteAnimation` supports `clips: { name: { start_frame, end_frame, fps, looping } }` and `current_clip` (falls back to `start_frame..=end_frame` if `clips` is empty).
 - `AnimationPlayer` (`anim_player`) drives keyframe timelines (`Position`, `RotationZ`, `Scale`, `SpriteColor`, `SpriteFrame`, `LightIntensity`) with clip events and `crossfade_anim_player`.
 - Use `blend_mode: "additive"` on sprites or particles for glow, fire, and magic effects, and `parallax_factor` below `[1.0, 1.0]` for parallax backgrounds.
@@ -49,10 +50,11 @@
 
 ## UI Layout
 
-- `create_project` defaults `ui_reference_size` to `[1280.0, 720.0]` for consistent HUD scaling across window sizes.
-- Position UI with `anchor` (`top_left`, `center`, `bottom_right`, etc.), `offset`, and `size`.
-- `Label` supports rich text tags (`[color=#RRGGBB]...[/color]` or named colors like `red`, `gold`, `cyan`), `align` (`"left"`, `"center"`, `"right"`), `wrap: true` (wraps to `size[0]`), and `visible_chars` (UTF-8 char count for typewriter text).
+- `create_project` defaults `ui_reference_size` to `[1280.0, 720.0]` for consistent HUD scaling across window sizes; update `ui_reference_size` or `default_font` anytime via `set_project_settings`.
+- Position UI with `anchor` (`top_left`, `center`, `bottom_right`, etc.), `offset`, and `size`. Optionally toggle `show_focus_ring` (`true` default) and `focus_color`.
+- `Panel` supports `corner_radius`, `texture`, `pixel_art`, `nine_slice`, `shadow_color`, and `shadow_offset`.
+- `Label` supports rich text tags (`[color=#RRGGBB]...[/color]` or named colors like `red`, `gold`, `cyan`), `align` (`"left"`, `"center"`, `"right"`), `wrap: true` (wraps to `size[0]`), `visible_chars` (UTF-8 char count for typewriter text), `shadow_color`, and `shadow_offset`.
 - Use `HBox`, `VBox`, `Margin`, `ScrollContainer`, and `GridContainer` parent entities to lay out child UI elements cleanly with `spacing` and `padding`.
-- `Button` supports `texture` and `nine_slice` (also supported on `Image`) and fires its `event` string (`on_event` or `is_ui_button_clicked`). Interactive widgets `Slider`, `Toggle`, and `TextInput` work with `get_ui_value` / `set_ui_value` and `get_focused_ui` / `set_focused_ui`.
-- Fade any `UiElement` (`Panel`, `Label`, `Image`, `Button`, `ProgressBar`, containers) using `set_ui_alpha` or `tween_entity(id, "alpha", target, duration, easing)`.
-- Custom TTF/OTF fonts are supported via `font` on labels/buttons or `default_font` in `project.ron`.
+- `Button` supports `corner_radius`, `border_color`, `border_width`, `pressed_color`, `texture`, and `nine_slice` (also supported on `Image`) and fires its `event` string (`on_event` or `is_ui_button_clicked`). Interactive widgets `Slider`, `Toggle`, and `TextInput` work with `get_ui_value` / `set_ui_value` and `get_focused_ui` / `set_focused_ui`.
+- Fade or restyle any `UiElement` (`Panel`, `Label`, `Image`, `Button`, `ProgressBar`, containers) using `set_ui_alpha`, `set_ui_color`, `set_ui_offset`, `set_ui_size`, or `tween_entity(id, "alpha", target, duration, easing)`.
+- Custom TTF/OTF fonts are supported via `font` on labels/buttons or `default_font` in `project.ron` (configurable via `set_project_settings`).

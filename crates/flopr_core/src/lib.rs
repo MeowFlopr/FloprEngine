@@ -12,6 +12,8 @@ pub use physics::*;
 pub use tilemap_tools::*;
 pub use world::*;
 
+pub const FLOPR_LOGO_256_PNG: &[u8] = include_bytes!("../../../assets/brand/flopr_logo_256.png");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,9 +303,14 @@ mod tests {
                 texture: None,
                 pixel_art: true,
                 nine_slice: None,
+                corner_radius: 0.0,
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                pressed_color: None,
             },
             layer: 1,
             visible: true,
+            ..Default::default()
         });
         world.spawn_from_data(btn);
 
@@ -608,6 +615,7 @@ mod tests {
             },
             layer: 0,
             visible: true,
+            ..Default::default()
         });
         let row_id = world.spawn_from_data(row);
 
@@ -628,9 +636,14 @@ mod tests {
                 texture: None,
                 pixel_art: true,
                 nine_slice: None,
+                corner_radius: 0.0,
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                pressed_color: None,
             },
             layer: 0,
             visible: true,
+            ..Default::default()
         });
         world.spawn_from_data(b1);
 
@@ -651,9 +664,14 @@ mod tests {
                 texture: None,
                 pixel_art: true,
                 nine_slice: None,
+                corner_radius: 0.0,
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                pressed_color: None,
             },
             layer: 1,
             visible: true,
+            ..Default::default()
         });
         world.spawn_from_data(b2);
 
@@ -761,6 +779,12 @@ mod tests {
                 color: [0.0, 0.0, 0.0, 1.0],
                 border_color: [1.0, 1.0, 1.0, 1.0],
                 border_width: 1.0,
+                corner_radius: 0.0,
+                texture: None,
+                pixel_art: true,
+                nine_slice: None,
+                shadow_color: None,
+                shadow_offset: [0.0, 0.0],
             },
             ..Default::default()
         });
@@ -1034,6 +1058,7 @@ mod tests {
             },
             layer: 0,
             visible: true,
+            ..Default::default()
         });
         let scroll_id = world.spawn_from_data(scroll);
 
@@ -1051,6 +1076,7 @@ mod tests {
             },
             layer: 0,
             visible: true,
+            ..Default::default()
         });
         let grid_id = world.spawn_from_data(grid);
 
@@ -1087,6 +1113,7 @@ mod tests {
             },
             layer: 1,
             visible: true,
+            ..Default::default()
         });
         world.spawn_from_data(toggle);
 
@@ -1106,6 +1133,7 @@ mod tests {
             },
             layer: 1,
             visible: true,
+            ..Default::default()
         });
         world.spawn_from_data(slider);
 
@@ -1127,6 +1155,7 @@ mod tests {
             },
             layer: 1,
             visible: true,
+            ..Default::default()
         });
         world.spawn_from_data(input);
 
@@ -1273,6 +1302,7 @@ mod tests {
             },
             layer: 0,
             visible: true,
+            ..Default::default()
         });
         let outer_id = world.spawn_from_data(outer);
 
@@ -1291,6 +1321,7 @@ mod tests {
             },
             layer: 1,
             visible: true,
+            ..Default::default()
         });
         let inner_id = world.spawn_from_data(inner);
 
@@ -1308,9 +1339,12 @@ mod tests {
                 align: UiTextAlign::Left,
                 wrap: false,
                 visible_chars: None,
+                shadow_color: None,
+                shadow_offset: [0.0, 0.0],
             },
             layer: 2,
             visible: true,
+            ..Default::default()
         });
         let lbl_id = world.spawn_from_data(lbl);
 
@@ -1609,9 +1643,14 @@ mod tests {
                 texture: None,
                 pixel_art: false,
                 nine_slice: None,
+                corner_radius: 0.0,
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                pressed_color: None,
             },
             layer: 0,
             visible: true,
+            ..Default::default()
         });
         let tid = world.spawn_from_data(t_ent);
         world.focused_ui_id = Some(tid);
@@ -1809,17 +1848,139 @@ mod tests {
             fixed_dt: 0.016666668,
         )"#;
         let legacy_cfg: ProjectConfig = ron::from_str(legacy_ron).unwrap();
-        assert_eq!(legacy_cfg.android.package_id, "com.floprengine.game");
+        assert_eq!(legacy_cfg.android.package_id, "com.flopr.game");
         assert_eq!(legacy_cfg.android.orientation, "landscape");
+        assert!(legacy_cfg.startup.enabled);
+        assert_eq!(legacy_cfg.startup.logo_mode, StartupLogoMode::EngineLogo);
+        assert_eq!(legacy_cfg.startup.min_duration, 0.0);
 
         let mut custom_cfg = ProjectConfig::default();
         custom_cfg.android.package_id = String::from("com.studio.pixelquest");
         custom_cfg.android.orientation = String::from("portrait");
         custom_cfg.android.min_sdk = 28;
+        custom_cfg.startup.enabled = false;
+        custom_cfg.startup.logo_mode = StartupLogoMode::CustomImage;
+        custom_cfg.startup.custom_logo_path = Some(String::from("assets/logo.png"));
+        custom_cfg.startup.min_duration = 0.5;
         let encoded = ron::to_string(&custom_cfg).unwrap();
         let decoded: ProjectConfig = ron::from_str(&encoded).unwrap();
         assert_eq!(decoded.android.package_id, "com.studio.pixelquest");
         assert_eq!(decoded.android.orientation, "portrait");
         assert_eq!(decoded.android.min_sdk, 28);
+        assert!(!decoded.startup.enabled);
+        assert_eq!(decoded.startup.logo_mode, StartupLogoMode::CustomImage);
+        assert_eq!(
+            decoded.startup.custom_logo_path.as_deref(),
+            Some("assets/logo.png")
+        );
+        assert_eq!(decoded.startup.min_duration, 0.5);
+    }
+
+    #[test]
+    fn pivot_picking_fit_camera_hover_and_ron_compat() {
+        let mut world = EngineWorld::new();
+        world.viewport_size = [2520, 1080];
+
+        let mut prop = EntityData::new_empty(0, "Standee");
+        prop.transform.position = [0.0, 0.0, 0.0];
+        prop.sprite = Some(Sprite2D {
+            size: [32.0, 48.0],
+            pivot: [0.5, 0.0],
+            y_sort: true,
+            y_sort_offset: -2.0,
+            ..Default::default()
+        });
+        let prop_id = world.spawn_from_data(prop);
+        assert_eq!(world.pick_entity_2d([0.0, 20.0]), Some(prop_id));
+        assert_eq!(world.pick_entity_2d([0.0, -5.0]), None);
+
+        let mut cam = EntityData::new_empty(0, "FitCam");
+        cam.camera = Some(Camera {
+            mode: CameraMode::Ortho2D { zoom: 1.0 },
+            virtual_width: Some(1280.0),
+            virtual_height: Some(720.0),
+            aspect_mode: CameraAspectMode::Fit,
+            active: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(cam);
+
+        let vp_wide = world.compute_camera_viewport_rect(2520.0, 1080.0);
+        assert!((vp_wide[0] - 300.0).abs() < 0.5);
+        assert!(vp_wide[1].abs() < 0.5);
+        assert!((vp_wide[2] - 1920.0).abs() < 0.5);
+        assert!((vp_wide[3] - 1080.0).abs() < 0.5);
+
+        let vp_tall = world.compute_camera_viewport_rect(800.0, 600.0);
+        assert!(vp_tall[0].abs() < 0.5);
+        assert!((vp_tall[1] - 75.0).abs() < 0.5);
+        assert!((vp_tall[2] - 800.0).abs() < 0.5);
+        assert!((vp_tall[3] - 450.0).abs() < 0.5);
+
+        let wcenter = world.screen_to_world_2d([1260.0, 540.0], [2520, 1080], None);
+        assert!(wcenter[0].abs() < 0.5 && wcenter[1].abs() < 0.5);
+
+        let mut btn = EntityData::new_empty(0, "HoverBtn");
+        btn.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [0.0, 0.0],
+            size: [200.0, 40.0],
+            kind: UiKind::Button {
+                text: String::from("Play"),
+                font_size: 16.0,
+                color: [0.2, 0.2, 0.3, 1.0],
+                hover_color: [0.4, 0.4, 0.5, 1.0],
+                text_color: [1.0; 4],
+                event: String::from("play"),
+                font: None,
+                texture: None,
+                pixel_art: true,
+                nine_slice: None,
+                corner_radius: 6.0,
+                border_color: [1.0; 4],
+                border_width: 1.0,
+                pressed_color: None,
+            },
+            layer: 1,
+            visible: true,
+            ..Default::default()
+        });
+        let btn_id = world.spawn_from_data(btn);
+
+        let rects = world.resolve_all_ui_rects(2520.0, 1080.0);
+        assert!((rects[&btn_id].0[0] - 300.0).abs() < 0.5);
+
+        world.input.mouse_pos = [350.0, 20.0];
+        world.step_physics(0.016);
+        assert!(world.hovered_ui_elements.contains("HoverBtn"));
+        assert!(world.hovered_ui_ids.contains(&btn_id));
+        assert!(world.clicked_ui_buttons.is_empty());
+
+        world.set_ui_color_by_name("HoverBtn", [0.9, 0.1, 0.2, 0.8]);
+        world.set_ui_offset_by_name("HoverBtn", [12.0, 24.0]);
+        world.set_ui_size_by_name("HoverBtn", [240.0, 60.0]);
+        let updated = world.get_entity_data(btn_id).unwrap().ui.unwrap();
+        assert_eq!(updated.offset, [12.0, 24.0]);
+        assert_eq!(updated.size, [240.0, 60.0]);
+        assert!(matches!(updated.kind, UiKind::Button { color, .. } if (color[0] - 0.9).abs() < 1e-5));
+
+        let legacy_sp: Sprite2D =
+            ron::from_str("(size: (32.0, 32.0), color: (1.0, 1.0, 1.0, 1.0), layer: 0)").unwrap();
+        assert_eq!(legacy_sp.pivot, [0.5, 0.5]);
+        assert_eq!(legacy_sp.y_sort_offset, 0.0);
+
+        let legacy_cam: Camera = ron::from_str(
+            "(mode: Ortho2D(zoom: 1.0), active: true, clear_color: (0.0, 0.0, 0.0, 1.0))",
+        )
+        .unwrap();
+        assert_eq!(legacy_cam.virtual_width, None);
+        assert_eq!(legacy_cam.aspect_mode, CameraAspectMode::Expand);
+
+        let legacy_ui: UiElement = ron::from_str(
+            r#"(anchor: TopLeft, offset: (0.0, 0.0), size: (100.0, 30.0), kind: Panel(color: (0.1, 0.1, 0.1, 1.0), border_color: (1.0, 1.0, 1.0, 1.0), border_width: 1.0), layer: 0, visible: true)"#,
+        )
+        .unwrap();
+        assert!(legacy_ui.show_focus_ring);
+        assert!(legacy_ui.focus_color.is_none());
     }
 }

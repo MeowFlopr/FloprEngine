@@ -1,8 +1,24 @@
 use crate::config::{EditorSettings, open_in_file_manager, pick_folder_dialog};
 use egui::{Color32, RichText, Vec2};
-use flopr_core::{ProjectConfig, ViewMode};
+use flopr_core::{ProjectConfig, StartupLogoMode, ViewMode};
 use flopr_mcp::EngineRuntime;
 use std::path::PathBuf;
+
+fn edit_srgb_rgba(ui: &mut egui::Ui, c: &mut [f32; 4]) {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut srgba = Color32::from_rgba_unmultiplied(
+        to_u8(c[0]),
+        to_u8(c[1]),
+        to_u8(c[2]),
+        to_u8(c[3]),
+    );
+    if ui.color_edit_button_srgba(&mut srgba).changed() {
+        c[0] = srgba.r() as f32 / 255.0;
+        c[1] = srgba.g() as f32 / 255.0;
+        c[2] = srgba.b() as f32 / 255.0;
+        c[3] = srgba.a() as f32 / 255.0;
+    }
+}
 
 pub struct ProjectSettingsState {
     pub new_action_name: String,
@@ -94,6 +110,12 @@ pub fn draw_editor_settings_body(ui: &mut egui::Ui, settings: &mut EditorSetting
     ui.add_space(8.0);
     ui.heading("Editor Behavior");
     ui.add_space(4.0);
+    changed |= ui
+        .checkbox(
+            &mut settings.startup_animation,
+            "Show startup & loading animations",
+        )
+        .changed();
     changed |= ui
         .checkbox(&mut settings.auto_save_on_play, "Auto-save scene before Play")
         .changed();
@@ -323,6 +345,88 @@ pub fn draw_project_settings_window(
                     {
                         config.android.icon_path = (!icon_str.trim().is_empty()).then_some(icon_str);
                     }
+                });
+
+                ui.add_space(8.0);
+                ui.heading("Startup & Loading");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut config.startup.enabled, "Enable Startup Screen");
+                    ui.checkbox(&mut config.startup.skippable, "Skippable");
+                    ui.checkbox(
+                        &mut config.startup.scene_transition_overlay,
+                        "Scene Load Overlay",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Logo:");
+                    ui.selectable_value(
+                        &mut config.startup.logo_mode,
+                        StartupLogoMode::EngineLogo,
+                        "Flopr Logo",
+                    );
+                    ui.selectable_value(
+                        &mut config.startup.logo_mode,
+                        StartupLogoMode::CustomImage,
+                        "Custom Image",
+                    );
+                    ui.selectable_value(
+                        &mut config.startup.logo_mode,
+                        StartupLogoMode::None,
+                        "None",
+                    );
+                });
+                if config.startup.logo_mode == StartupLogoMode::CustomImage {
+                    ui.horizontal(|ui| {
+                        ui.label("Logo Path:");
+                        let mut logo_str =
+                            config.startup.custom_logo_path.clone().unwrap_or_default();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut logo_str)
+                                    .hint_text("assets/textures/splash_logo.png"),
+                            )
+                            .changed()
+                        {
+                            config.startup.custom_logo_path =
+                                (!logo_str.trim().is_empty()).then_some(logo_str);
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut config.startup.show_title, "Show Title");
+                    ui.checkbox(&mut config.startup.show_progress_bar, "Progress Bar");
+                    ui.label("Bg:");
+                    edit_srgb_rgba(ui, &mut config.startup.background_color);
+                    ui.label("Accent:");
+                    edit_srgb_rgba(ui, &mut config.startup.accent_color);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Subtitle:");
+                    let mut sub_str = config.startup.subtitle.clone().unwrap_or_default();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut sub_str)
+                                .hint_text("optional (defaults to real stage)"),
+                        )
+                        .changed()
+                    {
+                        config.startup.subtitle = (!sub_str.trim().is_empty()).then_some(sub_str);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Min Hold (s):");
+                    ui.add(
+                        egui::DragValue::new(&mut config.startup.min_duration)
+                            .speed(0.05)
+                            .range(0.0..=10.0),
+                    )
+                    .on_hover_text("0.0 = no artificial delay");
+                    ui.label("Fade Out (s):");
+                    ui.add(
+                        egui::DragValue::new(&mut config.startup.fade_out_secs)
+                            .speed(0.02)
+                            .range(0.0..=2.0),
+                    );
                 });
 
                 ui.add_space(8.0);

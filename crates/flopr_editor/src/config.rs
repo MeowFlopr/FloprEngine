@@ -48,6 +48,8 @@ pub struct EditorSettings {
     pub default_snap: bool,
     #[serde(default = "default_snap_size")]
     pub default_snap_size: f32,
+    #[serde(default = "default_true")]
+    pub startup_animation: bool,
 }
 
 impl Default for EditorSettings {
@@ -61,6 +63,7 @@ impl Default for EditorSettings {
             default_show_colliders: true,
             default_snap: false,
             default_snap_size: 16.0,
+            startup_animation: true,
         }
     }
 }
@@ -94,21 +97,45 @@ impl EditorSettings {
     pub fn settings_path() -> PathBuf {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             return PathBuf::from(appdata)
-                .join("FloprEngine")
+                .join("Flopr")
                 .join("editor_settings.json");
         }
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home)
                 .join(".config")
-                .join("flopr_engine")
+                .join("flopr")
                 .join("editor_settings.json");
         }
         PathBuf::from(".flopr_editor_settings.json")
     }
 
+    fn legacy_settings_path() -> Option<PathBuf> {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("FloprEngine")
+                    .join("editor_settings.json"),
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return Some(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("flopr_engine")
+                    .join("editor_settings.json"),
+            );
+        }
+        None
+    }
+
     pub fn load() -> Self {
         let path = Self::settings_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
+        let raw = fs::read_to_string(&path).or_else(|_| {
+            Self::legacy_settings_path()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+                .and_then(fs::read_to_string)
+        });
+        if let Ok(raw) = raw {
             if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
                 parsed.ui_scale = parsed.ui_scale.clamp(0.85, 1.5);
                 parsed.default_snap_size = parsed.default_snap_size.clamp(1.0, 256.0);

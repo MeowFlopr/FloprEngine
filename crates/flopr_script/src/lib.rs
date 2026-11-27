@@ -753,6 +753,8 @@ impl ScriptHost {
             .collect();
         frame.snapshot = snapshot;
         frame.clicked_ui_buttons = world.clicked_ui_buttons.clone();
+        frame.hovered_ui_elements = world.hovered_ui_elements.clone();
+        frame.hovered_ui_ids = world.hovered_ui_ids.clone();
         frame.entity_mutations.clear();
         frame.particle_mutations.clear();
         frame.timer_mutations.clear();
@@ -1183,6 +1185,24 @@ impl ScriptHost {
                 UiMutation::SetAlphaById(id, alpha) => {
                     world.set_ui_alpha_by_id(id, alpha);
                 }
+                UiMutation::SetColor(name, color) => {
+                    world.set_ui_color_by_name(&name, color);
+                }
+                UiMutation::SetColorById(id, color) => {
+                    world.set_ui_color_by_id(id, color);
+                }
+                UiMutation::SetOffset(name, offset) => {
+                    world.set_ui_offset_by_name(&name, offset);
+                }
+                UiMutation::SetOffsetById(id, offset) => {
+                    world.set_ui_offset_by_id(id, offset);
+                }
+                UiMutation::SetSize(name, size) => {
+                    world.set_ui_size_by_name(&name, size);
+                }
+                UiMutation::SetSizeById(id, size) => {
+                    world.set_ui_size_by_id(id, size);
+                }
                 UiMutation::SetValueById(id, val) => {
                     world.set_ui_value_by_id(id, val);
                 }
@@ -1479,6 +1499,7 @@ fn on_trigger(other) {
             },
             layer: 0,
             visible: true,
+            ..Default::default()
         });
         world.spawn_from_data(bar);
 
@@ -2672,6 +2693,105 @@ fn on_update(dt) {
         host.step_world(&mut world, 0.016);
         assert_eq!(world.globals.get("t_count"), Some(&ScriptValue::Int(0)));
         assert_eq!(world.globals.get("t_ended"), Some(&ScriptValue::Int(1)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_hover_and_dynamic_style_mutations_work() {
+        let dir = std::env::temp_dir().join("flopr_script_ui_style_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(
+            dir.join("scripts/ui_ctrl.rhai"),
+            r#"
+fn on_update(dt) {
+    let bid = find_id("HoverBtn");
+    let pid = find_id("IdPanel");
+    set_global("hov_name", is_ui_hovered("HoverBtn"));
+    set_global("hov_id", is_ui_hovered_by_id(bid));
+    set_ui_color("HoverBtn", 0.2, 0.8, 0.4, 0.9);
+    set_ui_offset("HoverBtn", 24.0, 36.0);
+    set_ui_size("HoverBtn", 180.0, 44.0);
+    set_ui_color_by_id(pid, 0.9, 0.5, 0.1, 1.0);
+    set_ui_offset_by_id(pid, 50.0, 60.0);
+    set_ui_size_by_id(pid, 210.0, 90.0);
+}
+"#,
+        )
+        .unwrap();
+
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+        world.viewport_size = [800, 600];
+
+        let mut btn = EntityData::new_empty(0, "HoverBtn");
+        btn.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [10.0, 10.0],
+            size: [120.0, 40.0],
+            kind: UiKind::Button {
+                text: String::from("Ok"),
+                font_size: 16.0,
+                color: [0.1; 4],
+                hover_color: [0.2; 4],
+                text_color: [1.0; 4],
+                event: String::new(),
+                font: None,
+                texture: None,
+                pixel_art: true,
+                nine_slice: None,
+                corner_radius: 0.0,
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                pressed_color: None,
+            },
+            ..Default::default()
+        });
+        let btn_id = world.spawn_from_data(btn);
+
+        let mut panel = EntityData::new_empty(0, "IdPanel");
+        panel.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [0.0, 0.0],
+            size: [100.0, 50.0],
+            kind: UiKind::Panel {
+                color: [0.1; 4],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                corner_radius: 0.0,
+                texture: None,
+                pixel_art: true,
+                nine_slice: None,
+                shadow_color: None,
+                shadow_offset: [0.0, 0.0],
+            },
+            ..Default::default()
+        });
+        let panel_id = world.spawn_from_data(panel);
+
+        let mut ctrl = EntityData::new_empty(0, "Ctrl");
+        ctrl.script = Some(flopr_core::Script {
+            path: String::from("scripts/ui_ctrl.rhai"),
+            params: BTreeMap::new(),
+        });
+        world.spawn_from_data(ctrl);
+
+        world.input.mouse_pos = [40.0, 40.0];
+        let mut host = ScriptHost::new();
+        host.step_world(&mut world, 0.016);
+        host.step_world(&mut world, 0.016);
+
+        assert_eq!(world.globals.get("hov_name"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(world.globals.get("hov_id"), Some(&ScriptValue::Bool(true)));
+        let b_ui = world.get_entity_data(btn_id).unwrap().ui.unwrap();
+        assert_eq!(b_ui.offset, [24.0, 36.0]);
+        assert_eq!(b_ui.size, [180.0, 44.0]);
+        assert!(matches!(b_ui.kind, UiKind::Button { color, .. } if (color[1] - 0.8).abs() < 1e-4));
+        let p_ui = world.get_entity_data(panel_id).unwrap().ui.unwrap();
+        assert_eq!(p_ui.offset, [50.0, 60.0]);
+        assert_eq!(p_ui.size, [210.0, 90.0]);
+        assert!(matches!(p_ui.kind, UiKind::Panel { color, .. } if (color[0] - 0.9).abs() < 1e-4));
 
         let _ = fs::remove_dir_all(&dir);
     }

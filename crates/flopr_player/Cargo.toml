@@ -17,6 +17,7 @@ flopr_audio = { path = "../flopr_audio" }
 flopr_core = { path = "../flopr_core" }
 flopr_render = { path = "../flopr_render" }
 flopr_script = { path = "../flopr_script" }
+image.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 winit.workspace = true

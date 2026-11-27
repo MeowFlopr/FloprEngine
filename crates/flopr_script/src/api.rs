@@ -728,6 +728,97 @@ pub(crate) fn register_api(
     }
     {
         let s = Arc::clone(&shared);
+        engine.register_fn("is_ui_hovered", move |name: &str| -> bool {
+            s.lock().unwrap().hovered_ui_elements.contains(name)
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("is_ui_hovered_by_id", move |id: i64| -> bool {
+            id > 0 && s.lock().unwrap().hovered_ui_ids.contains(&(id as u64))
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_ui_color",
+            move |name: &str, r: f64, g: f64, b: f64, a: f64| {
+                s.lock().unwrap().ui_mutations.push(UiMutation::SetColor(
+                    name.to_string(),
+                    [
+                        (r as f32).clamp(0.0, 1.0),
+                        (g as f32).clamp(0.0, 1.0),
+                        (b as f32).clamp(0.0, 1.0),
+                        (a as f32).clamp(0.0, 1.0),
+                    ],
+                ));
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_ui_color_by_id",
+            move |id: i64, r: f64, g: f64, b: f64, a: f64| {
+                if id > 0 {
+                    s.lock()
+                        .unwrap()
+                        .ui_mutations
+                        .push(UiMutation::SetColorById(
+                            id as u64,
+                            [
+                                (r as f32).clamp(0.0, 1.0),
+                                (g as f32).clamp(0.0, 1.0),
+                                (b as f32).clamp(0.0, 1.0),
+                                (a as f32).clamp(0.0, 1.0),
+                            ],
+                        ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_ui_offset", move |name: &str, x: f64, y: f64| {
+            s.lock()
+                .unwrap()
+                .ui_mutations
+                .push(UiMutation::SetOffset(name.to_string(), [x as f32, y as f32]));
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_ui_offset_by_id", move |id: i64, x: f64, y: f64| {
+            if id > 0 {
+                s.lock().unwrap().ui_mutations.push(UiMutation::SetOffsetById(
+                    id as u64,
+                    [x as f32, y as f32],
+                ));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_ui_size", move |name: &str, w: f64, h: f64| {
+            s.lock().unwrap().ui_mutations.push(UiMutation::SetSize(
+                name.to_string(),
+                [(w as f32).max(0.0), (h as f32).max(0.0)],
+            ));
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_ui_size_by_id", move |id: i64, w: f64, h: f64| {
+            if id > 0 {
+                s.lock().unwrap().ui_mutations.push(UiMutation::SetSizeById(
+                    id as u64,
+                    [(w as f32).max(0.0), (h as f32).max(0.0)],
+                ));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
         engine.register_fn("get_ui_value_by_id", move |id: i64| -> Dynamic {
             if id <= 0 {
                 return Dynamic::UNIT;
@@ -1877,7 +1968,15 @@ pub(crate) fn register_api(
             let Some(path) = path else {
                 return Dynamic::UNIT;
             };
-            let Ok(text) = fs::read_to_string(path) else {
+            let Ok(text) = fs::read_to_string(&path).or_else(|e| {
+                if pack.is_some() || root.is_none() {
+                    legacy_user_save_slot_path(override_dir.as_deref(), &game_name, slot)
+                        .ok_or(e)
+                        .and_then(fs::read_to_string)
+                } else {
+                    Err(e)
+                }
+            }) else {
                 return Dynamic::UNIT;
             };
             let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -1918,7 +2017,11 @@ pub(crate) fn register_api(
             let Some(path) = user_save_slot_path(override_dir.as_deref(), &game_name, slot) else {
                 return Dynamic::UNIT;
             };
-            let Ok(text) = fs::read_to_string(path) else {
+            let Ok(text) = fs::read_to_string(&path).or_else(|e| {
+                legacy_user_save_slot_path(override_dir.as_deref(), &game_name, slot)
+                    .ok_or(e)
+                    .and_then(fs::read_to_string)
+            }) else {
                 return Dynamic::UNIT;
             };
             let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -2307,10 +2410,11 @@ fn touch_to_map(t: &flopr_core::TouchPoint) -> Map {
     m
 }
 
-fn user_save_slot_path(
+fn user_save_slot_path_for(
     override_dir: Option<&std::path::Path>,
     game_name: &str,
     slot: &str,
+    app_folder: &str,
 ) -> Option<PathBuf> {
     let trimmed = slot.trim();
     if trimmed.is_empty()
@@ -2350,11 +2454,30 @@ fn user_save_slot_path(
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
     }?;
     Some(
-        base.join("FloprEngine")
+        base.join(app_folder)
             .join("saves")
             .join(game_dir)
             .join(format!("{trimmed}.json")),
     )
+}
+
+fn user_save_slot_path(
+    override_dir: Option<&std::path::Path>,
+    game_name: &str,
+    slot: &str,
+) -> Option<PathBuf> {
+    user_save_slot_path_for(override_dir, game_name, slot, "Flopr")
+}
+
+fn legacy_user_save_slot_path(
+    override_dir: Option<&std::path::Path>,
+    game_name: &str,
+    slot: &str,
+) -> Option<PathBuf> {
+    if override_dir.is_some() {
+        return None;
+    }
+    user_save_slot_path_for(None, game_name, slot, "FloprEngine")
 }
 
 pub fn rhai_api_reference() -> Value {
@@ -2418,9 +2541,12 @@ pub fn rhai_api_reference() -> Value {
             "set_ui_visible(name, visible) / set_ui_visible_by_id(id, visible)",
             "set_ui_visible_chars(name, count) / set_ui_visible_chars_by_id(id, count) -> negative count resets to show all",
             "set_ui_alpha(name, alpha) / set_ui_alpha_by_id(id, alpha)",
+            "set_ui_color(name, r, g, b, a) / set_ui_color_by_id(id, r, g, b, a)",
+            "set_ui_offset(name, x, y) / set_ui_offset_by_id(id, x, y)",
+            "set_ui_size(name, w, h) / set_ui_size_by_id(id, w, h)",
             "get_ui_value(name) / get_ui_value_by_id(id) / set_ui_value(name, value) / set_ui_value_by_id(id, value)",
             "get_focused_ui() -> string / set_focused_ui(name) / set_focused_ui_by_id(id)",
-            "is_ui_button_clicked(name) -> bool"
+            "is_ui_button_clicked(name) -> bool / is_ui_hovered(name) -> bool / is_ui_hovered_by_id(id) -> bool"
         ],
         "audio_functions": [
             "play_sfx(path) / play_sfx(path, volume) / play_sfx(path, volume, pitch)",

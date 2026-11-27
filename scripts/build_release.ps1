@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $wsRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$remapFlags = "--remap-path-prefix=$wsRoot=/flopr_engine"
+$remapFlags = "--remap-path-prefix=$wsRoot=/flopr"
 if ($env:USERPROFILE) {
     $remapFlags = "$remapFlags --remap-path-prefix=$($env:USERPROFILE)=/user"
 }
@@ -16,7 +16,7 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-$distDir = Join-Path $PSScriptRoot "..\dist\FloprEngine"
+$distDir = Join-Path $PSScriptRoot "..\dist\Flopr"
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
 Get-ChildItem -Path $distDir -Filter "*.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -42,7 +42,7 @@ function Copy-Executable {
 }
 
 $releaseDir = Join-Path $PSScriptRoot "..\target\release"
-Copy-Executable (Join-Path $releaseDir "flopr_editor.exe") (Join-Path $distDir "FloprEngine.exe")
+Copy-Executable (Join-Path $releaseDir "flopr_editor.exe") (Join-Path $distDir "Flopr.exe")
 Copy-Executable (Join-Path $releaseDir "flopr_player.exe") (Join-Path $distDir "flopr_player.exe")
 Copy-Executable (Join-Path $releaseDir "flopr_mcp.exe") (Join-Path $distDir "flopr_mcp.exe")
 
@@ -54,6 +54,13 @@ if (Test-Path $demoDst) {
 if (Test-Path $demoSrc) {
     New-Item -ItemType Directory -Force -Path (Split-Path $demoDst -Parent) | Out-Null
     Copy-Item -Recurse -Force $demoSrc $demoDst
+}
+
+foreach ($doc in @("LICENSE", "README.md", "README.ru.md")) {
+    $docSrc = Join-Path $wsRoot $doc
+    if (Test-Path $docSrc) {
+        Copy-Item -Force $docSrc (Join-Path $distDir $doc)
+    }
 }
 
 Write-Host "[OK] Release bundle ready at $distDir"

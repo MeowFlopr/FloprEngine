@@ -288,6 +288,12 @@ enum AppScreen {
     Editor,
 }
 
+struct PendingProjectOpen {
+    path: PathBuf,
+    label: String,
+    painted_frames: u8,
+}
+
 pub(crate) struct EditorApp {
     pub(crate) runtime: EngineRuntime,
     gpu: Option<GpuState>,
@@ -296,6 +302,9 @@ pub(crate) struct EditorApp {
     screen: AppScreen,
     settings: EditorSettings,
     hub: HubState,
+    startup_intro_elapsed: Option<f32>,
+    pending_project_open: Option<PendingProjectOpen>,
+    project_fade_elapsed: Option<f32>,
     scene_dirty: bool,
     show_project_settings: bool,
     show_editor_settings: bool,
@@ -411,6 +420,7 @@ impl EditorApp {
         let show_colliders = settings.default_show_colliders;
         let snap_enabled = settings.default_snap;
         let snap_size = settings.default_snap_size;
+        let startup_intro_elapsed = settings.startup_animation.then_some(0.0);
         Self {
             runtime,
             gpu: None,
@@ -419,6 +429,9 @@ impl EditorApp {
             screen,
             settings,
             hub,
+            startup_intro_elapsed,
+            pending_project_open: None,
+            project_fade_elapsed: None,
             scene_dirty: false,
             show_project_settings: false,
             show_editor_settings: false,
@@ -505,6 +518,29 @@ impl EditorApp {
             || self.sfx_editor.open
     }
 
+    fn request_open_project(&mut self, path: PathBuf) -> Result<(), String> {
+        if self.settings.startup_animation && self.gpu.is_some() {
+            let label = EngineWorld::peek_project_config_dir(&path)
+                .map(|c| c.name)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Project")
+                        .to_string()
+                });
+            self.pending_project_open = Some(PendingProjectOpen {
+                path,
+                label,
+                painted_frames: 0,
+            });
+            Ok(())
+        } else {
+            self.open_project_into_editor(path)
+        }
+    }
+
     fn open_project_into_editor(&mut self, path: PathBuf) -> Result<(), String> {
         self.runtime.stop_play();
         self.runtime.audio.clear_cache();
@@ -512,6 +548,10 @@ impl EditorApp {
             gpu.scene_renderer.clear_all_caches();
         }
         self.runtime.open_project(&path)?;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.scene_renderer
+                .warmup_world_textures(&gpu.device, &gpu.queue, &self.runtime.world);
+        }
         let name = self
             .runtime
             .world
@@ -699,7 +739,7 @@ impl EditorApp {
 
     fn init_gpu(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
-            .with_title("FloprEngine")
+            .with_title("Flopr")
             .with_min_inner_size(winit::dpi::LogicalSize::new(880.0, 560.0))
             .with_inner_size(winit::dpi::LogicalSize::new(1380.0, 800.0))
             .with_window_icon(icon::build_window_icon());
@@ -768,7 +808,7 @@ impl EditorApp {
         );
         let viewport_tex_id = egui_renderer.register_native_texture(
             &device,
-            &viewport_target.view,
+            &viewport_target.unorm_view,
             wgpu::FilterMode::Linear,
         );
 
@@ -856,6 +896,33 @@ impl EditorApp {
         let inst_fps = 1.0 / dt;
         self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
 
+        if let Some(t) = self.startup_intro_elapsed.as_mut() {
+            *t += dt;
+            if *t >= 0.58 {
+                self.startup_intro_elapsed = None;
+            }
+        }
+        if let Some(t) = self.project_fade_elapsed.as_mut() {
+            *t += dt;
+            if *t >= 0.18 {
+                self.project_fade_elapsed = None;
+            }
+        }
+
+        if let Some(pending) = self.pending_project_open.as_ref()
+            && pending.painted_frames >= 1
+            && let Some(pending) = self.pending_project_open.take()
+        {
+            match self.open_project_into_editor(pending.path) {
+                Ok(()) => {
+                    self.project_fade_elapsed = Some(0.0);
+                }
+                Err(err) => {
+                    self.hub.status_error = Some(err);
+                }
+            }
+        }
+
         let mut sim_ms = 0.0f32;
         if self.screen == AppScreen::Editor && self.runtime.world.playing && !self.play_paused {
             #[cfg(not(target_arch = "wasm32"))]
@@ -879,7 +946,7 @@ impl EditorApp {
         }
 
         let desired_title = match self.screen {
-            AppScreen::Hub => String::from("FloprEngine — Project Hub"),
+            AppScreen::Hub => String::from("Flopr — Project Hub"),
             AppScreen::Editor => {
                 let proj = self
                     .runtime
@@ -889,7 +956,7 @@ impl EditorApp {
                     .map_or("No Project", |c| c.name.as_str());
                 let dirty = if self.scene_dirty { "*" } else { "" };
                 format!(
-                    "FloprEngine — {} / {}{}",
+                    "Flopr — {} / {}{}",
                     proj, self.runtime.world.scene_name, dirty
                 )
             }
@@ -929,7 +996,7 @@ impl EditorApp {
                     .create_offscreen_target(&gpu.device, vp_w, vp_h);
             gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
                 &gpu.device,
-                &gpu.viewport_target.view,
+                &gpu.viewport_target.unorm_view,
                 wgpu::FilterMode::Linear,
                 gpu.viewport_tex_id,
             );
@@ -1172,7 +1239,7 @@ impl EditorApp {
             match action {
                 HubAction::None => {}
                 HubAction::OpenProject(path) => {
-                    if let Err(err) = self.open_project_into_editor(path) {
+                    if let Err(err) = self.request_open_project(path) {
                         self.hub.status_error = Some(err);
                     }
                 }
@@ -1232,6 +1299,7 @@ impl EditorApp {
                     }
                 }
             }
+            self.draw_startup_and_loading_overlays(ui);
             return;
         }
 
@@ -1260,6 +1328,96 @@ impl EditorApp {
                 egui::FontId::proportional(18.0),
                 TEXT,
             );
+        }
+        self.draw_startup_and_loading_overlays(ui);
+    }
+
+    fn draw_startup_and_loading_overlays(&mut self, ui: &mut egui::Ui) {
+        if self.startup_intro_elapsed.is_none()
+            && self.pending_project_open.is_none()
+            && self.project_fade_elapsed.is_none()
+        {
+            return;
+        }
+        if ui.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty()) {
+            self.startup_intro_elapsed = None;
+            self.project_fade_elapsed = None;
+        }
+        let rect = ui.max_rect();
+        let fg = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            ui.make_persistent_id("flopr_editor_overlay"),
+        ));
+
+        if let Some(t) = self.startup_intro_elapsed {
+            let fade = if t < 0.36 {
+                1.0
+            } else {
+                (1.0 - (t - 0.36) / 0.22).clamp(0.0, 1.0)
+            };
+            let bg_a = (fade * 244.0).round() as u8;
+            fg.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(12, 15, 22, bg_a));
+            let logo_progress = (t / 0.32).clamp(0.0, 1.0);
+            let logo_size = (rect.width().min(rect.height()) * 0.14).clamp(72.0, 118.0);
+            let logo_rect = egui::Rect::from_center_size(
+                rect.center() - Vec2::new(0.0, 22.0),
+                Vec2::splat(logo_size),
+            );
+            fg.circle_filled(
+                logo_rect.center(),
+                logo_size * 0.72,
+                Color32::from_rgba_unmultiplied(124, 58, 237, (42.0 * fade) as u8),
+            );
+            icon::paint_flopr_logo(&fg, logo_rect, logo_progress);
+            let text_a = (((t - 0.08) / 0.2).clamp(0.0, 1.0) * fade * 255.0).round() as u8;
+            fg.text(
+                logo_rect.center_bottom() + Vec2::new(0.0, 18.0),
+                egui::Align2::CENTER_TOP,
+                "Flopr",
+                egui::FontId::new(26.0, egui::FontFamily::Name("editor heading".into())),
+                Color32::from_rgba_unmultiplied(233, 236, 245, text_a),
+            );
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        if let Some(pending) = self.pending_project_open.as_mut() {
+            pending.painted_frames = pending.painted_frames.saturating_add(1);
+            fg.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(12, 15, 22, 232));
+            let card = egui::Rect::from_center_size(rect.center(), Vec2::new(320.0, 178.0));
+            fg.rect_filled(card, 12.0, PANEL);
+            fg.rect_stroke(
+                card,
+                12.0,
+                egui::Stroke::new(1.0, BORDER),
+                egui::StrokeKind::Inside,
+            );
+            let logo_rect =
+                egui::Rect::from_center_size(card.center_top() + Vec2::new(0.0, 48.0), Vec2::splat(58.0));
+            icon::paint_flopr_logo(&fg, logo_rect, 1.0);
+            fg.text(
+                card.center_top() + Vec2::new(0.0, 92.0),
+                egui::Align2::CENTER_TOP,
+                format!("Opening {}", pending.label),
+                egui::FontId::new(16.0, egui::FontFamily::Name("editor heading".into())),
+                TEXT,
+            );
+            let bar = egui::Rect::from_center_size(
+                card.center_top() + Vec2::new(0.0, 134.0),
+                Vec2::new(220.0, 5.0),
+            );
+            fg.rect_filled(bar, 2.5, HEADER);
+            let fill = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * 0.68, bar.height()));
+            fg.rect_filled(fill, 2.5, ACCENT);
+            ui.ctx().request_repaint();
+        } else if let Some(t) = self.project_fade_elapsed {
+            let fade = (1.0 - t / 0.18).clamp(0.0, 1.0);
+            fg.rect_filled(
+                rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(12, 15, 22, (fade * 210.0) as u8),
+            );
+            ui.ctx().request_repaint();
         }
     }
 
@@ -1456,24 +1614,11 @@ impl EditorApp {
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (mark, _) =
-                                ui.allocate_exact_size(Vec2::new(17.0, 19.0), egui::Sense::hover());
-                            let origin = mark.left_top().to_vec2();
-                            for (x, y, width) in [(4.0, 3.0, 13.0), (1.0, 10.0, 10.0)] {
-                                let pos = |x, y| egui::pos2(x, y) + origin;
-                                ui.painter().add(egui::Shape::convex_polygon(
-                                    vec![
-                                        pos(x + 3.0, y),
-                                        pos(x + width, y),
-                                        pos(x + width - 3.0, y + 5.0),
-                                        pos(x, y + 5.0),
-                                    ],
-                                    ACCENT,
-                                    egui::Stroke::NONE,
-                                ));
-                            }
+                                ui.allocate_exact_size(Vec2::new(20.0, 20.0), egui::Sense::hover());
+                            icon::paint_flopr_logo(ui.painter(), mark, 1.0);
 
                             if show_wordmark {
-                                ui.label(heading("FloprEngine", 18.0));
+                                ui.label(heading("Flopr", 18.0));
                             }
                             ui.separator();
                             self.draw_editor_menus(ui, playing);
@@ -1633,7 +1778,7 @@ impl EditorApp {
                 }
                 if ui.button("Reload Project").clicked() {
                     if let Some(root) = self.runtime.world.project_root.clone() {
-                        let _ = self.open_project_into_editor(root);
+                        let _ = self.request_open_project(root);
                     }
                     ui.close();
                 }

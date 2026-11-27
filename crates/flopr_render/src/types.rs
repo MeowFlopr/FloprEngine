@@ -1,6 +1,6 @@
 use crate::font::TtfFontAtlas;
 use bytemuck::{Pod, Zeroable};
-use flopr_core::BlendMode2D;
+use flopr_core::{BlendMode2D, StartupConfig};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -99,9 +99,28 @@ impl RenderOptions {
     }
 }
 
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn srgb_rgba_to_linear(c: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_to_linear(c[0]),
+        srgb_to_linear(c[1]),
+        srgb_to_linear(c[2]),
+        c[3],
+    ]
+}
+
 pub struct OffscreenTarget {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    pub unorm_view: wgpu::TextureView,
     pub width: u32,
     pub height: u32,
 }
@@ -117,10 +136,22 @@ pub(crate) struct DrawBatch {
     pub shader: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LoadingOverlayState<'a> {
+    pub config: &'a StartupConfig,
+    pub title: &'a str,
+    pub stage_label: &'a str,
+    pub progress: f32,
+    pub elapsed: f32,
+    pub overlay_alpha: f32,
+    pub clear_background: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum UiBatchTex {
     White,
     Font,
+    BrandLogo,
     TtfFont(String),
     Image(String, bool),
 }

@@ -1,5 +1,4 @@
 use flopr_core::{AndroidConfig, AssetPack, ProjectConfig};
-use flopr_pixel::Canvas;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -258,7 +257,7 @@ pub fn export_android_project(
 
     let readme_path = out_dir.join("README_ANDROID.txt");
     let readme = format!(
-        "FloprEngine Android Export ({game_title})\nPackage ID: {package_id}\nOrientation: {manifest_orientation}\n\n1. Install Android SDK + Android NDK (via Android Studio SDK Manager -> SDK Tools -> NDK).\n2. Add Rust target: rustup target add aarch64-linux-android\n3. Install cargo-ndk: cargo install cargo-ndk\n4. Compile player library from the engine workspace:\n   cargo ndk -t arm64-v8a -o \"{}\" build -p flopr_player --lib --release\n5. Build APK inside this folder:\n   gradle assembleDebug\n6. Install on phone over USB:\n   adb install -r app/build/outputs/apk/debug/app-debug.apk\n",
+        "Flopr Android Export ({game_title})\nPackage ID: {package_id}\nOrientation: {manifest_orientation}\n\n1. Install Android SDK + Android NDK (via Android Studio SDK Manager -> SDK Tools -> NDK).\n2. Add Rust target: rustup target add aarch64-linux-android\n3. Install cargo-ndk: cargo install cargo-ndk\n4. Compile player library from the engine workspace:\n   cargo ndk -t arm64-v8a -o \"{}\" build -p flopr_player --lib --release\n5. Build APK inside this folder:\n   gradle assembleDebug\n6. Install on phone over USB:\n   adb install -r app/build/outputs/apk/debug/app-debug.apk\n",
         out_dir.join("app/src/main/jniLibs").display()
     );
     fs::write(&readme_path, readme).map_err(|e| e.to_string())?;
@@ -293,33 +292,8 @@ pub fn export_android_project(
 }
 
 fn write_default_launcher_icon(dst: &Path) -> Result<(), String> {
-    let size = 192i32;
-    let mut canvas = Canvas::new(size as u32, size as u32).map_err(|e| e.to_string())?;
-    for y in 0..size {
-        for x in 0..size {
-            let xf = x as f32 / size as f32;
-            let yf = y as f32 / size as f32;
-            let dx = (xf - 0.5).abs();
-            let dy = (yf - 0.5).abs();
-            let corner = (dx - 0.36).max(0.0).hypot((dy - 0.36).max(0.0));
-            if corner > 0.14 {
-                continue;
-            }
-            let bar1 = (0.25..=0.43).contains(&yf)
-                && xf >= (0.31 - (yf - 0.25) * 0.45)
-                && xf <= (0.76 - (yf - 0.25) * 0.45);
-            let bar2 = (0.55..=0.73).contains(&yf)
-                && xf >= (0.20 - (yf - 0.55) * 0.45)
-                && xf <= (0.60 - (yf - 0.55) * 0.45);
-            let color = if bar1 || bar2 {
-                [157, 130, 255, 255]
-            } else {
-                [20, 24, 36, 255]
-            };
-            canvas.set_pixel(x, y, color);
-        }
-    }
-    canvas.save_png(dst).map_err(|e| e.to_string())
+    const ICON_BYTES: &[u8] = include_bytes!("../../../assets/brand/flopr_logo_512.png");
+    fs::write(dst, ICON_BYTES).map_err(|e| e.to_string())
 }
 
 fn sanitize_package_id(raw: &str) -> String {
@@ -344,7 +318,7 @@ fn sanitize_package_id(raw: &str) -> String {
     if parts.len() < 2 {
         parts = vec![
             String::from("com"),
-            String::from("floprengine"),
+            String::from("flopr"),
             parts.pop().unwrap_or_else(|| String::from("game")),
         ];
     }

@@ -1,4 +1,4 @@
-# FloprEngine 2D Game Tutorial
+# Flopr 2D Game Tutorial
 
 [English](TUTORIAL.md) | [Русский](TUTORIAL.ru.md)
 

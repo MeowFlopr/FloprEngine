@@ -54,11 +54,12 @@ pub(crate) fn push_quad_uv_params(
 ) {
     let base = vertices.len() as u32;
     let n = normal.to_array();
+    let lin_color = crate::types::srgb_rgba_to_linear(color);
     for i in 0..4 {
         vertices.push(Vertex {
             position: p[i].to_array(),
             normal: n,
-            color,
+            color: lin_color,
             lit,
             uv: uvs[i],
             shader_params,
@@ -74,15 +75,17 @@ pub(crate) fn push_sprite_quad(
     sp: &Sprite2D,
     frustum: Option<Frustum2D>,
 ) {
-    let hw = sp.size[0] * 0.5;
-    let hh = sp.size[1] * 0.5;
+    let x0 = -sp.size[0] * sp.pivot[0];
+    let x1 = sp.size[0] * (1.0 - sp.pivot[0]);
+    let y0 = -sp.size[1] * sp.pivot[1];
+    let y1 = sp.size[1] * (1.0 - sp.pivot[1]);
 
     if let Some(fr) = frustum {
         let corners = [
-            model.transform_point3(Vec3::new(-hw, -hh, 0.0)),
-            model.transform_point3(Vec3::new(hw, -hh, 0.0)),
-            model.transform_point3(Vec3::new(hw, hh, 0.0)),
-            model.transform_point3(Vec3::new(-hw, hh, 0.0)),
+            model.transform_point3(Vec3::new(x0, y0, 0.0)),
+            model.transform_point3(Vec3::new(x1, y0, 0.0)),
+            model.transform_point3(Vec3::new(x1, y1, 0.0)),
+            model.transform_point3(Vec3::new(x0, y1, 0.0)),
         ];
         let min_x = corners.iter().map(|c| c.x).fold(f32::INFINITY, f32::min);
         let max_x = corners
@@ -134,6 +137,7 @@ pub(crate) fn push_sprite_quad(
             indices,
             model,
             sp.size,
+            sp.pivot,
             slice,
             [u0, u1, v0, v1],
             sp.color,
@@ -143,10 +147,10 @@ pub(crate) fn push_sprite_quad(
     }
 
     let corners = [
-        model.transform_point3(Vec3::new(-hw, -hh, 0.0)),
-        model.transform_point3(Vec3::new(hw, -hh, 0.0)),
-        model.transform_point3(Vec3::new(hw, hh, 0.0)),
-        model.transform_point3(Vec3::new(-hw, hh, 0.0)),
+        model.transform_point3(Vec3::new(x0, y0, 0.0)),
+        model.transform_point3(Vec3::new(x1, y0, 0.0)),
+        model.transform_point3(Vec3::new(x1, y1, 0.0)),
+        model.transform_point3(Vec3::new(x0, y1, 0.0)),
     ];
     let uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
     push_quad_uv_params(
@@ -167,6 +171,7 @@ fn push_nine_slice_quads(
     indices: &mut Vec<u32>,
     model: Mat4,
     size: [f32; 2],
+    pivot: [f32; 2],
     slice: [f32; 4],
     uv_bounds: [f32; 4],
     color: [f32; 4],
@@ -181,8 +186,12 @@ fn push_nine_slice_quads(
     let sr = slice[2].max(0.0).min(hw);
     let sb = slice[3].max(0.0).min(hh);
 
-    let xs = [-hw, -hw + sl, hw - sr, hw];
-    let ys = [-hh, -hh + sb, hh - st, hh];
+    let x0 = -size[0] * pivot[0];
+    let x1 = size[0] * (1.0 - pivot[0]);
+    let y0 = -size[1] * pivot[1];
+    let y1 = size[1] * (1.0 - pivot[1]);
+    let xs = [x0, x0 + sl, x1 - sr, x1];
+    let ys = [y0, y0 + sb, y1 - st, y1];
 
     let [u0, u1, v0, v1] = uv_bounds;
     let du = u1 - u0;
@@ -385,16 +394,19 @@ pub(crate) fn push_selection_rect_2d(
     indices: &mut Vec<u32>,
     model: Mat4,
     size: [f32; 2],
+    pivot: [f32; 2],
     color: [f32; 4],
 ) {
-    let hw = size[0] * 0.5 + 3.0;
-    let hh = size[1] * 0.5 + 3.0;
+    let x0 = -size[0] * pivot[0] - 3.0;
+    let x1 = size[0] * (1.0 - pivot[0]) + 3.0;
+    let y0 = -size[1] * pivot[1] - 3.0;
+    let y1 = size[1] * (1.0 - pivot[1]) + 3.0;
     let t = 2.5;
     let bars = [
-        ([-hw, hh - t], [hw, hh + t]),
-        ([-hw, -hh - t], [hw, -hh + t]),
-        ([-hw - t, -hh], [-hw + t, hh]),
-        ([hw - t, -hh], [hw + t, hh]),
+        ([x0, y1 - t], [x1, y1 + t]),
+        ([x0, y0 - t], [x1, y0 + t]),
+        ([x0 - t, y0], [x0 + t, y1]),
+        ([x1 - t, y0], [x1 + t, y1]),
     ];
     for (min, max) in bars {
         let p = [

@@ -330,10 +330,19 @@ impl PostProcessPass {
         world: &EngineWorld,
         width: u32,
         height: u32,
+        viewport: [f32; 4],
         use_lightmap: bool,
         ambient: [f32; 4],
         pp: PostProcessSettings,
     ) {
+        let vx = viewport[0].floor().clamp(0.0, width as f32) as u32;
+        let vy = viewport[1].floor().clamp(0.0, height as f32) as u32;
+        let vw = viewport[2]
+            .ceil()
+            .clamp(1.0, width.saturating_sub(vx).max(1) as f32) as u32;
+        let vh = viewport[3]
+            .ceil()
+            .clamp(1.0, height.saturating_sub(vy).max(1) as f32) as u32;
         if use_lightmap {
             let mut verts = Vec::new();
             let mut inds = Vec::new();
@@ -432,6 +441,15 @@ impl PostProcessPass {
                 if !inds.is_empty()
                     && let (Some(vb), Some(ib)) = (&self.light_vb, &self.light_ib)
                 {
+                    lpass.set_viewport(
+                        viewport[0],
+                        viewport[1],
+                        viewport[2].max(1.0),
+                        viewport[3].max(1.0),
+                        0.0,
+                        1.0,
+                    );
+                    lpass.set_scissor_rect(vx, vy, vw, vh);
                     lpass.set_pipeline(&self.light_pipeline);
                     lpass.set_bind_group(0, camera_bg, &[]);
                     lpass.set_vertex_buffer(0, vb.slice(..));
@@ -468,6 +486,7 @@ impl PostProcessPass {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
+            ppass.set_scissor_rect(vx, vy, vw, vh);
             ppass.set_pipeline(&self.post_pipeline);
             ppass.set_bind_group(0, bg, &[]);
             ppass.draw(0..3, 0..1);

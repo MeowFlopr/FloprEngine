@@ -166,11 +166,12 @@ pub(crate) fn push_pyramid(
         let b = base_pts[(i + 1) % 4];
         let n = (b - a).cross(apex - a).normalize_or_zero().to_array();
         let start = vertices.len() as u32;
+        let lin = crate::types::srgb_rgba_to_linear(color);
         for p in [a, b, apex] {
             vertices.push(Vertex {
                 position: p.to_array(),
                 normal: n,
-                color,
+                color: lin,
                 lit,
                 uv: [0.5, 0.5],
                 shader_params: [0.0; 4],

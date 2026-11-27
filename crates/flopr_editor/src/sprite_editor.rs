@@ -777,16 +777,8 @@ impl EditorApp {
 }
 
 fn edit_rgba_u8(ui: &mut egui::Ui, rgba: &mut Rgba) {
-    let mut f = [
-        rgba[0] as f32 / 255.0,
-        rgba[1] as f32 / 255.0,
-        rgba[2] as f32 / 255.0,
-        rgba[3] as f32 / 255.0,
-    ];
-    if ui.color_edit_button_rgba_unmultiplied(&mut f).changed() {
-        rgba[0] = (f[0] * 255.0).clamp(0.0, 255.0) as u8;
-        rgba[1] = (f[1] * 255.0).clamp(0.0, 255.0) as u8;
-        rgba[2] = (f[2] * 255.0).clamp(0.0, 255.0) as u8;
-        rgba[3] = (f[3] * 255.0).clamp(0.0, 255.0) as u8;
+    let mut srgba = egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+    if ui.color_edit_button_srgba(&mut srgba).changed() {
+        *rgba = [srgba.r(), srgba.g(), srgba.b(), srgba.a()];
     }
 }

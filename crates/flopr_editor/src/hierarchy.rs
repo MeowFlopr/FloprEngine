@@ -601,6 +601,8 @@ impl EditorApp {
                                             align: UiTextAlign::Left,
                                             wrap: false,
                                             visible_chars: None,
+                                            shadow_color: None,
+                                            shadow_offset: [0.0, 0.0],
                                         },
                                         ..UiElement::default()
                                     });
@@ -618,6 +620,7 @@ impl EditorApp {
                                         },
                                         layer: 1,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI Button" => {
@@ -636,9 +639,14 @@ impl EditorApp {
                                             texture: None,
                                             pixel_art: true,
                                             nine_slice: None,
+                                            corner_radius: 0.0,
+                                            border_color: [0.0; 4],
+                                            border_width: 0.0,
+                                            pressed_color: None,
                                         },
                                         layer: 1,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI HBox" => {
@@ -653,6 +661,7 @@ impl EditorApp {
                                         },
                                         layer: 0,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI VBox" => {
@@ -667,6 +676,7 @@ impl EditorApp {
                                         },
                                         layer: 0,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI Margin" => {
@@ -680,6 +690,7 @@ impl EditorApp {
                                         },
                                         layer: 0,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI Scroll" => {
@@ -696,6 +707,7 @@ impl EditorApp {
                                         },
                                         layer: 0,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI Grid" => {
@@ -711,6 +723,7 @@ impl EditorApp {
                                         },
                                         layer: 0,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI Slider" => {
@@ -729,6 +742,7 @@ impl EditorApp {
                                         },
                                         layer: 1,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI Toggle" => {
@@ -748,6 +762,7 @@ impl EditorApp {
                                         },
                                         layer: 1,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "UI TextInput" => {
@@ -768,6 +783,7 @@ impl EditorApp {
                                         },
                                         layer: 1,
                                         visible: true,
+                                        ..Default::default()
                                     });
                                 }
                                 "Cube" => ent.mesh = Some(Mesh3D::default()),

@@ -202,11 +202,8 @@ impl EditorApp {
                                                 undo_needed |= active_changed;
                                                 ui.horizontal(|ui| {
                                                     ui.weak("Clear Color");
-                                                    changed |= ui
-                                                        .color_edit_button_rgba_unmultiplied(
-                                                            &mut cam.clear_color,
-                                                        )
-                                                        .changed();
+                                                    changed |=
+                                                        edit_srgb_rgba(ui, &mut cam.clear_color);
                                                 });
                                             });
                                             match &mut cam.mode {
@@ -270,6 +267,27 @@ impl EditorApp {
                                                         changed |=
                                                             edit_vec2(ui, "BoundsMax", bmax, 4.0);
                                                     }
+                                                    let mut has_vw = cam.virtual_width.is_some();
+                                                    if ui
+                                                        .checkbox(&mut has_vw, "Virtual Width")
+                                                        .changed()
+                                                    {
+                                                        cam.virtual_width =
+                                                            if has_vw { Some(1280.0) } else { None };
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
+                                                    if let Some(ref mut vw) = cam.virtual_width {
+                                                        let resp = ui.add(
+                                                            egui::DragValue::new(vw)
+                                                                .speed(4.0)
+                                                                .range(64.0..=7680.0)
+                                                                .prefix("VWidth: "),
+                                                        );
+                                                        changed |= resp.changed();
+                                                        undo_needed |=
+                                                            self.track_inspector_edit(&resp);
+                                                    }
                                                     let mut has_vh = cam.virtual_height.is_some();
                                                     if ui
                                                         .checkbox(&mut has_vh, "Virtual Height")
@@ -291,6 +309,25 @@ impl EditorApp {
                                                         undo_needed |=
                                                             self.track_inspector_edit(&resp);
                                                     }
+                                                    let aspect_label = match cam.aspect_mode {
+                                                        flopr_core::CameraAspectMode::Expand => "Expand",
+                                                        flopr_core::CameraAspectMode::Fit => "Fit",
+                                                        flopr_core::CameraAspectMode::Cover => "Cover",
+                                                    };
+                                                    egui::ComboBox::from_id_salt("cam_aspect_mode")
+                                                        .selected_text(format!("Aspect: {aspect_label}"))
+                                                        .show_ui(ui, |ui| {
+                                                            for (m, lbl) in [
+                                                                (flopr_core::CameraAspectMode::Expand, "Expand"),
+                                                                (flopr_core::CameraAspectMode::Fit, "Fit"),
+                                                                (flopr_core::CameraAspectMode::Cover, "Cover"),
+                                                            ] {
+                                                                if ui.selectable_value(&mut cam.aspect_mode, m, lbl).changed() {
+                                                                    undo_needed = true;
+                                                                    changed = true;
+                                                                }
+                                                            }
+                                                        });
                                                     if ui
                                                         .button("Switch to Perspective3D")
                                                         .clicked()
@@ -342,9 +379,21 @@ impl EditorApp {
                                     .show(ui, |ui| {
                                         if let Some(ref mut sp) = data.sprite {
                                             changed |= edit_vec2(ui, "Size", &mut sp.size, 1.0);
-                                            changed |= ui
-                                                .color_edit_button_rgba_unmultiplied(&mut sp.color)
-                                                .changed();
+                                            changed |= edit_vec2(ui, "Pivot", &mut sp.pivot, 0.02);
+                                            ui.horizontal(|ui| {
+                                                ui.weak("Preset:");
+                                                if ui.small_button("Center").clicked() {
+                                                    sp.pivot = [0.5, 0.5];
+                                                    undo_needed = true;
+                                                    changed = true;
+                                                }
+                                                if ui.small_button("Bottom").clicked() {
+                                                    sp.pivot = [0.5, 0.0];
+                                                    undo_needed = true;
+                                                    changed = true;
+                                                }
+                                            });
+                                            changed |= edit_srgb_rgba(ui, &mut sp.color);
                                             changed |= ui
                                                 .add(
                                                     egui::DragValue::new(&mut sp.layer)
@@ -472,6 +521,15 @@ impl EditorApp {
                                                 ui.checkbox(&mut sp.y_sort, "Y-Sort").changed();
                                             changed |= ysort_ch;
                                             undo_needed |= ysort_ch;
+                                            if sp.y_sort {
+                                                let resp = ui.add(
+                                                    egui::DragValue::new(&mut sp.y_sort_offset)
+                                                        .speed(0.5)
+                                                        .prefix("Y-Sort Off: "),
+                                                );
+                                                changed |= resp.changed();
+                                                undo_needed |= self.track_inspector_edit(&resp);
+                                            }
 
                                             let mut has_9 = sp.nine_slice.is_some();
                                             if ui.checkbox(&mut has_9, "Nine-Slice").changed() {
@@ -650,17 +708,9 @@ impl EditorApp {
                                             });
                                             ui.horizontal(|ui| {
                                                 ui.label("Color0:");
-                                                changed |= ui
-                                                    .color_edit_button_rgba_unmultiplied(
-                                                        &mut em.color_start,
-                                                    )
-                                                    .changed();
+                                                changed |= edit_srgb_rgba(ui, &mut em.color_start);
                                                 ui.label("Color1:");
-                                                changed |= ui
-                                                    .color_edit_button_rgba_unmultiplied(
-                                                        &mut em.color_end,
-                                                    )
-                                                    .changed();
+                                                changed |= edit_srgb_rgba(ui, &mut em.color_end);
                                             });
                                             ui.horizontal(|ui| {
                                                 ui.label("Blend:");
@@ -1091,9 +1141,7 @@ impl EditorApp {
                                                 changed |= en_ch;
                                                 undo_needed |= en_ch;
                                                 ui.weak("Color:");
-                                                changed |= ui
-                                                    .color_edit_button_rgb(&mut light.color)
-                                                    .changed();
+                                                changed |= edit_srgb_rgb(ui, &mut light.color);
                                             });
                                             ui.horizontal(|ui| {
                                                 let i_resp = ui.add(
@@ -1298,6 +1346,16 @@ impl EditorApp {
                                                             .prefix("Layer: "),
                                                     )
                                                     .changed();
+                                                changed |= ui
+                                                    .checkbox(&mut u.show_focus_ring, "Focus Ring")
+                                                    .changed();
+                                                if u.show_focus_ring {
+                                                    let mut fc = u.focus_color.unwrap_or([1.0, 0.85, 0.25, 0.9]);
+                                                    if edit_srgb_rgba(ui, &mut fc) {
+                                                        u.focus_color = Some(fc);
+                                                        changed = true;
+                                                    }
+                                                }
                                             });
                                             let kind_label = match u.kind {
                                                 UiKind::Panel { .. } => "Panel",
@@ -1353,6 +1411,12 @@ impl EditorApp {
                                                                     0.45, 0.50, 0.68, 1.0,
                                                                 ],
                                                                 border_width: 2.0,
+                                                                corner_radius: 0.0,
+                                                                texture: None,
+                                                                pixel_art: true,
+                                                                nine_slice: None,
+                                                                shadow_color: None,
+                                                                shadow_offset: [0.0, 2.0],
                                                             },
                                                             "ProgressBar" => UiKind::ProgressBar {
                                                                 value: 80.0,
@@ -1373,6 +1437,10 @@ impl EditorApp {
                                                                 texture: None,
                                                                 pixel_art: true,
                                                                 nine_slice: None,
+                                                                corner_radius: 0.0,
+                                                                border_color: [0.0; 4],
+                                                                border_width: 0.0,
+                                                                pressed_color: None,
                                                             },
                                                             "Image" => UiKind::Image {
                                                                 texture: String::new(),
@@ -1447,6 +1515,8 @@ impl EditorApp {
                                                                 align: UiTextAlign::Left,
                                                                 wrap: false,
                                                                 visible_chars: None,
+                                                                shadow_color: None,
+                                                                shadow_offset: [1.0, 1.0],
                                                             },
                                                         };
                                                         undo_needed = true;
@@ -1459,29 +1529,107 @@ impl EditorApp {
                                                     color,
                                                     border_color,
                                                     border_width,
+                                                    corner_radius,
+                                                    texture,
+                                                    pixel_art,
+                                                    nine_slice,
+                                                    shadow_color,
+                                                    shadow_offset,
                                                 } => {
                                                     ui.horizontal(|ui| {
                                                         ui.label("Fill:");
+                                                        changed |= edit_srgb_rgba(ui, color);
+                                                        ui.label("Border:");
+                                                        changed |= edit_srgb_rgba(ui, border_color);
+                                                    });
+                                                    ui.horizontal(|ui| {
                                                         changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                color,
+                                                            .add(
+                                                                egui::DragValue::new(border_width)
+                                                                    .speed(0.2)
+                                                                    .range(0.0..=20.0)
+                                                                    .prefix("BorderW: "),
                                                             )
                                                             .changed();
-                                                        ui.label("Border:");
                                                         changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                border_color,
+                                                            .add(
+                                                                egui::DragValue::new(corner_radius)
+                                                                    .speed(0.5)
+                                                                    .range(0.0..=64.0)
+                                                                    .prefix("Radius: "),
                                                             )
                                                             .changed();
                                                     });
-                                                    changed |= ui
-                                                        .add(
-                                                            egui::DragValue::new(border_width)
-                                                                .speed(0.2)
-                                                                .range(0.0..=20.0)
-                                                                .prefix("BorderW: "),
-                                                        )
-                                                        .changed();
+                                                    let cur_tex = texture
+                                                        .as_deref()
+                                                        .filter(|s| !s.is_empty())
+                                                        .unwrap_or("(solid)");
+                                                    egui::ComboBox::from_id_salt("panel_tex_combo")
+                                                        .selected_text(cur_tex)
+                                                        .show_ui(ui, |ui| {
+                                                            if ui
+                                                                .selectable_label(texture.is_none(), "(solid)")
+                                                                .clicked()
+                                                            {
+                                                                *texture = None;
+                                                                undo_needed = true;
+                                                                changed = true;
+                                                            }
+                                                            for path in &texture_list {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        texture.as_deref() == Some(path.as_str()),
+                                                                        path,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    *texture = Some(path.clone());
+                                                                    undo_needed = true;
+                                                                    changed = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    if texture.is_some() {
+                                                        changed |= ui.checkbox(pixel_art, "Pixel art").changed();
+                                                    }
+                                                    let mut use_9 = nine_slice.is_some();
+                                                    if ui.checkbox(&mut use_9, "9-Slice").changed() {
+                                                        *nine_slice = if use_9 { Some([8.0; 4]) } else { None };
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
+                                                    if let Some(ns) = nine_slice {
+                                                        ui.horizontal(|ui| {
+                                                            for (idx, lbl) in ["L:", "T:", "R:", "B:"].iter().enumerate() {
+                                                                changed |= ui
+                                                                    .add(
+                                                                        egui::DragValue::new(&mut ns[idx])
+                                                                            .speed(0.5)
+                                                                            .range(0.0..=256.0)
+                                                                            .prefix(*lbl),
+                                                                    )
+                                                                    .changed();
+                                                            }
+                                                        });
+                                                    }
+                                                    let mut has_shadow = shadow_color.is_some();
+                                                    ui.horizontal(|ui| {
+                                                        if ui.checkbox(&mut has_shadow, "Shadow").changed() {
+                                                            *shadow_color = if has_shadow {
+                                                                Some([0.0, 0.0, 0.0, 0.45])
+                                                            } else {
+                                                                None
+                                                            };
+                                                            undo_needed = true;
+                                                            changed = true;
+                                                        }
+                                                        if let Some(sc) = shadow_color {
+                                                            changed |= edit_srgb_rgba(ui, sc);
+                                                        }
+                                                    });
+                                                    if shadow_color.is_some() {
+                                                        changed |= edit_vec2(ui, "Shadow Off", shadow_offset, 0.5);
+                                                    }
                                                 }
                                                 UiKind::Label {
                                                     text,
@@ -1491,6 +1639,8 @@ impl EditorApp {
                                                     align,
                                                     wrap,
                                                     visible_chars,
+                                                    shadow_color,
+                                                    shadow_offset,
                                                 } => {
                                                     ui.horizontal(|ui| {
                                                         ui.label("Text:");
@@ -1506,11 +1656,7 @@ impl EditorApp {
                                                                     .prefix("Size: "),
                                                             )
                                                             .changed();
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, color);
                                                     });
                                                     ui.horizontal(|ui| {
                                                         ui.label("Align:");
@@ -1548,6 +1694,24 @@ impl EditorApp {
                                                                 .changed();
                                                         }
                                                     });
+                                                    let mut has_shadow = shadow_color.is_some();
+                                                    ui.horizontal(|ui| {
+                                                        if ui.checkbox(&mut has_shadow, "Shadow").changed() {
+                                                            *shadow_color = if has_shadow {
+                                                                Some([0.0, 0.0, 0.0, 0.7])
+                                                            } else {
+                                                                None
+                                                            };
+                                                            undo_needed = true;
+                                                            changed = true;
+                                                        }
+                                                        if let Some(sc) = shadow_color {
+                                                            changed |= edit_srgb_rgba(ui, sc);
+                                                        }
+                                                    });
+                                                    if shadow_color.is_some() {
+                                                        changed |= edit_vec2(ui, "Shadow Off", shadow_offset, 0.25);
+                                                    }
                                                     changed |= edit_ui_font(ui, font, &font_list);
                                                 }
                                                 UiKind::ProgressBar {
@@ -1575,17 +1739,9 @@ impl EditorApp {
                                                     });
                                                     ui.horizontal(|ui| {
                                                         ui.label("Fill:");
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                fill_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, fill_color);
                                                         ui.label("Bg:");
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                bg_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, bg_color);
                                                     });
                                                 }
                                                 UiKind::Button {
@@ -1599,6 +1755,10 @@ impl EditorApp {
                                                     texture,
                                                     pixel_art,
                                                     nine_slice,
+                                                    corner_radius,
+                                                    border_color,
+                                                    border_width,
+                                                    pressed_color,
                                                 } => {
                                                     ui.horizontal(|ui| {
                                                         ui.label("Text:");
@@ -1620,21 +1780,43 @@ impl EditorApp {
                                                                     .prefix("Size: "),
                                                             )
                                                             .changed();
+                                                        changed |= edit_srgb_rgba(ui, color);
+                                                        changed |= edit_srgb_rgba(ui, hover_color);
+                                                        changed |= edit_srgb_rgba(ui, text_color);
+                                                    });
+                                                    ui.horizontal(|ui| {
                                                         changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                color,
+                                                            .add(
+                                                                egui::DragValue::new(border_width)
+                                                                    .speed(0.2)
+                                                                    .range(0.0..=20.0)
+                                                                    .prefix("BorderW: "),
                                                             )
                                                             .changed();
+                                                        changed |= edit_srgb_rgba(ui, border_color);
                                                         changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                hover_color,
+                                                            .add(
+                                                                egui::DragValue::new(corner_radius)
+                                                                    .speed(0.5)
+                                                                    .range(0.0..=64.0)
+                                                                    .prefix("Radius: "),
                                                             )
                                                             .changed();
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                text_color,
-                                                            )
-                                                            .changed();
+                                                    });
+                                                    let mut has_pressed = pressed_color.is_some();
+                                                    ui.horizontal(|ui| {
+                                                        if ui.checkbox(&mut has_pressed, "Pressed").changed() {
+                                                            *pressed_color = if has_pressed {
+                                                                Some([0.2, 0.18, 0.42, 1.0])
+                                                            } else {
+                                                                None
+                                                            };
+                                                            undo_needed = true;
+                                                            changed = true;
+                                                        }
+                                                        if let Some(pc) = pressed_color {
+                                                            changed |= edit_srgb_rgba(ui, pc);
+                                                        }
                                                     });
                                                     changed |= edit_ui_font(ui, font, &font_list);
                                                     let cur_tex = texture
@@ -1746,11 +1928,7 @@ impl EditorApp {
                                                             }
                                                         });
                                                     ui.horizontal(|ui| {
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, color);
                                                         changed |= ui
                                                             .checkbox(pixel_art, "Pixel art")
                                                             .changed();
@@ -1827,22 +2005,14 @@ impl EditorApp {
                                                             )
                                                             .changed();
                                                         ui.label("Bg:");
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                bg_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, bg_color);
                                                     });
                                                     changed |= edit_padding(ui, padding);
                                                 }
                                                 UiKind::Margin { padding, bg_color } => {
                                                     ui.horizontal(|ui| {
                                                         ui.label("Bg:");
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                bg_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, bg_color);
                                                     });
                                                     changed |= edit_padding(ui, padding);
                                                 }
@@ -1880,11 +2050,7 @@ impl EditorApp {
                                                             )
                                                             .changed();
                                                         ui.label("Bg:");
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                bg_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, bg_color);
                                                     });
                                                     changed |= edit_padding(ui, padding);
                                                 }
@@ -1919,11 +2085,7 @@ impl EditorApp {
                                                     });
                                                     ui.horizontal(|ui| {
                                                         ui.label("Bg:");
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                bg_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, bg_color);
                                                     });
                                                     changed |= edit_padding(ui, padding);
                                                 }
@@ -1966,21 +2128,9 @@ impl EditorApp {
                                                             .changed();
                                                     });
                                                     ui.horizontal(|ui| {
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                track_color,
-                                                            )
-                                                            .changed();
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                fill_color,
-                                                            )
-                                                            .changed();
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                knob_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, track_color);
+                                                        changed |= edit_srgb_rgba(ui, fill_color);
+                                                        changed |= edit_srgb_rgba(ui, knob_color);
                                                     });
                                                 }
                                                 UiKind::Toggle {
@@ -2018,21 +2168,9 @@ impl EditorApp {
                                                             .changed();
                                                     });
                                                     ui.horizontal(|ui| {
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                box_color,
-                                                            )
-                                                            .changed();
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                check_color,
-                                                            )
-                                                            .changed();
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                text_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, box_color);
+                                                        changed |= edit_srgb_rgba(ui, check_color);
+                                                        changed |= edit_srgb_rgba(ui, text_color);
                                                     });
                                                     let _ = font;
                                                 }
@@ -2080,21 +2218,9 @@ impl EditorApp {
                                                             .changed();
                                                     });
                                                     ui.horizontal(|ui| {
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                bg_color,
-                                                            )
-                                                            .changed();
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                border_color,
-                                                            )
-                                                            .changed();
-                                                        changed |= ui
-                                                            .color_edit_button_rgba_unmultiplied(
-                                                                text_color,
-                                                            )
-                                                            .changed();
+                                                        changed |= edit_srgb_rgba(ui, bg_color);
+                                                        changed |= edit_srgb_rgba(ui, border_color);
+                                                        changed |= edit_srgb_rgba(ui, text_color);
                                                     });
                                                     let _ = font;
                                                 }
@@ -2151,9 +2277,7 @@ impl EditorApp {
                                                     changed = true;
                                                 }
                                             });
-                                            changed |= ui
-                                                .color_edit_button_rgba_unmultiplied(&mut m.color)
-                                                .changed();
+                                            changed |= edit_srgb_rgba(ui, &mut m.color);
                                             changed |= ui.checkbox(&mut m.unlit, "Unlit").changed();
                                         }
                                         if ui
@@ -2544,9 +2668,7 @@ impl EditorApp {
                         if let Some(ref mut amb) = light2d_ambient {
                             ui.horizontal(|ui| {
                                 ui.weak("Ambient:");
-                                changed |= ui
-                                    .color_edit_button_rgba_unmultiplied(amb)
-                                    .changed();
+                                changed |= edit_srgb_rgba(ui, amb);
                             });
                         }
                     });
@@ -2576,9 +2698,7 @@ impl EditorApp {
                         }
                         ui.horizontal(|ui| {
                             ui.weak("Tint:");
-                            changed |= ui
-                                .color_edit_button_rgba_unmultiplied(&mut post_process.tint)
-                                .changed();
+                            changed |= edit_srgb_rgba(ui, &mut post_process.tint);
                         });
                     });
 
@@ -2587,7 +2707,7 @@ impl EditorApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.weak("Ambient:");
-                            changed |= ui.color_edit_button_rgb(&mut ambient_color).changed();
+                            changed |= edit_srgb_rgb(ui, &mut ambient_color);
                         });
                         changed |= edit_vec3(ui, "LightDir", &mut light_dir, 0.05);
                     });
@@ -2780,6 +2900,36 @@ fn edit_padding(ui: &mut egui::Ui, pad: &mut [f32; 4]) -> bool {
         }
     });
     changed
+}
+
+fn edit_srgb_rgba(ui: &mut egui::Ui, c: &mut [f32; 4]) -> bool {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut srgba = egui::Color32::from_rgba_unmultiplied(
+        to_u8(c[0]),
+        to_u8(c[1]),
+        to_u8(c[2]),
+        to_u8(c[3]),
+    );
+    if ui.color_edit_button_srgba(&mut srgba).changed() {
+        c[0] = srgba.r() as f32 / 255.0;
+        c[1] = srgba.g() as f32 / 255.0;
+        c[2] = srgba.b() as f32 / 255.0;
+        c[3] = srgba.a() as f32 / 255.0;
+        return true;
+    }
+    false
+}
+
+fn edit_srgb_rgb(ui: &mut egui::Ui, c: &mut [f32; 3]) -> bool {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut srgb = [to_u8(c[0]), to_u8(c[1]), to_u8(c[2])];
+    if ui.color_edit_button_srgb(&mut srgb).changed() {
+        c[0] = srgb[0] as f32 / 255.0;
+        c[1] = srgb[1] as f32 / 255.0;
+        c[2] = srgb[2] as f32 / 255.0;
+        return true;
+    }
+    false
 }
 
 fn edit_ui_font(ui: &mut egui::Ui, font: &mut Option<String>, fonts: &[String]) -> bool {
