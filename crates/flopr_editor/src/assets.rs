@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::{BORDER, EditorApp, MUTED, config::pick_files_dialog};
 use egui::{Color32, RichText, TextureId, Vec2};
 use flopr_core::{AudioCommand, EntityData, LogLevel, SceneData, Sprite2D};
@@ -122,14 +123,14 @@ impl EditorApp {
             ui.disable();
         }
         let Some(root) = self.runtime.world.project_root.clone() else {
-            ui.weak("No project loaded.");
+            ui.weak(tr("No project loaded."));
             return;
         };
 
         ui.horizontal(|ui| {
-            ui.label("Name:");
+            ui.label(tr("Name:"));
             ui.add(egui::TextEdit::singleline(&mut self.new_asset_name).desired_width(115.0));
-            if ui.button("+ Script").clicked() {
+            if ui.button(tr("+ Script")).clicked() {
                 let clean = sanitize_asset_stem(&self.new_asset_name);
                 let target_dir = if self.assets_selected_dir.starts_with("scripts") {
                     self.assets_selected_dir.clone()
@@ -147,7 +148,7 @@ impl EditorApp {
                     self.open_script_in_editor(&rel);
                 }
             }
-            if ui.button("+ Scene").clicked() {
+            if ui.button(tr("+ Scene")).clicked() {
                 let clean = sanitize_asset_stem(&self.new_asset_name);
                 let target_dir = if self.assets_selected_dir.starts_with("scenes") {
                     self.assets_selected_dir.clone()
@@ -175,7 +176,7 @@ impl EditorApp {
                 );
                 self.undo_history.clear();
             }
-            if ui.button("+ Sprite").clicked() {
+            if ui.button(tr("+ Sprite")).clicked() {
                 let clean = sanitize_asset_stem(&self.new_asset_name);
                 let target_dir = if self.assets_selected_dir.starts_with("assets/textures") {
                     self.assets_selected_dir.clone()
@@ -187,7 +188,7 @@ impl EditorApp {
             }
             if ui
                 .button("Import...")
-                .on_hover_text("Import PNG, WAV, OGG, TTF, OTF files (or drag-and-drop onto window)")
+                .on_hover_text(tr("Import PNG, WAV, OGG, TTF, OTF files (or drag-and-drop onto window)"))
                 .clicked()
             {
                 let picked = pick_files_dialog(
@@ -205,7 +206,7 @@ impl EditorApp {
                     .desired_width(95.0)
                     .hint_text("folder"),
             );
-            if ui.button("+ Folder").clicked() {
+            if ui.button(tr("+ Folder")).clicked() {
                 let clean = sanitize_asset_stem(&self.new_folder_name);
                 let rel = if self.assets_selected_dir.is_empty() {
                     clean
@@ -361,7 +362,7 @@ impl EditorApp {
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         if subdirs.is_empty() && files.is_empty() {
-            ui.weak("(Empty folder)");
+            ui.weak(tr("(Empty folder)"));
             return;
         }
 
@@ -526,7 +527,7 @@ impl EditorApp {
                         "ron" if rel.to_ascii_lowercase().ends_with(".sfx.ron") => {
                             let resp = ui
                                 .button(&name)
-                                .on_hover_text("Click to preview, double-click or right-click to edit in SFX Studio");
+                                .on_hover_text(tr("Click to preview, double-click or right-click to edit in SFX Studio"));
                             if resp.clicked() {
                                 let errs = self.runtime.audio.process_commands(
                                     self.runtime.world.project_root.as_deref(),
@@ -544,7 +545,7 @@ impl EditorApp {
                                 self.open_sfx_in_editor(&rel);
                             }
                             resp.context_menu(|ui| {
-                                if ui.button("Open in SFX Studio").clicked() {
+                                if ui.button(tr("Open in SFX Studio")).clicked() {
                                     self.open_sfx_in_editor(&rel);
                                     ui.close();
                                 }

@@ -1,5 +1,6 @@
-use crate::batch2d::push_quad_uv;
+use crate::batch2d::{compute_nine_slice_splits, push_quad_uv};
 use crate::font::{self, TtfFontAtlas};
+use crate::texture::TextureCache;
 use crate::types::{GpuTtfFont, LoadingOverlayState, UiBatch, UiBatchTex, Vertex};
 use flopr_core::{
     EngineWorld, EntityMeta, StartupLogoMode, UiElement, UiKind, UiTextAlign, parse_rich_text,
@@ -42,6 +43,7 @@ pub(crate) fn build_ui_geometry(
     viewport_w: f32,
     viewport_h: f32,
     ttf_fonts: &mut HashMap<String, GpuTtfFont>,
+    textures: &mut TextureCache,
 ) -> (Vec<Vertex>, Vec<u32>, Vec<UiBatch>) {
     let resolved = world.resolve_all_ui_rects(viewport_w, viewport_h);
     let clip_rects = world.resolve_ui_clip_rects(&resolved);
@@ -62,10 +64,20 @@ pub(crate) fn build_ui_geometry(
     let ref_size = world.ui_reference_size();
 
     for (idx, (_, eid, ui)) in elements.iter().enumerate() {
-        let ([x, y, w, h], ui_scale) = resolved
+        let ([rx, ry, rw, rh], ui_scale) = resolved
             .get(eid)
             .copied()
             .unwrap_or_else(|| ui.resolve_rect_scaled(viewport_w, viewport_h, ref_size));
+        let elem_scale = ui.ui_scale.max(0.01);
+        let (x, y, w, h) = if (elem_scale - 1.0).abs() > 1e-4 {
+            let cx = rx + rw * 0.5;
+            let cy = ry + rh * 0.5;
+            let sw = rw * elem_scale;
+            let sh = rh * elem_scale;
+            (cx - sw * 0.5, cy - sh * 0.5, sw, sh)
+        } else {
+            (rx, ry, rw, rh)
+        };
         let clip_rect = clip_rects.get(eid).copied();
         let z = (idx as f32) * 0.1 - 50.0;
 
@@ -80,6 +92,8 @@ pub(crate) fn build_ui_geometry(
                 nine_slice,
                 shadow_color,
                 shadow_offset,
+                gradient_bottom_color,
+                chamfer,
             } => {
                 if let Some(sc) = shadow_color
                     && sc[3] > 0.004
@@ -87,17 +101,32 @@ pub(crate) fn build_ui_geometry(
                     let sh_start = indices.len() as u32;
                     let sx = x + shadow_offset[0] * ui_scale;
                     let sy = y + shadow_offset[1] * ui_scale;
-                    push_ui_rounded_rect(
-                        &mut vertices,
-                        &mut indices,
-                        sx,
-                        sy,
-                        w,
-                        h,
-                        z - 0.005,
-                        *corner_radius * ui_scale,
-                        *sc,
-                    );
+                    if *chamfer > 0.5 {
+                        push_ui_chamfered_rect(
+                            &mut vertices,
+                            &mut indices,
+                            sx,
+                            sy,
+                            w,
+                            h,
+                            z - 0.005,
+                            *chamfer * ui_scale,
+                            *sc,
+                            None,
+                        );
+                    } else {
+                        push_ui_rounded_rect(
+                            &mut vertices,
+                            &mut indices,
+                            sx,
+                            sy,
+                            w,
+                            h,
+                            z - 0.005,
+                            *corner_radius * ui_scale,
+                            *sc,
+                        );
+                    }
                     push_ui_batch(
                         &mut batches,
                         sh_start,
@@ -109,6 +138,11 @@ pub(crate) fn build_ui_geometry(
                 let start = indices.len() as u32;
                 let tex = if let Some(tp) = texture.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     if let Some(slice) = nine_slice {
+                        let tex_size = textures.texture_dimensions(
+                            world.project_root.as_deref(),
+                            world.asset_pack.as_deref(),
+                            tp,
+                        );
                         push_ui_nine_slice(
                             &mut vertices,
                             &mut indices,
@@ -119,6 +153,7 @@ pub(crate) fn build_ui_geometry(
                             z,
                             *slice,
                             [0.0, 1.0, 0.0, 1.0],
+                            tex_size,
                             *color,
                             ui_scale,
                         );
@@ -128,8 +163,52 @@ pub(crate) fn build_ui_geometry(
                     UiBatchTex::Image(tp.to_string(), *pixel_art)
                 } else {
                     let bw = *border_width * ui_scale;
+                    let ch = *chamfer * ui_scale;
                     let cr = *corner_radius * ui_scale;
-                    if bw > 0.0 {
+                    let bot = *gradient_bottom_color;
+                    if ch > 0.5 {
+                        if bw > 0.0 {
+                            push_ui_chamfered_rect(
+                                &mut vertices,
+                                &mut indices,
+                                x,
+                                y,
+                                w,
+                                h,
+                                z,
+                                ch,
+                                *border_color,
+                                None,
+                            );
+                            let iw = (w - bw * 2.0).max(0.0);
+                            let ih = (h - bw * 2.0).max(0.0);
+                            push_ui_chamfered_rect(
+                                &mut vertices,
+                                &mut indices,
+                                x + bw,
+                                y + bw,
+                                iw,
+                                ih,
+                                z + 0.01,
+                                (ch - bw * 0.7).max(0.0),
+                                *color,
+                                bot,
+                            );
+                        } else {
+                            push_ui_chamfered_rect(
+                                &mut vertices,
+                                &mut indices,
+                                x,
+                                y,
+                                w,
+                                h,
+                                z,
+                                ch,
+                                *color,
+                                bot,
+                            );
+                        }
+                    } else if bw > 0.0 {
                         push_ui_rounded_rect(
                             &mut vertices,
                             &mut indices,
@@ -143,7 +222,7 @@ pub(crate) fn build_ui_geometry(
                         );
                         let iw = (w - bw * 2.0).max(0.0);
                         let ih = (h - bw * 2.0).max(0.0);
-                        push_ui_rounded_rect(
+                        push_ui_rounded_rect_grad(
                             &mut vertices,
                             &mut indices,
                             x + bw,
@@ -153,9 +232,21 @@ pub(crate) fn build_ui_geometry(
                             z + 0.01,
                             (cr - bw).max(0.0),
                             *color,
+                            bot,
                         );
                     } else {
-                        push_ui_rounded_rect(&mut vertices, &mut indices, x, y, w, h, z, cr, *color);
+                        push_ui_rounded_rect_grad(
+                            &mut vertices,
+                            &mut indices,
+                            x,
+                            y,
+                            w,
+                            h,
+                            z,
+                            cr,
+                            *color,
+                            bot,
+                        );
                     }
                     UiBatchTex::White
                 };
@@ -516,6 +607,11 @@ pub(crate) fn build_ui_geometry(
                 let bg_start = indices.len() as u32;
                 let tex = if let Some(tp) = texture.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     if let Some(slice) = nine_slice {
+                        let tex_size = textures.texture_dimensions(
+                            world.project_root.as_deref(),
+                            world.asset_pack.as_deref(),
+                            tp,
+                        );
                         push_ui_nine_slice(
                             &mut vertices,
                             &mut indices,
@@ -526,6 +622,7 @@ pub(crate) fn build_ui_geometry(
                             z,
                             *slice,
                             [0.0, 1.0, 0.0, 1.0],
+                            tex_size,
                             bg,
                             ui_scale,
                         );
@@ -636,11 +733,24 @@ pub(crate) fn build_ui_geometry(
                 visible_chars,
                 shadow_color,
                 shadow_offset,
+                outline_color,
+                outline_width,
             } => {
                 if !text.is_empty() && *visible_chars != Some(0) {
                     let scaled_font = *font_size * ui_scale;
                     let sx = shadow_offset[0] * ui_scale;
                     let sy = shadow_offset[1] * ui_scale;
+                    let ow = (*outline_width * ui_scale).clamp(0.0, 8.0);
+                    let outline_dirs: [(f32, f32); 8] = [
+                        (1.0, 0.0),
+                        (-1.0, 0.0),
+                        (0.0, 1.0),
+                        (0.0, -1.0),
+                        (0.707, 0.707),
+                        (-0.707, 0.707),
+                        (0.707, -0.707),
+                        (-0.707, -0.707),
+                    ];
                     if text.contains("[color=") {
                         let spans = parse_rich_text(text, *color);
                         if let Some(sc) = shadow_color
@@ -693,6 +803,70 @@ pub(crate) fn build_ui_geometry(
                                     *wrap,
                                     *visible_chars,
                                 );
+                                push_ui_batch(
+                                    &mut batches,
+                                    start,
+                                    indices.len() as u32 - start,
+                                    UiBatchTex::Font,
+                                    clip_rect,
+                                );
+                            }
+                        }
+                        if let Some(oc) = outline_color
+                            && oc[3] > 0.004
+                            && ow > 0.05
+                        {
+                            let outline_spans: Vec<flopr_core::RichTextSpan> = spans
+                                .iter()
+                                .map(|sp| flopr_core::RichTextSpan {
+                                    text: sp.text.clone(),
+                                    color: *oc,
+                                })
+                                .collect();
+                            if let Some((font_key, atlas)) =
+                                resolve_ttf_font(world, ttf_fonts, font.as_deref())
+                            {
+                                let start = indices.len() as u32;
+                                for (dx, dy) in outline_dirs {
+                                    push_ttf_rich_spans(
+                                        &mut vertices,
+                                        &mut indices,
+                                        atlas,
+                                        x + dx * ow,
+                                        y + dy * ow,
+                                        z - 0.003,
+                                        w,
+                                        &outline_spans,
+                                        scaled_font,
+                                        *align,
+                                        *wrap,
+                                        *visible_chars,
+                                    );
+                                }
+                                push_ui_batch(
+                                    &mut batches,
+                                    start,
+                                    indices.len() as u32 - start,
+                                    UiBatchTex::TtfFont(font_key),
+                                    clip_rect,
+                                );
+                            } else {
+                                let start = indices.len() as u32;
+                                for (dx, dy) in outline_dirs {
+                                    push_bitmap_rich_spans(
+                                        &mut vertices,
+                                        &mut indices,
+                                        x + dx * ow,
+                                        y + dy * ow,
+                                        z - 0.003,
+                                        w,
+                                        &outline_spans,
+                                        scaled_font,
+                                        *align,
+                                        *wrap,
+                                        *visible_chars,
+                                    );
+                                }
                                 push_ui_batch(
                                     &mut batches,
                                     start,
@@ -780,6 +954,36 @@ pub(crate) fn build_ui_geometry(
                                 clip_rect,
                             );
                         }
+                        if let Some(oc) = outline_color
+                            && oc[3] > 0.004
+                            && ow > 0.05
+                        {
+                            let ol_start = indices.len() as u32;
+                            for (dx, dy) in outline_dirs {
+                                push_ttf_text_aligned(
+                                    &mut vertices,
+                                    &mut indices,
+                                    atlas,
+                                    x + dx * ow,
+                                    y + dy * ow,
+                                    z - 0.003,
+                                    w,
+                                    text,
+                                    scaled_font,
+                                    *oc,
+                                    *align,
+                                    *wrap,
+                                    *visible_chars,
+                                );
+                            }
+                            push_ui_batch(
+                                &mut batches,
+                                ol_start,
+                                indices.len() as u32 - ol_start,
+                                UiBatchTex::TtfFont(font_key.clone()),
+                                clip_rect,
+                            );
+                        }
                         let start = indices.len() as u32;
                         push_ttf_text_aligned(
                             &mut vertices,
@@ -826,6 +1030,35 @@ pub(crate) fn build_ui_geometry(
                                 &mut batches,
                                 sh_start,
                                 indices.len() as u32 - sh_start,
+                                UiBatchTex::Font,
+                                clip_rect,
+                            );
+                        }
+                        if let Some(oc) = outline_color
+                            && oc[3] > 0.004
+                            && ow > 0.05
+                        {
+                            let ol_start = indices.len() as u32;
+                            for (dx, dy) in outline_dirs {
+                                push_ui_text_aligned(
+                                    &mut vertices,
+                                    &mut indices,
+                                    x + dx * ow,
+                                    y + dy * ow,
+                                    z - 0.003,
+                                    w,
+                                    text,
+                                    scaled_font,
+                                    *oc,
+                                    *align,
+                                    *wrap,
+                                    *visible_chars,
+                                );
+                            }
+                            push_ui_batch(
+                                &mut batches,
+                                ol_start,
+                                indices.len() as u32 - ol_start,
                                 UiBatchTex::Font,
                                 clip_rect,
                             );
@@ -880,6 +1113,11 @@ pub(crate) fn build_ui_geometry(
                     [u0, u0 + du, v0, v0 + dv]
                 };
                 if let Some(slice) = nine_slice {
+                    let tex_size = textures.texture_dimensions(
+                        world.project_root.as_deref(),
+                        world.asset_pack.as_deref(),
+                        texture,
+                    );
                     push_ui_nine_slice(
                         &mut vertices,
                         &mut indices,
@@ -890,6 +1128,7 @@ pub(crate) fn build_ui_geometry(
                         z,
                         *slice,
                         uv_bounds,
+                        tex_size,
                         *color,
                         ui_scale,
                     );
@@ -936,7 +1175,114 @@ pub(crate) fn build_ui_geometry(
         }
     }
 
+    if let Some((mut col, alpha)) = world.scene_transition_overlay()
+        && alpha > 0.001
+    {
+        col[3] = (col[3] * alpha).clamp(0.0, 1.0);
+        let t_start = indices.len() as u32;
+        push_ui_rect(
+            &mut vertices,
+            &mut indices,
+            0.0,
+            0.0,
+            viewport_w,
+            viewport_h,
+            99.0,
+            col,
+        );
+        push_ui_batch(
+            &mut batches,
+            t_start,
+            indices.len() as u32 - t_start,
+            UiBatchTex::White,
+            None,
+        );
+    }
+
+    let ov = &world.screen_overlay;
+    if ov.letterbox_height > 0.001 {
+        let bar_h = (viewport_h * ov.letterbox_height.clamp(0.0, 0.25)).round();
+        let lb_start = indices.len() as u32;
+        push_ui_rect(
+            &mut vertices,
+            &mut indices,
+            0.0,
+            0.0,
+            viewport_w,
+            bar_h,
+            97.0,
+            ov.letterbox_color,
+        );
+        push_ui_rect(
+            &mut vertices,
+            &mut indices,
+            0.0,
+            (viewport_h - bar_h).max(0.0),
+            viewport_w,
+            bar_h,
+            97.0,
+            ov.letterbox_color,
+        );
+        push_ui_batch(
+            &mut batches,
+            lb_start,
+            indices.len() as u32 - lb_start,
+            UiBatchTex::White,
+            None,
+        );
+    }
+    if ov.wipe_progress > 0.001 {
+        let p = ov.wipe_progress.clamp(0.0, 1.0);
+        let (wx, wy, ww, wh) = match ov.wipe_direction % 4 {
+            1 => (viewport_w * (1.0 - p), 0.0, viewport_w * p, viewport_h),
+            2 => (0.0, 0.0, viewport_w, viewport_h * p),
+            3 => (0.0, viewport_h * (1.0 - p), viewport_w, viewport_h * p),
+            _ => (0.0, 0.0, viewport_w * p, viewport_h),
+        };
+        let w_start = indices.len() as u32;
+        push_ui_rect(&mut vertices, &mut indices, wx, wy, ww, wh, 98.0, ov.wipe_color);
+        push_ui_batch(
+            &mut batches,
+            w_start,
+            indices.len() as u32 - w_start,
+            UiBatchTex::White,
+            None,
+        );
+    }
+    if ov.fade_alpha > 0.001 {
+        let mut fcol = ov.fade_color;
+        fcol[3] = (fcol[3] * ov.fade_alpha).clamp(0.0, 1.0);
+        let f_start = indices.len() as u32;
+        push_ui_rect(
+            &mut vertices,
+            &mut indices,
+            0.0,
+            0.0,
+            viewport_w,
+            viewport_h,
+            98.5,
+            fcol,
+        );
+        push_ui_batch(
+            &mut batches,
+            f_start,
+            indices.len() as u32 - f_start,
+            UiBatchTex::White,
+            None,
+        );
+    }
+
     (vertices, indices, batches)
+}
+
+fn lerp_lin_rgba(top: [f32; 4], bot: [f32; 4], t: f32) -> [f32; 4] {
+    let u = t.clamp(0.0, 1.0);
+    [
+        top[0] + (bot[0] - top[0]) * u,
+        top[1] + (bot[1] - top[1]) * u,
+        top[2] + (bot[2] - top[2]) * u,
+        top[3] + (bot[3] - top[3]) * u,
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -951,13 +1297,50 @@ fn push_ui_rounded_rect(
     radius: f32,
     color: [f32; 4],
 ) {
-    if radius <= 0.5 || w <= 1.0 || h <= 1.0 {
+    push_ui_rounded_rect_grad(vertices, indices, x, y, w, h, z, radius, color, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_ui_rounded_rect_grad(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    z: f32,
+    radius: f32,
+    color: [f32; 4],
+    bottom_color: Option<[f32; 4]>,
+) {
+    if radius <= 0.5 && bottom_color.is_none() || w <= 1.0 || h <= 1.0 {
         push_ui_rect(vertices, indices, x, y, w, h, z, color);
+        return;
+    }
+    let top_lin = crate::types::srgb_rgba_to_linear(color);
+    let bot_lin = bottom_color.map(crate::types::srgb_rgba_to_linear).unwrap_or(top_lin);
+    if radius <= 0.5 {
+        let base = vertices.len() as u32;
+        for (px, py, u, v, c) in [
+            (x, y, 0.0, 0.0, top_lin),
+            (x + w, y, 1.0, 0.0, top_lin),
+            (x + w, y + h, 1.0, 1.0, bot_lin),
+            (x, y + h, 0.0, 1.0, bot_lin),
+        ] {
+            vertices.push(Vertex {
+                position: [px, py, z],
+                normal: [0.0, 0.0, 1.0],
+                color: c,
+                lit: 0.0,
+                uv: [u, v],
+                shader_params: [0.0; 4],
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         return;
     }
     let r = radius.min(w * 0.5).min(h * 0.5);
     let segs = 6usize;
-    let lin = crate::types::srgb_rgba_to_linear(color);
     let mut ring: Vec<[f32; 2]> = Vec::with_capacity(segs * 4 + 4);
     let corners = [
         (x + w - r, y + r, -std::f32::consts::FRAC_PI_2, 0.0),
@@ -973,19 +1356,21 @@ fn push_ui_rounded_rect(
         }
     }
     let center_idx = vertices.len() as u32;
+    let mid_lin = lerp_lin_rgba(top_lin, bot_lin, 0.5);
     vertices.push(Vertex {
         position: [x + w * 0.5, y + h * 0.5, z],
         normal: [0.0, 0.0, 1.0],
-        color: lin,
+        color: mid_lin,
         lit: 0.0,
         uv: [0.5, 0.5],
         shader_params: [0.0; 4],
     });
     for pt in &ring {
+        let vy = ((pt[1] - y) / h.max(1.0)).clamp(0.0, 1.0);
         vertices.push(Vertex {
             position: [pt[0], pt[1], z],
             normal: [0.0, 0.0, 1.0],
-            color: lin,
+            color: lerp_lin_rgba(top_lin, bot_lin, vy),
             lit: 0.0,
             uv: [0.5, 0.5],
             shader_params: [0.0; 4],
@@ -994,6 +1379,62 @@ fn push_ui_rounded_rect(
     let n = ring.len() as u32;
     for i in 0..n {
         let next = (i + 1) % n;
+        indices.extend_from_slice(&[center_idx, center_idx + 1 + i, center_idx + 1 + next]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_ui_chamfered_rect(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    z: f32,
+    chamfer: f32,
+    color: [f32; 4],
+    bottom_color: Option<[f32; 4]>,
+) {
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let c = chamfer.min(w * 0.45).min(h * 0.45).max(0.0);
+    let top_lin = crate::types::srgb_rgba_to_linear(color);
+    let bot_lin = bottom_color.map(crate::types::srgb_rgba_to_linear).unwrap_or(top_lin);
+    let mid_lin = lerp_lin_rgba(top_lin, bot_lin, 0.5);
+    let pts = [
+        [x + c, y],
+        [x + w - c, y],
+        [x + w, y + c],
+        [x + w, y + h - c],
+        [x + w - c, y + h],
+        [x + c, y + h],
+        [x, y + h - c],
+        [x, y + c],
+    ];
+    let center_idx = vertices.len() as u32;
+    vertices.push(Vertex {
+        position: [x + w * 0.5, y + h * 0.5, z],
+        normal: [0.0, 0.0, 1.0],
+        color: mid_lin,
+        lit: 0.0,
+        uv: [0.5, 0.5],
+        shader_params: [0.0; 4],
+    });
+    for pt in &pts {
+        let vy = ((pt[1] - y) / h.max(1.0)).clamp(0.0, 1.0);
+        vertices.push(Vertex {
+            position: [pt[0], pt[1], z],
+            normal: [0.0, 0.0, 1.0],
+            color: lerp_lin_rgba(top_lin, bot_lin, vy),
+            lit: 0.0,
+            uv: [0.5, 0.5],
+            shader_params: [0.0; 4],
+        });
+    }
+    for i in 0..8u32 {
+        let next = (i + 1) % 8;
         indices.extend_from_slice(&[center_idx, center_idx + 1 + i, center_idx + 1 + next]);
     }
 }
@@ -1246,17 +1687,14 @@ fn push_ui_nine_slice(
     z: f32,
     slice: [f32; 4],
     uv_bounds: [f32; 4],
+    tex_size: Option<[u32; 2]>,
     color: [f32; 4],
     ui_scale: f32,
 ) {
     let cw = w.abs().max(0.01);
     let ch = h.abs().max(0.01);
-    let hw = cw * 0.5;
-    let hh = ch * 0.5;
-    let sl = (slice[0] * ui_scale).max(0.0).min(hw);
-    let st = (slice[1] * ui_scale).max(0.0).min(hh);
-    let sr = (slice[2] * ui_scale).max(0.0).min(hw);
-    let sb = (slice[3] * ui_scale).max(0.0).min(hh);
+    let ([sl, st, sr, sb], [u_l, v_t, u_r, v_b]) =
+        compute_nine_slice_splits(slice, [cw, ch], ui_scale, uv_bounds, tex_size);
 
     let xs = [x, x + sl, x + cw - sr, x + cw];
     let ys = [y, y + st, y + ch - sb, y + ch];
@@ -1264,10 +1702,6 @@ fn push_ui_nine_slice(
     let [u0, u1, v0, v1] = uv_bounds;
     let du = u1 - u0;
     let dv = v1 - v0;
-    let u_l = (sl / cw).clamp(0.0, 0.5);
-    let u_r = (sr / cw).clamp(0.0, 0.5);
-    let v_t = (st / ch).clamp(0.0, 0.5);
-    let v_b = (sb / ch).clamp(0.0, 0.5);
 
     let us = [u0, u0 + du * u_l, u1 - du * u_r, u1];
     let vs = [v0, v0 + dv * v_t, v1 - dv * v_b, v1];

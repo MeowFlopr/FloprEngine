@@ -1,10 +1,12 @@
 [package]
 name = "flopr_editor"
+default-run = "flopr_editor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
@@ -14,13 +16,17 @@ flopr_pixel = { path = "../flopr_pixel" }
 flopr_render = { path = "../flopr_render" }
 flopr_script = { path = "../flopr_script" }
 flopr_sfx = { path = "../flopr_sfx" }
+glam.workspace = true
 image.workspace = true
 pollster.workspace = true
 rfd = "0.14"
 ron.workspace = true
+jsonc-parser = { version = "0.34", features = ["cst"] }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.27"
+toml_edit = "0.25"
 wgpu.workspace = true
 winit.workspace = true
 
@@ -28,4 +34,6 @@ winit.workspace = true
 gilrs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+sha2 = "0.11"
+ureq = "3"
 windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"] }

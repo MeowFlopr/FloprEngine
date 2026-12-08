@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use crate::locale::Language;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentProject {
@@ -30,6 +31,82 @@ fn default_snap_size() -> f32 {
     16.0
 }
 
+fn default_custom_accent() -> [u8; 3] {
+    [78, 205, 196]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiThemeStyle {
+    #[default]
+    Material3Expressive,
+    LiquidGlass,
+}
+
+impl UiThemeStyle {
+    pub const ALL: [Self; 2] = [Self::Material3Expressive, Self::LiquidGlass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Material3Expressive => "Material 3 Expressive",
+            Self::LiquidGlass => "Liquid Glass",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Material3Expressive => "Tonal surfaces, pill controls & spring shape morphing",
+            Self::LiquidGlass => "Translucent frosted panels, specular rims & floating pills",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AccentPreset {
+    #[default]
+    MineralTeal,
+    IndigoPulse,
+    CobaltSky,
+    CoralBloom,
+    AmberSpark,
+    LimeMint,
+    Custom,
+}
+
+impl AccentPreset {
+    pub const PRESETS: [Self; 6] = [
+        Self::MineralTeal,
+        Self::IndigoPulse,
+        Self::CobaltSky,
+        Self::CoralBloom,
+        Self::AmberSpark,
+        Self::LimeMint,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MineralTeal => "Mineral Teal",
+            Self::IndigoPulse => "Indigo Pulse",
+            Self::CobaltSky => "Cobalt Sky",
+            Self::CoralBloom => "Coral Bloom",
+            Self::AmberSpark => "Amber Spark",
+            Self::LimeMint => "Lime Mint",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::MineralTeal => [78, 205, 196],
+            Self::IndigoPulse => [138, 124, 255],
+            Self::CobaltSky => [88, 166, 255],
+            Self::CoralBloom => [244, 114, 146],
+            Self::AmberSpark => [245, 184, 78],
+            Self::LimeMint => [132, 222, 118],
+            Self::Custom => [78, 205, 196],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditorSettings {
     #[serde(default)]
@@ -50,6 +127,21 @@ pub struct EditorSettings {
     pub default_snap_size: f32,
     #[serde(default = "default_true")]
     pub startup_animation: bool,
+    #[serde(default = "default_true")]
+    pub mcp_notifications: bool,
+    #[serde(default)]
+    pub ui_theme: UiThemeStyle,
+    #[serde(default)]
+    pub accent_preset: AccentPreset,
+    #[serde(default = "default_custom_accent")]
+    pub custom_accent: [u8; 3],
+    #[serde(default = "default_true")]
+    pub playful_motion: bool,
+    #[serde(default)]
+    pub language: Language,
+    #[cfg(windows)]
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
 }
 
 impl Default for EditorSettings {
@@ -64,6 +156,23 @@ impl Default for EditorSettings {
             default_snap: false,
             default_snap_size: 16.0,
             startup_animation: true,
+            mcp_notifications: true,
+            ui_theme: UiThemeStyle::Material3Expressive,
+            accent_preset: AccentPreset::MineralTeal,
+            custom_accent: default_custom_accent(),
+            playful_motion: true,
+            language: Language::default(),
+            #[cfg(windows)]
+            check_updates: true,
+        }
+    }
+}
+
+impl EditorSettings {
+    pub fn resolved_accent(&self) -> [u8; 3] {
+        match self.accent_preset {
+            AccentPreset::Custom => self.custom_accent,
+            preset => preset.rgb(),
         }
     }
 }
@@ -268,7 +377,7 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn path_dedup_key(path: &Path) -> String {
+pub(crate) fn path_dedup_key(path: &Path) -> String {
     let norm = normalize_path(path);
     let s = norm.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
@@ -350,5 +459,12 @@ mod tests {
         let key_a = path_dedup_key(Path::new(r"C:\Games\Alpha"));
         let key_b = path_dedup_key(Path::new("C:/Games/Alpha"));
         assert_eq!(key_a, key_b);
+
+        let legacy: EditorSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.mcp_notifications);
+        assert_eq!(legacy.ui_theme, UiThemeStyle::Material3Expressive);
+        assert_eq!(legacy.accent_preset, AccentPreset::MineralTeal);
+        assert!(legacy.playful_motion);
+        assert_eq!(legacy.resolved_accent(), [78, 205, 196]);
     }
 }

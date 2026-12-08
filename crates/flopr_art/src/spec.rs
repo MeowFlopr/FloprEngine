@@ -265,6 +265,39 @@ impl ArtAnimationSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScatterSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default = "default_scatter_seed")]
+    pub seed: u64,
+    #[serde(default = "default_scatter_count")]
+    pub count: u32,
+    pub region: [f32; 4],
+    #[serde(default)]
+    pub min_distance: f32,
+    #[serde(default = "default_scale_range")]
+    pub scale_range: [f32; 2],
+    #[serde(default = "default_rotation_range")]
+    pub rotation_range_deg: [f32; 2],
+    #[serde(default)]
+    pub clip_to_previous: bool,
+    pub layers: Vec<ArtLayer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArtVariant {
+    pub suffix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub color_overrides: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hide_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub show_layers: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArtSpec {
     #[serde(default = "default_dim")]
     pub width: u32,
@@ -280,6 +313,10 @@ pub struct ArtSpec {
     pub palette: Option<String>,
     #[serde(default)]
     pub layers: Vec<ArtLayer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scatters: Vec<ScatterSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ArtVariant>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<ArtFrameSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,6 +337,8 @@ impl Default for ArtSpec {
             light_dir: default_light_dir(),
             palette: None,
             layers: Vec::new(),
+            scatters: Vec::new(),
+            variants: Vec::new(),
             frames: Vec::new(),
             animation: None,
             columns: None,
@@ -336,4 +375,16 @@ fn default_anim_frames() -> u32 {
 }
 fn default_light_dir() -> [f32; 2] {
     [-0.6, -0.6]
+}
+fn default_scatter_seed() -> u64 {
+    1
+}
+fn default_scatter_count() -> u32 {
+    12
+}
+fn default_scale_range() -> [f32; 2] {
+    [0.8, 1.2]
+}
+fn default_rotation_range() -> [f32; 2] {
+    [0.0, 360.0]
 }

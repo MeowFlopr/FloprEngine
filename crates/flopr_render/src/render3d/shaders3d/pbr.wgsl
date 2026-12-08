@@ -1,0 +1,650 @@
+struct Camera3DUniform {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    ambient_ibl: vec4<f32>,
+    sun_dir_int: vec4<f32>,
+    sun_color_flags: vec4<f32>,
+    sky_top: vec4<f32>,
+    sky_horizon: vec4<f32>,
+    sky_ground: vec4<f32>,
+    fog_color_range: vec4<f32>,
+    fog_end_exposure: vec4<f32>,
+    viewport_params: vec4<f32>,
+    sky_atmosphere: vec4<f32>,
+};
+
+struct Light3DGpu {
+    pos_range: vec4<f32>,
+    dir_kind: vec4<f32>,
+    color_int: vec4<f32>,
+    spot_params: vec4<f32>,
+};
+
+struct LightBuffer {
+    count: vec4<u32>,
+    items: array<Light3DGpu, 64>,
+};
+
+struct ShadowUniform {
+    light_vp: array<mat4x4<f32>, 3>,
+    splits: vec4<f32>,
+};
+
+struct Object3DGpu {
+    model: mat4x4<f32>,
+    normal_mat: mat4x4<f32>,
+    tint_linear: vec4<f32>,
+    flags: vec4<u32>,
+};
+
+struct Material3DUniform {
+    base_color_linear: vec4<f32>,
+    emissive_linear_strength: vec4<f32>,
+    pbr_params: vec4<f32>,
+    uv_params: vec4<f32>,
+    flags: vec4<f32>,
+    stylize_params: vec4<f32>,
+    shadow_tint_params: vec4<f32>,
+    outline_params: vec4<f32>,
+    clay_params: vec4<f32>,
+    surface_params: vec4<f32>,
+    subsurface_color_linear: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> cam: Camera3DUniform;
+
+@group(0) @binding(1)
+var<uniform> lights: LightBuffer;
+
+@group(0) @binding(2)
+var<uniform> shadow_u: ShadowUniform;
+
+@group(0) @binding(3)
+var shadow_map: texture_depth_2d_array;
+
+@group(0) @binding(4)
+var shadow_sampler: sampler_comparison;
+
+@group(0) @binding(5)
+var gtao_tex: texture_2d<f32>;
+
+@group(0) @binding(6)
+var gtao_sampler: sampler;
+
+@group(1) @binding(0)
+var<storage, read> objects: array<Object3DGpu>;
+
+@group(1) @binding(1)
+var<storage, read> bones: array<mat4x4<f32>>;
+
+@group(2) @binding(0)
+var<uniform> mat: Material3DUniform;
+
+@group(2) @binding(1)
+var albedo_tex: texture_2d<f32>;
+
+@group(2) @binding(2)
+var normal_tex: texture_2d<f32>;
+
+@group(2) @binding(3)
+var mr_tex: texture_2d<f32>;
+
+@group(2) @binding(4)
+var ao_tex: texture_2d<f32>;
+
+@group(2) @binding(5)
+var emissive_tex: texture_2d<f32>;
+
+@group(2) @binding(6)
+var mat_sampler: sampler;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) joints: vec4<u32>,
+    @location(6) weights: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_tangent: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) view_depth: f32,
+    @location(6) receive_shadows: f32,
+};
+
+const PI: f32 = 3.14159265359;
+
+@vertex
+fn vs_main(in: VertexInput, @builtin(instance_index) instance_idx: u32) -> VertexOutput {
+    let obj = objects[instance_idx];
+    var local_pos = vec4<f32>(in.position, 1.0);
+    var local_nrm = vec4<f32>(in.normal, 0.0);
+    var local_tan = vec4<f32>(in.tangent.xyz, 0.0);
+
+    let bone_off = obj.flags.x;
+    let bone_cnt = obj.flags.y;
+    if (bone_cnt > 0u) {
+        let w = in.weights;
+        let w_sum = w.x + w.y + w.z + w.w;
+        if (w_sum > 0.0001) {
+            let j0 = min(in.joints.x, bone_cnt - 1u);
+            let j1 = min(in.joints.y, bone_cnt - 1u);
+            let j2 = min(in.joints.z, bone_cnt - 1u);
+            let j3 = min(in.joints.w, bone_cnt - 1u);
+            let skin_m = bones[bone_off + j0] * w.x
+                + bones[bone_off + j1] * w.y
+                + bones[bone_off + j2] * w.z
+                + bones[bone_off + j3] * w.w;
+            local_pos = skin_m * local_pos;
+            local_nrm = skin_m * local_nrm;
+            local_tan = skin_m * local_tan;
+        }
+    }
+
+    let world_pos = obj.model * local_pos;
+    let view_pos = cam.view * world_pos;
+    let wn = (obj.normal_mat * local_nrm).xyz;
+    let wt = (obj.model * local_tan).xyz;
+    var out: VertexOutput;
+    out.clip_position = cam.view_proj * world_pos;
+    out.world_pos = world_pos.xyz;
+    out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), normalize(wn), dot(wn, wn) > 1e-8);
+    out.world_tangent = vec4<f32>(
+        select(vec3<f32>(1.0, 0.0, 0.0), normalize(wt), dot(wt, wt) > 1e-8),
+        in.tangent.w
+    );
+    out.uv = in.uv * mat.uv_params.xy + mat.uv_params.zw;
+    out.color = in.color * obj.tint_linear;
+    out.view_depth = -view_pos.z;
+    out.receive_shadows = f32(obj.flags.z);
+    return out;
+}
+
+fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let d = (n_dot_h * n_dot_h) * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 0.0001);
+}
+
+fn geometry_schlick_ggx(n_dot_v: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return n_dot_v / max(n_dot_v * (1.0 - k) + k, 0.0001);
+}
+
+fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    return geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness);
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn env_brdf_approx(roughness: f32, n_dot_v: f32, f0: vec3<f32>) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+
+fn quantize_toon(x: f32, steps: f32) -> f32 {
+    if (steps < 1.5) {
+        return x;
+    }
+    let s = clamp(floor(steps + 0.5), 2.0, 16.0);
+    let u = clamp(x, 0.0, 1.0);
+    let shifted = u * (s - 1.0) + 0.60;
+    let band = floor(shifted);
+    let frac = shifted - band;
+    let stepped = band + smoothstep(0.94, 1.0, frac);
+    return clamp(stepped / max(s - 1.0, 1.0), 0.0, 1.0);
+}
+
+fn eval_pbr_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    f0: vec3<f32>,
+    toon_steps: f32,
+    shadow_mask: f32,
+) -> vec3<f32> {
+    let raw_ndotl = max(dot(n, l), 0.0);
+    if (raw_ndotl <= 0.0001 || shadow_mask <= 0.0001) {
+        return vec3<f32>(0.0);
+    }
+    let v_plus_l = v + l;
+    let h = select(n, normalize(v_plus_l), dot(v_plus_l, v_plus_l) > 1e-6);
+    let n_dot_v = max(dot(n, v), 0.001);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let h_dot_v = max(dot(h, v), 0.0);
+
+    if (toon_steps >= 1.5) {
+        let toon_l = quantize_toon(raw_ndotl * shadow_mask, toon_steps);
+        let gloss = clamp(1.0 - roughness, 0.0, 1.0);
+        let spec_thresh = mix(0.992, mix(0.95, 0.88, metallic), roughness);
+        let spec_band = smoothstep(spec_thresh - 0.010, spec_thresh + 0.010, n_dot_h);
+        let spec_lit_gate = smoothstep(0.15, 0.35, toon_l);
+        let dielec_spec = smoothstep(0.55, 0.10, roughness) * 0.35;
+        let metal_spec = gloss * gloss * 1.05;
+        let spec_amp = mix(dielec_spec, metal_spec, metallic);
+        let spec_col = mix(vec3<f32>(1.0), albedo, metallic);
+        let spec_toon = spec_col * (spec_band * spec_amp * spec_lit_gate);
+        let diff_scale = mix(1.0 - metallic * 0.65, 1.0, 0.15) * (1.45 / PI);
+        let diff_toon = albedo * diff_scale * toon_l;
+        return (diff_toon + spec_toon) * radiance;
+    }
+
+    let ndf = distribution_ggx(n_dot_h, roughness);
+    let g = geometry_smith(n_dot_v, raw_ndotl, roughness);
+    let f = fresnel_schlick(h_dot_v, f0);
+
+    let spec = (ndf * g * f) / max(4.0 * n_dot_v * raw_ndotl, 0.0001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    return (kd * albedo / PI + spec) * radiance * raw_ndotl * shadow_mask;
+}
+
+fn eval_clearcoat_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    cc_rough: f32,
+    clearcoat: f32,
+    shadow_mask: f32,
+) -> vec3<f32> {
+    let raw_ndotl = max(dot(n, l), 0.0);
+    if (clearcoat <= 0.001 || raw_ndotl <= 0.0001 || shadow_mask <= 0.0001) {
+        return vec3<f32>(0.0);
+    }
+    let v_plus_l = v + l;
+    let h = select(n, normalize(v_plus_l), dot(v_plus_l, v_plus_l) > 1e-6);
+    let n_dot_v = max(dot(n, v), 0.001);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let h_dot_v = max(dot(h, v), 0.0);
+    let ndf = distribution_ggx(n_dot_h, cc_rough);
+    let g = geometry_smith(n_dot_v, raw_ndotl, cc_rough);
+    let fc = fresnel_schlick(h_dot_v, vec3<f32>(0.04));
+    let spec = (ndf * g * fc) / max(4.0 * n_dot_v * raw_ndotl, 0.0001);
+    return spec * radiance * raw_ndotl * shadow_mask * clearcoat;
+}
+
+fn eval_subsurface_bleed(
+    n: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    sss_color: vec3<f32>,
+    subsurface: f32,
+) -> vec3<f32> {
+    if (subsurface <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let ndotl_raw = dot(n, l);
+    let w = subsurface * 0.65;
+    let wrapped = clamp((ndotl_raw + w) / (1.0 + w), 0.0, 1.0);
+    let bleed = max(wrapped - max(ndotl_raw, 0.0), 0.0);
+    return albedo * sss_color * radiance * bleed * subsurface * (0.90 / PI);
+}
+
+const POISSON_12: array<vec2<f32>, 12> = array<vec2<f32>, 12>(
+    vec2<f32>(-0.326212, -0.405805),
+    vec2<f32>(-0.840144, -0.073580),
+    vec2<f32>(-0.695914, 0.457137),
+    vec2<f32>(-0.203345, 0.620716),
+    vec2<f32>(0.962340, -0.194983),
+    vec2<f32>(0.473434, -0.480026),
+    vec2<f32>(0.519456, 0.767022),
+    vec2<f32>(0.185461, -0.893124),
+    vec2<f32>(0.507431, 0.064425),
+    vec2<f32>(0.896420, 0.412458),
+    vec2<f32>(-0.321940, -0.932615),
+    vec2<f32>(-0.791559, -0.597710),
+);
+
+fn sample_cascade_shadow(
+    world_pos: vec3<f32>,
+    geom_normal: vec3<f32>,
+    light_dir: vec3<f32>,
+    view_depth: f32,
+    screen_xy: vec2<f32>,
+) -> f32 {
+    var cascade = 2;
+    if (view_depth < shadow_u.splits.x) {
+        cascade = 0;
+    } else if (view_depth < shadow_u.splits.y) {
+        cascade = 1;
+    }
+    if (view_depth > shadow_u.splits.z) {
+        return 1.0;
+    }
+
+    let n_dot_l = max(dot(geom_normal, light_dir), 0.0);
+    let normal_offset = geom_normal * (0.012 * (1.0 - n_dot_l) + 0.003) * f32(cascade + 1);
+    let sc = shadow_u.light_vp[cascade] * vec4<f32>(world_pos + normal_offset, 1.0);
+    let proj = sc.xyz / max(sc.w, 0.0001);
+    let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
+        return 1.0;
+    }
+
+    let bias = shadow_u.splits.w * (1.0 + f32(cascade) * 0.55) * max(1.0 - n_dot_l, 0.22);
+    let depth_ref = proj.z - bias;
+    let dims = vec2<f32>(textureDimensions(shadow_map));
+    let texel = vec2<f32>(1.0) / max(dims, vec2<f32>(1.0));
+    let radius = texel * (1.65 + 0.45 * f32(cascade));
+
+    let ang = fract(52.9829189 * fract(dot(screen_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let rot = mat2x2<f32>(ca, -sa, sa, ca);
+
+    var shadow = 0.0;
+    for (var i = 0u; i < 12u; i = i + 1u) {
+        let off = (rot * POISSON_12[i]) * radius;
+        shadow = shadow + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + off, cascade, depth_ref);
+    }
+    return shadow / 12.0;
+}
+
+fn sample_sky_ibl(dir: vec3<f32>) -> vec3<f32> {
+    let t = clamp(dir.y, -1.0, 1.0);
+    if (t >= 0.0) {
+        return mix(cam.sky_horizon.rgb, cam.sky_top.rgb, pow(t, 0.65));
+    }
+    let bounce = max(
+        cam.sky_ground.rgb,
+        cam.sky_horizon.rgb * 0.22 + cam.sun_color_flags.rgb * (0.045 * clamp(cam.sun_dir_int.w, 0.0, 3.0)),
+    );
+    return mix(cam.sky_horizon.rgb, bounce, pow(-t, 0.65));
+}
+
+fn sample_sky_ibl_spec(
+    r_dir: vec3<f32>,
+    n: vec3<f32>,
+    roughness: f32,
+    sun_l: vec3<f32>,
+    sun_rad: vec3<f32>,
+    sun_ok: bool,
+) -> vec3<f32> {
+    let base_sky = mix(sample_sky_ibl(r_dir), sample_sky_ibl(n), roughness * roughness);
+    let studio_top = smoothstep(0.25, 0.85, r_dir.y) * (1.0 - roughness * 0.65) * 0.24;
+    let softbox_side_dir = normalize(vec3<f32>(0.78, 0.36, 0.51));
+    let side_lobe = pow(max(dot(r_dir, softbox_side_dir), 0.0), mix(18.0, 3.0, roughness));
+    let warm_bounce = smoothstep(-0.75, -0.05, r_dir.y) * 0.10;
+    var studio = cam.sky_top.rgb * studio_top
+        + mix(cam.sky_horizon.rgb, vec3<f32>(0.84, 0.90, 1.0), 0.55) * (side_lobe * 0.18)
+        + mix(cam.sky_ground.rgb, vec3<f32>(0.96, 0.88, 0.78), 0.35) * warm_bounce;
+    if (sun_ok) {
+        let gloss = pow(max(dot(r_dir, sun_l), 0.0), mix(36.0, 3.0, roughness));
+        let fill_dir = normalize(vec3<f32>(-sun_l.x, 0.42, -sun_l.z));
+        let rim_lobe = pow(max(dot(r_dir, fill_dir), 0.0), mix(14.0, 2.5, roughness));
+        studio = studio + sun_rad * (gloss * 0.24) + mix(cam.sky_horizon.rgb, vec3<f32>(0.82, 0.88, 1.0), 0.5) * (rim_lobe * 0.16);
+    }
+    return base_sky + studio;
+}
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let dndx = dpdx(in.world_normal);
+    let dndy = dpdy(in.world_normal);
+    let spec_aa_var = clamp(dot(dndx, dndx) + dot(dndy, dndy), 0.0, 0.35) * 0.22;
+    let tex_albedo = textureSample(albedo_tex, mat_sampler, in.uv);
+    let base = tex_albedo * mat.base_color_linear * in.color;
+    let alpha_cutoff = mat.flags.x;
+    if (alpha_cutoff >= 0.0 && base.a < alpha_cutoff) {
+        discard;
+    }
+    if (base.a < 0.002) {
+        discard;
+    }
+
+    var out_rgb = base.rgb;
+    if (mat.flags.y < 0.5) {
+        let raw_n_len2 = dot(in.world_normal, in.world_normal);
+        let orig_gn = select(vec3<f32>(0.0, 1.0, 0.0), normalize(in.world_normal), raw_n_len2 > 1e-8);
+        let gn = select(-orig_gn, orig_gn, is_front);
+        var n = gn;
+        if (mat.flags.z > 0.5) {
+            let nm = textureSample(normal_tex, mat_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+            let t_raw = in.world_tangent.xyz;
+            let t_proj = t_raw - orig_gn * dot(orig_gn, t_raw);
+            if (dot(t_proj, t_proj) > 1e-6) {
+                let t = normalize(t_proj);
+                let b = cross(orig_gn, t) * in.world_tangent.w;
+                let tbn = mat3x3<f32>(t, b, gn);
+                let scaled = vec3<f32>(nm.xy * mat.pbr_params.w, nm.z);
+                let n_cand = tbn * scaled;
+                if (dot(n_cand, n_cand) > 1e-6) {
+                    n = normalize(n_cand);
+                }
+            }
+        }
+
+        let mr_sample = textureSample(mr_tex, mat_sampler, in.uv);
+        let metallic = clamp(mat.pbr_params.x * mr_sample.b, 0.0, 1.0);
+        let raw_rough = clamp(mat.pbr_params.y * mr_sample.g, 0.045, 1.0);
+        let ao_sample = textureSample(ao_tex, mat_sampler, in.uv).r;
+        let ao = mix(1.0, ao_sample, clamp(mat.pbr_params.z, 0.0, 1.0));
+
+        let to_cam = cam.camera_pos.xyz - in.world_pos;
+        let v = select(vec3<f32>(0.0, 0.0, 1.0), normalize(to_cam), dot(to_cam, to_cam) > 1e-8);
+        let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
+        let toon_steps = mat.stylize_params.w;
+        let is_toon = toon_steps >= 1.5;
+        let is_clay = !is_toon && mat.clay_params.y > 0.5;
+        let clay_wrap = clamp(mat.clay_params.x, 0.0, 1.0);
+        let roughness = select(raw_rough, clamp(sqrt(raw_rough * raw_rough + spec_aa_var), 0.045, 1.0), !is_toon && !is_clay);
+        let clearcoat = clamp(mat.surface_params.x, 0.0, 1.0);
+        let cc_rough = clamp(mat.surface_params.y, 0.045, 1.0);
+        let subsurface = clamp(mat.surface_params.z, 0.0, 1.0);
+        let sheen = clamp(mat.surface_params.w, 0.0, 1.0);
+        let sss_color = mat.subsurface_color_linear.rgb;
+
+        var lo = vec3<f32>(0.0);
+        let sun_ok = cam.sun_dir_int.w > 0.001 && dot(cam.sun_dir_int.xyz, cam.sun_dir_int.xyz) > 1e-6;
+        let sun_l = select(vec3<f32>(0.0, 1.0, 0.0), normalize(cam.sun_dir_int.xyz), sun_ok);
+        let sun_rad = cam.sun_color_flags.rgb * cam.sun_dir_int.w;
+        var sun_shadow = 1.0;
+        if (sun_ok) {
+            sun_shadow = select(
+                1.0,
+                sample_cascade_shadow(in.world_pos, gn, sun_l, in.view_depth, in.clip_position.xy),
+                cam.sun_color_flags.w > 0.5 && in.receive_shadows > 0.5
+            );
+            if (is_toon) {
+                sun_shadow = smoothstep(0.38, 0.56, sun_shadow);
+            } else if (!is_clay) {
+                lo = lo + eval_pbr_light(n, v, sun_l, sun_rad, base.rgb, metallic, roughness, f0, 0.0, sun_shadow);
+                lo = lo + eval_clearcoat_light(n, v, sun_l, sun_rad, cc_rough, clearcoat, sun_shadow);
+                lo = lo + eval_subsurface_bleed(n, sun_l, sun_rad, base.rgb, sss_color, subsurface);
+                if (clay_wrap > 0.01) {
+                    let sss_band = exp(-pow((dot(n, sun_l) + 0.05) * 4.0, 2.0));
+                    lo = lo + base.rgb * sun_rad * vec3<f32>(1.12, 0.58, 0.36) * (sss_band * clay_wrap * 0.22);
+                }
+            } else {
+                lo = lo + eval_subsurface_bleed(n, sun_l, sun_rad, base.rgb, sss_color, subsurface * 0.65);
+            }
+        }
+
+        let lcount = min(lights.count.x, 64u);
+        for (var i = 0u; i < lcount; i = i + 1u) {
+            let lgt = lights.items[i];
+            let kind = u32(lgt.dir_kind.w + 0.5);
+            if (kind == 0u) {
+                let ld = normalize(-lgt.dir_kind.xyz);
+                if (is_toon) {
+                    let fill_n = max(dot(n, ld), 0.0);
+                    lo = lo + base.rgb * lgt.color_int.rgb * (fill_n * 0.26);
+                } else if (is_clay) {
+                    let fill_w = clamp((dot(n, ld) + clay_wrap) / (1.0 + clay_wrap), 0.0, 1.0);
+                    lo = lo + base.rgb * lgt.color_int.rgb * (fill_w * 0.38);
+                } else {
+                    lo = lo + eval_pbr_light(n, v, ld, lgt.color_int.rgb, base.rgb, metallic, roughness, f0, 0.0, 1.0);
+                    lo = lo + eval_clearcoat_light(n, v, ld, lgt.color_int.rgb, cc_rough, clearcoat, 1.0);
+                    lo = lo + eval_subsurface_bleed(n, ld, lgt.color_int.rgb, base.rgb, sss_color, subsurface);
+                }
+            } else {
+                let to_l = lgt.pos_range.xyz - in.world_pos;
+                let dist = length(to_l);
+                let range = max(lgt.pos_range.w, 0.01);
+                if (dist < range) {
+                    let ld = to_l / max(dist, 0.0001);
+                    let ratio = clamp(dist / range, 0.0, 1.0);
+                    let falloff = pow(1.0 - ratio * ratio, 2.0) / max(dist * dist + 1.0, 1.0);
+                    var spot_att = 1.0;
+                    if (kind == 2u) {
+                        let cos_ang = dot(-ld, normalize(lgt.dir_kind.xyz));
+                        let inner_c = lgt.color_int.w;
+                        let outer_c = lgt.spot_params.x;
+                        spot_att = clamp((cos_ang - outer_c) / max(inner_c - outer_c, 0.001), 0.0, 1.0);
+                    }
+                    let rad = lgt.color_int.rgb * (falloff * spot_att * 4.0);
+                    if (is_toon) {
+                        let p_n = quantize_toon(max(dot(n, ld), 0.0), toon_steps);
+                        lo = lo + base.rgb * rad * (p_n * (0.85 / PI));
+                    } else if (is_clay) {
+                        let p_w = clamp((dot(n, ld) + clay_wrap) / (1.0 + clay_wrap), 0.0, 1.0);
+                        lo = lo + base.rgb * rad * (p_w * (0.75 / PI));
+                    } else {
+                        lo = lo + eval_pbr_light(n, v, ld, rad, base.rgb, metallic, roughness, f0, 0.0, 1.0);
+                        lo = lo + eval_clearcoat_light(n, v, ld, rad, cc_rough, clearcoat, 1.0);
+                        lo = lo + eval_subsurface_bleed(n, ld, rad, base.rgb, sss_color, subsurface);
+                    }
+                }
+            }
+        }
+
+        let screen_uv = clamp(in.clip_position.xy * cam.viewport_params.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+        let gtao = textureSample(gtao_tex, gtao_sampler, screen_uv).r;
+        let gtao_weight = select(0.75, 0.42, is_toon || is_clay);
+        let indirect_ao = ao * mix(1.0, gtao, gtao_weight);
+        let bounce_tint = mix(vec3<f32>(0.84, 0.76, 0.72), vec3<f32>(1.0), indirect_ao);
+
+        let r_dir = reflect(-v, n);
+        let n_dot_v = max(dot(n, v), 0.0);
+        let f_ibl = fresnel_schlick(n_dot_v, f0);
+        let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+        let irr = sample_sky_ibl(n) * cam.ambient_ibl.w + cam.ambient_ibl.rgb;
+        let spec_env = sample_sky_ibl_spec(r_dir, n, roughness, sun_l, sun_rad, sun_ok) * cam.ambient_ibl.w;
+        let env_brdf = env_brdf_approx(roughness, n_dot_v, f0);
+        let effective_ao = mix(0.20, 1.0, indirect_ao);
+        var ambient = (kd_ibl * base.rgb * irr * bounce_tint + env_brdf * spec_env) * effective_ao;
+        if (clearcoat > 0.001 && !is_toon && !is_clay) {
+            let cc_env = sample_sky_ibl_spec(r_dir, n, cc_rough, sun_l, sun_rad, sun_ok) * cam.ambient_ibl.w;
+            let cc_brdf = env_brdf_approx(cc_rough, n_dot_v, vec3<f32>(0.04));
+            ambient = ambient * (1.0 - clearcoat * 0.25) + cc_brdf * cc_env * clearcoat * indirect_ao;
+        }
+        if (sheen > 0.001) {
+            let sheen_fres = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.0);
+            let sheen_tint = mix(vec3<f32>(1.0), base.rgb, 0.45);
+            let sheen_light = irr * 0.55 + select(vec3<f32>(0.0), sun_rad * clamp(dot(n, sun_l) * 0.5 + 0.5, 0.0, 1.0) * 0.35, sun_ok);
+            ambient = ambient + sheen_tint * sheen_light * (sheen_fres * sheen * indirect_ao);
+        }
+        if (is_toon) {
+            let raw_ndotl = select(1.0, max(dot(n, sun_l), 0.0), sun_ok);
+            let wrapped_ndotl = clamp(raw_ndotl * 0.86 + 0.14, 0.0, 1.0);
+            let toon_l = quantize_toon(wrapped_ndotl * sun_shadow, toon_steps);
+            let shadow_tint = mat.shadow_tint_params.rgb;
+            let cel_tint = mix(shadow_tint, vec3<f32>(1.0), toon_l);
+            let sky_base = sample_sky_ibl(vec3<f32>(0.0, 0.35, 0.0)) * cam.ambient_ibl.w + cam.ambient_ibl.rgb;
+            let key_energy = select(sky_base * 0.90, sun_rad * (1.42 / PI) + sky_base * 0.24, sun_ok);
+            let toon_ao = mix(1.0, indirect_ao, 0.42);
+            let gloss = clamp(1.0 - roughness, 0.0, 1.0);
+            let v_plus_l = v + sun_l;
+            let h = select(n, normalize(v_plus_l), dot(v_plus_l, v_plus_l) > 1e-6);
+            let n_dot_h = max(dot(n, h), 0.0);
+            let spec_thresh = mix(0.992, mix(0.95, 0.88, metallic), roughness);
+            let spec_band = smoothstep(spec_thresh - 0.010, spec_thresh + 0.010, n_dot_h);
+            let spec_lit_gate = smoothstep(0.15, 0.35, toon_l);
+            let dielec_spec = smoothstep(0.55, 0.10, roughness) * 0.35;
+            let metal_spec = gloss * gloss * 1.05;
+            let spec_amp = mix(dielec_spec, metal_spec, metallic);
+            let spec_col = mix(vec3<f32>(1.0), base.rgb, metallic);
+            let spec_toon = select(vec3<f32>(0.0), spec_col * (spec_band * spec_amp * spec_lit_gate) * sun_rad, sun_ok);
+            let spec_env_toon = env_brdf * spec_env * mix(0.10, 0.65, metallic);
+            ambient = (base.rgb * cel_tint * key_energy + spec_toon + spec_env_toon) * toon_ao;
+        } else if (is_clay) {
+            let raw_ndotl = select(1.0, dot(n, sun_l), sun_ok);
+            let raw_ndotl_pos = max(raw_ndotl, 0.0);
+            let wrap_ndotl = clamp((raw_ndotl + clay_wrap) / (1.0 + clay_wrap), 0.0, 1.0);
+            let clay_lit = clamp(pow(wrap_ndotl, 1.12) * mix(0.28, 1.0, sun_shadow), 0.0, 1.0);
+            let shadow_tint = select(vec3<f32>(0.54, 0.57, 0.65), mat.shadow_tint_params.rgb, mat.shadow_tint_params.w > 0.5);
+            let clay_tint = mix(shadow_tint, vec3<f32>(1.0), clay_lit) * mix(shadow_tint, vec3<f32>(1.0), mix(1.0, indirect_ao, 0.38));
+            let sky_base = sample_sky_ibl(vec3<f32>(0.0, 0.35, 0.0)) * cam.ambient_ibl.w + cam.ambient_ibl.rgb;
+            let clay_key = select(irr * 0.95, sun_rad * (1.22 / PI) + sky_base * 0.30, sun_ok);
+            let clay_ao = mix(1.0, indirect_ao, 0.62);
+            let clay_rough = clamp(roughness, 0.24, 0.96);
+            let v_plus_l = v + sun_l;
+            let h = select(n, normalize(v_plus_l), dot(v_plus_l, v_plus_l) > 1e-6);
+            let n_dot_h = max(dot(n, h), 0.0);
+            let h_dot_v = max(dot(h, v), 0.0);
+            let ndf = distribution_ggx(n_dot_h, clay_rough);
+            let g = geometry_smith(max(n_dot_v, 0.001), max(raw_ndotl_pos, 0.001), clay_rough);
+            let f = fresnel_schlick(h_dot_v, f0);
+            let spec_gate = smoothstep(0.05, 0.45, clay_lit) * mix(0.26, 0.72, 1.0 - clay_rough);
+            let spec_clay = select(
+                vec3<f32>(0.0),
+                ((ndf * g * f) / max(4.0 * max(n_dot_v, 0.001) * max(raw_ndotl_pos, 0.001), 0.001)) * raw_ndotl_pos * sun_rad * spec_gate * 0.45,
+                sun_ok && raw_ndotl_pos > 0.001
+            );
+            let terminator = exp(-pow((raw_ndotl + 0.04) * 3.8, 2.0)) * clay_wrap;
+            let warm_tint = clay_tint * mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.90, 0.80), terminator * 0.45);
+            let spec_env_clay = env_brdf * spec_env * mix(0.18, 0.65, metallic);
+            ambient = (base.rgb * warm_tint * clay_key + spec_clay + spec_env_clay) * clay_ao;
+        }
+
+        let em_tex = textureSample(emissive_tex, mat_sampler, in.uv).rgb;
+        let emissive = em_tex * mat.emissive_linear_strength.rgb * mat.emissive_linear_strength.w;
+        out_rgb = ambient + lo + emissive;
+        let rim_color = mat.stylize_params.rgb;
+        if (dot(rim_color, vec3<f32>(1.0)) > 0.0001) {
+            let fres = clamp(1.0 - n_dot_v, 0.0, 1.0);
+            var rim = pow(fres, 3.0);
+            if (is_toon) {
+                let rim_gate = select(
+                    1.0,
+                    mix(0.28, 1.0, clamp(dot(n, sun_l) * 0.5 + 0.5, 0.0, 1.0)),
+                    sun_ok
+                );
+                rim = smoothstep(0.56, 0.66, fres) * rim_gate;
+            } else if (is_clay) {
+                let rim_gate = select(
+                    1.0,
+                    mix(0.35, 1.0, clamp(dot(n, sun_l) * 0.5 + 0.5, 0.0, 1.0)),
+                    sun_ok
+                );
+                rim = pow(fres, 2.6) * rim_gate;
+            }
+            out_rgb = out_rgb + rim_color * rim;
+        }
+    }
+
+    if (cam.sky_horizon.w > 0.5) {
+        let dist = length(cam.camera_pos.xyz - in.world_pos);
+        let start = cam.fog_color_range.w;
+        let end = max(cam.fog_end_exposure.x, start + 0.1);
+        let lin_fog = clamp((dist - start) / (end - start), 0.0, 1.0);
+        let exp_fog = 1.0 - exp(-max(dist - start, 0.0) * cam.sky_ground.w);
+        let fog_f = clamp(max(lin_fog * 0.6, exp_fog), 0.0, 1.0);
+        out_rgb = mix(out_rgb, cam.fog_color_range.rgb, fog_f);
+    }
+
+    return vec4<f32>(out_rgb, base.a);
+}

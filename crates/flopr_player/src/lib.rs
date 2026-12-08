@@ -1,3 +1,5 @@
+//! Standalone desktop/Android game runner driving the `EngineWorld`, `ScriptHost`, `AudioEngine`, and `SceneRenderer` loop.
+
 use flopr_audio::AudioEngine;
 use flopr_core::{AssetPack, EngineWorld, LogLevel, StartupConfig, WindowCommand};
 use flopr_render::{LoadingOverlayState, RenderOptions, SceneRenderer};
@@ -369,6 +371,7 @@ impl PlayerApp {
                     format!("Failed to load scene '{next_scene}': {err}"),
                 );
             } else {
+                self.scripts.retain_preserved_entities(&self.world);
                 self.scripts.reload_if_changed(&mut self.world);
                 gpu.renderer
                     .warmup_world_textures(&gpu.device, &gpu.queue, &self.world);
@@ -1024,7 +1027,7 @@ fn resolve_default_source() -> PlayerSource {
             }
         }
     }
-    PlayerSource::ProjectDir(PathBuf::from("projects/demo_sandbox"))
+    PlayerSource::ProjectDir(PathBuf::from("projects/demo_2d_lantern"))
 }
 
 #[cfg(not(target_os = "android"))]

@@ -1,5 +1,5 @@
 use flopr_core::{
-    Camera, CameraMode, Collider2D, EntityData, Mesh3D, MeshKind, ProjectConfig, RigidBody2D,
+    Camera, Collider2D, EntityData, ProjectConfig, RigidBody2D,
     SceneData, Script, ScriptValue, Sprite2D, TileMap2D, UiAnchor, UiElement, UiKind, UiTextAlign,
     Velocity, ViewMode,
 };
@@ -230,6 +230,8 @@ fn build_platformer_2d_scene() -> SceneData {
             visible_chars: None,
             shadow_color: None,
             shadow_offset: [0.0, 0.0],
+            outline_color: None,
+            outline_width: 0.0,
         },
         layer: 1,
         visible: true,
@@ -332,6 +334,8 @@ fn build_topdown_2d_scene() -> SceneData {
             visible_chars: None,
             shadow_color: None,
             shadow_offset: [0.0, 0.0],
+            outline_color: None,
+            outline_width: 0.0,
         },
         layer: 1,
         visible: true,
@@ -347,46 +351,7 @@ fn build_topdown_2d_scene() -> SceneData {
 }
 
 fn build_sandbox_3d_scene() -> SceneData {
-    let mut cam = EntityData::new_empty(1, "MainCamera");
-    cam.tag = String::from("camera");
-    cam.transform.position = [4.0, 3.5, 6.0];
-    cam.camera = Some(Camera {
-        mode: CameraMode::Perspective3D {
-            fov_deg: 55.0,
-            target: [0.0, 0.5, 0.0],
-        },
-        clear_color: [0.08, 0.10, 0.15, 1.0],
-        ..Default::default()
-    });
-
-    let mut floor = EntityData::new_empty(2, "Floor");
-    floor.tag = String::from("world");
-    floor.transform.scale = [12.0, 1.0, 12.0];
-    floor.mesh = Some(Mesh3D {
-        kind: MeshKind::Plane,
-        color: [0.24, 0.28, 0.36, 1.0],
-        unlit: false,
-    });
-
-    let mut cube = EntityData::new_empty(3, "SpinCube");
-    cube.tag = String::from("prop");
-    cube.transform.position = [0.0, 0.8, 0.0];
-    cube.mesh = Some(Mesh3D {
-        kind: MeshKind::Cube,
-        color: [0.62, 0.51, 1.0, 1.0],
-        unlit: false,
-    });
-    cube.script = Some(Script {
-        path: String::from("scripts/spin.rhai"),
-        params: BTreeMap::new(),
-    });
-
-    SceneData {
-        name: String::from("Main"),
-        view_mode: ViewMode::Mode3D,
-        entities: vec![cam, floor, cube],
-        ..Default::default()
-    }
+    crate::editor3d::templates3d::build_sandbox_3d_pbr_scene()
 }
 
 const PLATFORMER_PLAYER_SCRIPT: &str = r#"fn on_start() {

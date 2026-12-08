@@ -1,12 +1,20 @@
 use crate::components::{
     AnimationPlayer, AudioCommand, Camera, CameraAspectMode, CameraMode, Collider2D, EasingKind,
     EntityData, EntityMeta, ExtraScripts, LogEntry, LogLevel, Mesh3D, ParticleEmitter2D,
-    PointLight2D, PostProcessSettings, PrefabData, ProjectConfig, RigidBody2D, SceneData, Script,
-    ScriptTimer, ScriptTween, ScriptValue, Sprite2D, SpriteAnimation, TileMap2D, Transform,
-    TweenProperty, UiElement, UiKind, Velocity, ViewMode, WindowCommand, default_gravity,
-    default_input_map,
+    PointLight2D, PostProcessSettings, PrefabData, ProjectConfig, RigidBody2D, SceneData,
+    SceneTransitionPhase, SceneTransitionState, Script, ScriptTimer, ScriptTween, ScriptValue,
+    Sprite2D, SpriteAnimation, TileMap2D, Transform, TweenProperty, UiElement, UiKind, Velocity,
+    ViewMode, WindowCommand, default_gravity, default_gravity_3d, default_input_map,
 };
+use crate::scene3d::{
+    Animator3D, Billboard3D, CharacterController3D, Collider3D, CollisionEvent3D, Environment3D,
+    Light3D, Material3D, ParticleEmitter3D, RigidBody3D, Terrain3D, TriMeshBvh, TriggerEvent3D,
+};
+use crate::controllers::{PlatformerController2D, ThirdPersonController3D, TopDownController2D};
 use crate::input::InputState;
+use crate::narrative::{
+    ActiveInteractableInfo, Dialogue, DialogueRunner, Interactable, QuestTracker,
+};
 use crate::pack::AssetPack;
 use crate::physics::{CollisionEvent, TriggerEvent};
 use glam::Mat4;
@@ -46,7 +54,9 @@ pub struct EngineWorld {
     pub light_dir: [f32; 3],
     pub light2d_ambient: Option<[f32; 4]>,
     pub post_process: PostProcessSettings,
+    pub env3d: Environment3D,
     pub gravity: [f32; 2],
+    pub gravity_3d: [f32; 3],
     pub input_map: BTreeMap<String, Vec<String>>,
     pub viewport_size: [u32; 2],
     pub tick: u64,
@@ -68,6 +78,17 @@ pub struct EngineWorld {
     pub trigger_exit_events: Vec<(u64, u64)>,
     pub(crate) prev_collisions: BTreeSet<(u64, u64)>,
     pub(crate) prev_triggers: BTreeSet<(u64, u64)>,
+    pub(crate) prev_collider2d_pos: HashMap<u64, [f32; 2]>,
+    pub last_preserved_entity_ids: BTreeSet<u64>,
+    pub collision_events_3d: Vec<CollisionEvent3D>,
+    pub collision_enter_events_3d: Vec<CollisionEvent3D>,
+    pub collision_exit_events_3d: Vec<(u64, u64)>,
+    pub trigger_events_3d: Vec<TriggerEvent3D>,
+    pub trigger_enter_events_3d: Vec<TriggerEvent3D>,
+    pub trigger_exit_events_3d: Vec<(u64, u64)>,
+    pub(crate) prev_collisions_3d: BTreeSet<(u64, u64)>,
+    pub(crate) prev_triggers_3d: BTreeSet<(u64, u64)>,
+    pub(crate) trimesh_bvh_cache: HashMap<String, TriMeshBvh>,
     pub globals: BTreeMap<String, ScriptValue>,
     pub pending_events: Vec<(String, String)>,
     pub timers: Vec<ScriptTimer>,
@@ -75,6 +96,16 @@ pub struct EngineWorld {
     pub next_runtime_handle: u64,
     pub pending_scene_load: Option<String>,
     pub pending_additive_scenes: Vec<String>,
+    pub pending_scene_unloads: Vec<String>,
+    pub additive_scene_entities: HashMap<String, Vec<u64>>,
+    pub scene_transition: Option<SceneTransitionState>,
+    pub pending_scene_transition: Option<(String, f32, [f32; 4])>,
+    pub screen_overlay: crate::cinematics::ScreenOverlayState,
+    pub cutscene: crate::cinematics::CutscenePlayer,
+    pub active_interactable: Option<ActiveInteractableInfo>,
+    pub dialogue: DialogueRunner,
+    pub quests: QuestTracker,
+    pub interact_prompt_ui: Option<String>,
     pub pending_audio: Vec<AudioCommand>,
     pub pending_window: Vec<WindowCommand>,
     pub fullscreen: bool,
@@ -111,7 +142,9 @@ impl EngineWorld {
             light_dir: [-0.4, -0.8, -0.5],
             light2d_ambient: None,
             post_process: PostProcessSettings::default(),
+            env3d: Environment3D::default(),
             gravity: default_gravity(),
+            gravity_3d: default_gravity_3d(),
             input_map: default_input_map(),
             viewport_size: [800, 600],
             tick: 0,
@@ -133,6 +166,17 @@ impl EngineWorld {
             trigger_exit_events: Vec::new(),
             prev_collisions: BTreeSet::new(),
             prev_triggers: BTreeSet::new(),
+            prev_collider2d_pos: HashMap::new(),
+            last_preserved_entity_ids: BTreeSet::new(),
+            collision_events_3d: Vec::new(),
+            collision_enter_events_3d: Vec::new(),
+            collision_exit_events_3d: Vec::new(),
+            trigger_events_3d: Vec::new(),
+            trigger_enter_events_3d: Vec::new(),
+            trigger_exit_events_3d: Vec::new(),
+            prev_collisions_3d: BTreeSet::new(),
+            prev_triggers_3d: BTreeSet::new(),
+            trimesh_bvh_cache: HashMap::new(),
             globals: BTreeMap::new(),
             pending_events: Vec::new(),
             timers: Vec::new(),
@@ -140,6 +184,16 @@ impl EngineWorld {
             next_runtime_handle: 1,
             pending_scene_load: None,
             pending_additive_scenes: Vec::new(),
+            pending_scene_unloads: Vec::new(),
+            additive_scene_entities: HashMap::new(),
+            scene_transition: None,
+            pending_scene_transition: None,
+            screen_overlay: crate::cinematics::ScreenOverlayState::default(),
+            cutscene: crate::cinematics::CutscenePlayer::default(),
+            active_interactable: None,
+            dialogue: DialogueRunner::default(),
+            quests: QuestTracker::default(),
+            interact_prompt_ui: None,
             pending_audio: Vec::new(),
             pending_window: Vec::new(),
             fullscreen: false,
@@ -228,8 +282,34 @@ impl EngineWorld {
         self.trigger_exit_events.clear();
         self.prev_collisions.clear();
         self.prev_triggers.clear();
+        self.prev_collider2d_pos.clear();
+        self.collision_events_3d.clear();
+        self.collision_enter_events_3d.clear();
+        self.collision_exit_events_3d.clear();
+        self.trigger_events_3d.clear();
+        self.trigger_enter_events_3d.clear();
+        self.trigger_exit_events_3d.clear();
+        self.prev_collisions_3d.clear();
+        self.prev_triggers_3d.clear();
         self.timers.clear();
         self.tweens.clear();
+        self.screen_overlay.reset();
+        self.cutscene.reset();
+        self.active_interactable = None;
+        self.dialogue.reset();
+        self.interact_prompt_ui = None;
+    }
+
+    pub fn seed_quests_from_ecs(&mut self) {
+        let trackers: Vec<QuestTracker> = self
+            .ecs
+            .query::<&QuestTracker>()
+            .iter()
+            .map(|qt| qt.clone())
+            .collect();
+        for qt in trackers {
+            self.quests.register_missing_from(&qt);
+        }
     }
 
     pub fn emit_particle_burst(&mut self, id: u64, count: u32) {
@@ -239,6 +319,9 @@ impl EngineWorld {
         if let Some(&ent) = self.id_to_entity.get(&id) {
             if let Ok(mut em) = self.ecs.get::<&mut ParticleEmitter2D>(ent) {
                 em.burst_queue = em.burst_queue.saturating_add(count);
+            }
+            if let Ok(mut em3) = self.ecs.get::<&mut ParticleEmitter3D>(ent) {
+                em3.burst_queue = em3.burst_queue.saturating_add(count);
             }
         }
     }
@@ -302,6 +385,21 @@ impl EngineWorld {
                 .get::<&Transform>(ent)
                 .map(|t| t.position[1])
                 .unwrap_or(0.0),
+            TweenProperty::PosZ => self
+                .ecs
+                .get::<&Transform>(ent)
+                .map(|t| t.position[2])
+                .unwrap_or(0.0),
+            TweenProperty::RotX => self
+                .ecs
+                .get::<&Transform>(ent)
+                .map(|t| t.rotation_deg[0])
+                .unwrap_or(0.0),
+            TweenProperty::RotY => self
+                .ecs
+                .get::<&Transform>(ent)
+                .map(|t| t.rotation_deg[1])
+                .unwrap_or(0.0),
             TweenProperty::RotZ => self
                 .ecs
                 .get::<&Transform>(ent)
@@ -317,12 +415,23 @@ impl EngineWorld {
                 .get::<&Transform>(ent)
                 .map(|t| t.scale[1])
                 .unwrap_or(1.0),
+            TweenProperty::ScaleZ => self
+                .ecs
+                .get::<&Transform>(ent)
+                .map(|t| t.scale[2])
+                .unwrap_or(1.0),
             TweenProperty::Alpha => self
                 .ecs
                 .get::<&Sprite2D>(ent)
                 .map(|s| s.color[3])
                 .ok()
                 .or_else(|| self.ecs.get::<&Mesh3D>(ent).map(|m| m.color[3]).ok())
+                .or_else(|| {
+                    self.ecs
+                        .get::<&Material3D>(ent)
+                        .map(|m| m.base_color[3])
+                        .ok()
+                })
                 .or_else(|| self.ecs.get::<&UiElement>(ent).map(|u| u.alpha()).ok())
                 .unwrap_or(1.0),
             TweenProperty::ColorR => self
@@ -331,6 +440,13 @@ impl EngineWorld {
                 .map(|s| s.color[0])
                 .ok()
                 .or_else(|| self.ecs.get::<&Mesh3D>(ent).map(|m| m.color[0]).ok())
+                .or_else(|| {
+                    self.ecs
+                        .get::<&Material3D>(ent)
+                        .map(|m| m.base_color[0])
+                        .ok()
+                })
+                .or_else(|| self.ecs.get::<&UiElement>(ent).map(|u| u.color_rgba()[0]).ok())
                 .unwrap_or(1.0),
             TweenProperty::ColorG => self
                 .ecs
@@ -338,6 +454,13 @@ impl EngineWorld {
                 .map(|s| s.color[1])
                 .ok()
                 .or_else(|| self.ecs.get::<&Mesh3D>(ent).map(|m| m.color[1]).ok())
+                .or_else(|| {
+                    self.ecs
+                        .get::<&Material3D>(ent)
+                        .map(|m| m.base_color[1])
+                        .ok()
+                })
+                .or_else(|| self.ecs.get::<&UiElement>(ent).map(|u| u.color_rgba()[1]).ok())
                 .unwrap_or(1.0),
             TweenProperty::ColorB => self
                 .ecs
@@ -345,6 +468,77 @@ impl EngineWorld {
                 .map(|s| s.color[2])
                 .ok()
                 .or_else(|| self.ecs.get::<&Mesh3D>(ent).map(|m| m.color[2]).ok())
+                .or_else(|| {
+                    self.ecs
+                        .get::<&Material3D>(ent)
+                        .map(|m| m.base_color[2])
+                        .ok()
+                })
+                .or_else(|| self.ecs.get::<&UiElement>(ent).map(|u| u.color_rgba()[2]).ok())
+                .unwrap_or(1.0),
+            TweenProperty::UiOffsetX => self
+                .ecs
+                .get::<&UiElement>(ent)
+                .map(|u| u.offset[0])
+                .unwrap_or(0.0),
+            TweenProperty::UiOffsetY => self
+                .ecs
+                .get::<&UiElement>(ent)
+                .map(|u| u.offset[1])
+                .unwrap_or(0.0),
+            TweenProperty::UiWidth => self
+                .ecs
+                .get::<&UiElement>(ent)
+                .map(|u| u.size[0])
+                .unwrap_or(1.0),
+            TweenProperty::UiHeight => self
+                .ecs
+                .get::<&UiElement>(ent)
+                .map(|u| u.size[1])
+                .unwrap_or(1.0),
+            TweenProperty::UiScale => self
+                .ecs
+                .get::<&UiElement>(ent)
+                .map(|u| u.ui_scale)
+                .unwrap_or(1.0),
+            TweenProperty::CameraFov => self
+                .ecs
+                .get::<&Camera>(ent)
+                .map(|c| match c.mode {
+                    CameraMode::Perspective3D { fov_deg, .. } => fov_deg,
+                    CameraMode::Ortho2D { zoom } => zoom,
+                })
+                .unwrap_or(55.0),
+            TweenProperty::CameraTargetX => self
+                .ecs
+                .get::<&Camera>(ent)
+                .map(|c| match c.mode {
+                    CameraMode::Perspective3D { target, .. } => target[0],
+                    CameraMode::Ortho2D { .. } => 0.0,
+                })
+                .unwrap_or(0.0),
+            TweenProperty::CameraTargetY => self
+                .ecs
+                .get::<&Camera>(ent)
+                .map(|c| match c.mode {
+                    CameraMode::Perspective3D { target, .. } => target[1],
+                    CameraMode::Ortho2D { .. } => 0.0,
+                })
+                .unwrap_or(0.0),
+            TweenProperty::CameraTargetZ => self
+                .ecs
+                .get::<&Camera>(ent)
+                .map(|c| match c.mode {
+                    CameraMode::Perspective3D { target, .. } => target[2],
+                    CameraMode::Ortho2D { .. } => 0.0,
+                })
+                .unwrap_or(0.0),
+            TweenProperty::LightIntensity => self
+                .ecs
+                .get::<&Light3D>(ent)
+                .map(|l| l.intensity)
+                .ok()
+                .or_else(|| self.ecs.get::<&PointLight2D>(ent).map(|l| l.intensity).ok())
                 .unwrap_or(1.0),
         };
         self.tweens
@@ -387,6 +581,21 @@ impl EngineWorld {
                     tr.position[1] = val;
                 }
             }
+            TweenProperty::PosZ => {
+                if let Ok(mut tr) = self.ecs.get::<&mut Transform>(ent) {
+                    tr.position[2] = val;
+                }
+            }
+            TweenProperty::RotX => {
+                if let Ok(mut tr) = self.ecs.get::<&mut Transform>(ent) {
+                    tr.rotation_deg[0] = val;
+                }
+            }
+            TweenProperty::RotY => {
+                if let Ok(mut tr) = self.ecs.get::<&mut Transform>(ent) {
+                    tr.rotation_deg[1] = val;
+                }
+            }
             TweenProperty::RotZ => {
                 if let Ok(mut tr) = self.ecs.get::<&mut Transform>(ent) {
                     tr.rotation_deg[2] = val;
@@ -402,12 +611,20 @@ impl EngineWorld {
                     tr.scale[1] = val;
                 }
             }
+            TweenProperty::ScaleZ => {
+                if let Ok(mut tr) = self.ecs.get::<&mut Transform>(ent) {
+                    tr.scale[2] = val;
+                }
+            }
             TweenProperty::Alpha => {
                 if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(ent) {
                     sp.color[3] = val;
                 }
                 if let Ok(mut m) = self.ecs.get::<&mut Mesh3D>(ent) {
                     m.color[3] = val;
+                }
+                if let Ok(mut mat) = self.ecs.get::<&mut Material3D>(ent) {
+                    mat.base_color[3] = val;
                 }
                 if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
                     ui.set_alpha(val);
@@ -420,6 +637,12 @@ impl EngineWorld {
                 if let Ok(mut m) = self.ecs.get::<&mut Mesh3D>(ent) {
                     m.color[0] = val;
                 }
+                if let Ok(mut mat) = self.ecs.get::<&mut Material3D>(ent) {
+                    mat.base_color[0] = val;
+                }
+                if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
+                    ui.set_color_channel(0, val);
+                }
             }
             TweenProperty::ColorG => {
                 if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(ent) {
@@ -428,6 +651,12 @@ impl EngineWorld {
                 if let Ok(mut m) = self.ecs.get::<&mut Mesh3D>(ent) {
                     m.color[1] = val;
                 }
+                if let Ok(mut mat) = self.ecs.get::<&mut Material3D>(ent) {
+                    mat.base_color[1] = val;
+                }
+                if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
+                    ui.set_color_channel(1, val);
+                }
             }
             TweenProperty::ColorB => {
                 if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(ent) {
@@ -435,6 +664,78 @@ impl EngineWorld {
                 }
                 if let Ok(mut m) = self.ecs.get::<&mut Mesh3D>(ent) {
                     m.color[2] = val;
+                }
+                if let Ok(mut mat) = self.ecs.get::<&mut Material3D>(ent) {
+                    mat.base_color[2] = val;
+                }
+                if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
+                    ui.set_color_channel(2, val);
+                }
+            }
+            TweenProperty::UiOffsetX => {
+                if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
+                    ui.offset[0] = val;
+                }
+            }
+            TweenProperty::UiOffsetY => {
+                if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
+                    ui.offset[1] = val;
+                }
+            }
+            TweenProperty::UiWidth => {
+                if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
+                    ui.size[0] = val.max(1.0);
+                }
+            }
+            TweenProperty::UiHeight => {
+                if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
+                    ui.size[1] = val.max(1.0);
+                }
+            }
+            TweenProperty::UiScale => {
+                if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(ent) {
+                    ui.ui_scale = val.max(0.0);
+                }
+            }
+            TweenProperty::CameraFov => {
+                if let Ok(mut cam) = self.ecs.get::<&mut Camera>(ent) {
+                    match &mut cam.mode {
+                        CameraMode::Perspective3D { fov_deg, .. } => {
+                            *fov_deg = val.clamp(15.0, 140.0);
+                        }
+                        CameraMode::Ortho2D { zoom } => {
+                            *zoom = val.max(0.05);
+                        }
+                    }
+                }
+            }
+            TweenProperty::CameraTargetX => {
+                if let Ok(mut cam) = self.ecs.get::<&mut Camera>(ent)
+                    && let CameraMode::Perspective3D { target, .. } = &mut cam.mode
+                {
+                    target[0] = val;
+                }
+            }
+            TweenProperty::CameraTargetY => {
+                if let Ok(mut cam) = self.ecs.get::<&mut Camera>(ent)
+                    && let CameraMode::Perspective3D { target, .. } = &mut cam.mode
+                {
+                    target[1] = val;
+                }
+            }
+            TweenProperty::CameraTargetZ => {
+                if let Ok(mut cam) = self.ecs.get::<&mut Camera>(ent)
+                    && let CameraMode::Perspective3D { target, .. } = &mut cam.mode
+                {
+                    target[2] = val;
+                }
+            }
+            TweenProperty::LightIntensity => {
+                if let Ok(mut l) = self.ecs.get::<&mut Light3D>(ent) {
+                    l.intensity = val.max(0.0);
+                }
+                if let Ok(mut l2) = self.ecs.get::<&mut PointLight2D>(ent) {
+                    l2.intensity = val.max(0.0);
                 }
             }
         }
@@ -567,6 +868,7 @@ impl EngineWorld {
         let config: ProjectConfig = ron::from_str(&raw_manifest)?;
         let scene_rel = config.start_scene.clone();
         self.gravity = config.gravity;
+        self.gravity_3d = config.gravity_3d;
         self.input_map = config.input_map.clone();
         self.fullscreen = config.fullscreen;
         self.vsync = config.vsync;
@@ -574,6 +876,7 @@ impl EngineWorld {
         self.asset_pack = Some(pack);
         self.project_config = Some(config);
         self.globals.clear();
+        self.quests.clear();
         self.pending_events.clear();
         self.pending_scene_load = None;
         self.pending_additive_scenes.clear();
@@ -603,7 +906,8 @@ impl EngineWorld {
     }
 
     pub fn load_scene_additive(&mut self, rel: &str) -> CoreResult<Vec<u64>> {
-        let raw = self.read_project_string(rel)?;
+        let norm = crate::pack::normalize_rel_path(rel);
+        let raw = self.read_project_string(&norm)?;
         let scene: SceneData = ron::from_str(&raw)?;
         let mut old_to_new: HashMap<u64, u64> = HashMap::with_capacity(scene.entities.len());
         let mut new_ids = Vec::with_capacity(scene.entities.len());
@@ -617,7 +921,68 @@ impl EngineWorld {
             ent.parent = ent.parent.and_then(|pid| old_to_new.get(&pid).copied());
             self.insert_entity_data(ent);
         }
+        self.additive_scene_entities
+            .entry(norm)
+            .or_default()
+            .extend(&new_ids);
         Ok(new_ids)
+    }
+
+    pub fn unload_scene(&mut self, rel: &str) -> usize {
+        let norm = crate::pack::normalize_rel_path(rel);
+        let Some(ids) = self.additive_scene_entities.remove(&norm) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for id in ids {
+            if self.id_to_entity.contains_key(&id) && self.despawn(id).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn start_scene_transition(&mut self, target_scene: String, duration: f32, color: [f32; 4]) {
+        let half = (duration.max(0.02) * 0.5).max(0.01);
+        self.scene_transition = Some(SceneTransitionState {
+            target_scene,
+            phase: SceneTransitionPhase::FadeOut,
+            elapsed: 0.0,
+            half_duration: half,
+            color,
+        });
+    }
+
+    pub fn scene_transition_overlay(&self) -> Option<([f32; 4], f32)> {
+        self.scene_transition
+            .as_ref()
+            .map(|st| (st.color, st.alpha()))
+    }
+
+    pub fn step_scene_transition(&mut self, dt: f32) -> Option<String> {
+        let mut load_target: Option<String> = None;
+        let mut clear = false;
+        if let Some(st) = &mut self.scene_transition {
+            st.elapsed += dt.max(0.0);
+            match st.phase {
+                SceneTransitionPhase::FadeOut => {
+                    if st.elapsed >= st.half_duration {
+                        st.phase = SceneTransitionPhase::FadeIn;
+                        st.elapsed = 0.0;
+                        load_target = Some(st.target_scene.clone());
+                    }
+                }
+                SceneTransitionPhase::FadeIn => {
+                    if st.elapsed >= st.half_duration {
+                        clear = true;
+                    }
+                }
+            }
+        }
+        if clear {
+            self.scene_transition = None;
+        }
+        load_target
     }
 
     pub fn load_scene_data_preserving_persistent(&mut self, scene: &SceneData) {
@@ -724,6 +1089,7 @@ impl EngineWorld {
         self.prev_collisions = saved_prev_cols;
         self.prev_triggers = saved_prev_trigs;
         self.time_scale = saved_time_scale;
+        self.last_preserved_entity_ids = preserved_ids;
     }
 
     pub fn camera_target_aspect(&self, cam: &Camera) -> f32 {
@@ -740,6 +1106,9 @@ impl EngineWorld {
         16.0 / 9.0
     }
 
+    /// Computes the active viewport `[x, y, w, h]` in pixels (`Ortho2D` + `Fit` returns the letterboxed rect).
+    ///
+    /// INVARIANT: Shared across `resolve_all_ui_rects`, `screen_to_world_2d`, and `flopr_render::compute_camera`.
     pub fn compute_camera_viewport_rect(&self, width: f32, height: f32) -> [f32; 4] {
         let w = width.max(1.0);
         let h = height.max(1.0);
@@ -761,6 +1130,8 @@ impl EngineWorld {
         [0.0, 0.0, w, h]
     }
 
+    /// Resolves screen-space `[x, y, w, h]` UI rects anchored inside `compute_camera_viewport_rect`
+    /// so UI stays within letterbox/pillarbox bounds.
     pub fn resolve_all_ui_rects(&self, viewport_w: f32, viewport_h: f32) -> HashMap<u64, ([f32; 4], f32)> {
         let bounds = self.compute_camera_viewport_rect(viewport_w, viewport_h);
         let ref_size = self.ui_reference_size();
@@ -864,6 +1235,7 @@ impl EngineWorld {
         let config = Self::peek_project_config_dir(&root_path)?;
         let scene_rel = config.start_scene.clone();
         self.gravity = config.gravity;
+        self.gravity_3d = config.gravity_3d;
         self.input_map = config.input_map.clone();
         self.fullscreen = config.fullscreen;
         self.vsync = config.vsync;
@@ -871,6 +1243,7 @@ impl EngineWorld {
         self.asset_pack = None;
         self.project_config = Some(config);
         self.globals.clear();
+        self.quests.clear();
         self.pending_events.clear();
         self.pending_scene_load = None;
         self.pending_additive_scenes.clear();
@@ -1127,6 +1500,7 @@ impl EngineWorld {
         self.light_dir = scene.light_dir;
         self.light2d_ambient = scene.light2d_ambient;
         self.post_process = scene.post_process;
+        self.env3d = scene.env3d;
         self.tick = 0;
         self.elapsed = 0.0;
         self.scene_generation = self.scene_generation.wrapping_add(1);
@@ -1135,6 +1509,8 @@ impl EngineWorld {
         self.hovered_ui_elements.clear();
         self.hovered_ui_ids.clear();
         self.focused_ui_id = None;
+        self.additive_scene_entities.clear();
+        self.last_preserved_entity_ids.clear();
         let mut max_id = 0u64;
         for entity_data in &scene.entities {
             if entity_data.id > max_id {
@@ -1159,6 +1535,7 @@ impl EngineWorld {
             light_dir: self.light_dir,
             light2d_ambient: self.light2d_ambient,
             post_process: self.post_process,
+            env3d: self.env3d,
             entities,
         }
     }
@@ -1215,6 +1592,24 @@ impl EngineWorld {
         if let Some(mesh) = data.mesh {
             let _ = self.ecs.insert_one(entity, mesh);
         }
+        if let Some(terrain3d) = data.terrain3d {
+            let _ = self.ecs.insert_one(entity, terrain3d);
+        }
+        if let Some(mat3d) = data.material3d {
+            let _ = self.ecs.insert_one(entity, mat3d);
+        }
+        if let Some(light3d) = data.light3d {
+            let _ = self.ecs.insert_one(entity, light3d);
+        }
+        if let Some(bb3d) = data.billboard3d {
+            let _ = self.ecs.insert_one(entity, bb3d);
+        }
+        if let Some(p3d) = data.particles3d {
+            let _ = self.ecs.insert_one(entity, p3d);
+        }
+        if let Some(anim3d) = data.animator3d {
+            let _ = self.ecs.insert_one(entity, anim3d);
+        }
         if let Some(velocity) = data.velocity {
             let _ = self.ecs.insert_one(entity, velocity);
         }
@@ -1223,6 +1618,34 @@ impl EngineWorld {
         }
         if let Some(rigidbody2d) = data.rigidbody2d {
             let _ = self.ecs.insert_one(entity, rigidbody2d);
+        }
+        if let Some(col3d) = data.collider3d {
+            let _ = self.ecs.insert_one(entity, col3d);
+        }
+        if let Some(rb3d) = data.rigidbody3d {
+            let _ = self.ecs.insert_one(entity, rb3d);
+        }
+        if let Some(ch3d) = data.character3d {
+            let _ = self.ecs.insert_one(entity, ch3d);
+        }
+        if let Some(p2) = data.platformer2d {
+            let _ = self.ecs.insert_one(entity, p2);
+        }
+        if let Some(td2) = data.topdown2d {
+            let _ = self.ecs.insert_one(entity, td2);
+        }
+        if let Some(tp3) = data.third_person3d {
+            let _ = self.ecs.insert_one(entity, tp3);
+        }
+        if let Some(inter) = data.interactable {
+            let _ = self.ecs.insert_one(entity, inter);
+        }
+        if let Some(dlg) = data.dialogue {
+            let _ = self.ecs.insert_one(entity, dlg);
+        }
+        if let Some(qt) = data.quest_tracker {
+            self.quests.register_missing_from(&qt);
+            let _ = self.ecs.insert_one(entity, qt);
         }
         if let Some(camera) = data.camera {
             let _ = self.ecs.insert_one(entity, camera);
@@ -1320,6 +1743,43 @@ impl EngineWorld {
 
         sync_optional_component(&mut self.ecs, entity, data.ui);
         sync_optional_component(&mut self.ecs, entity, data.mesh);
+        sync_optional_component(&mut self.ecs, entity, data.terrain3d);
+        sync_optional_component(&mut self.ecs, entity, data.material3d);
+        sync_optional_component(&mut self.ecs, entity, data.light3d);
+        sync_optional_component(&mut self.ecs, entity, data.billboard3d);
+
+        let existing_p3d = self
+            .ecs
+            .get::<&ParticleEmitter3D>(entity)
+            .ok()
+            .map(|p| (p.spawn_accum, p.burst_queue, p.particles.clone()));
+        let p3d = data.particles3d.map(|mut p| {
+            if let Some((accum, burst, live)) = existing_p3d
+                && p.particles.is_empty()
+            {
+                p.spawn_accum = accum;
+                p.burst_queue = p.burst_queue.max(burst);
+                p.particles = live;
+            }
+            p
+        });
+        sync_optional_component(&mut self.ecs, entity, p3d);
+
+        let existing_anim3d = self
+            .ecs
+            .get::<&Animator3D>(entity)
+            .ok()
+            .map(|a| (a.current_clip.clone(), a.time));
+        let anim3d = data.animator3d.map(|mut a| {
+            if let Some((prev_clip, prev_time)) = existing_anim3d
+                && a.current_clip == prev_clip
+                && a.time == 0.0
+            {
+                a.time = prev_time;
+            }
+            a
+        });
+        sync_optional_component(&mut self.ecs, entity, anim3d);
         sync_optional_component(&mut self.ecs, entity, data.velocity);
         sync_optional_component(&mut self.ecs, entity, data.collider2d);
 
@@ -1334,6 +1794,90 @@ impl EngineWorld {
             r
         });
         sync_optional_component(&mut self.ecs, entity, rb);
+
+        sync_optional_component(&mut self.ecs, entity, data.collider3d);
+        let existing_grounded_3d = self
+            .ecs
+            .get::<&RigidBody3D>(entity)
+            .ok()
+            .map(|r| r.is_grounded)
+            .unwrap_or(false);
+        let rb3 = data.rigidbody3d.map(|mut r| {
+            r.is_grounded = existing_grounded_3d;
+            r
+        });
+        sync_optional_component(&mut self.ecs, entity, rb3);
+        let existing_ch3 = self
+            .ecs
+            .get::<&CharacterController3D>(entity)
+            .ok()
+            .map(|c| (c.is_grounded, c.ground_normal));
+        let ch3 = data.character3d.map(|mut c| {
+            if let Some((g, gn)) = existing_ch3 {
+                c.is_grounded = g;
+                c.ground_normal = gn;
+            }
+            c
+        });
+        sync_optional_component(&mut self.ecs, entity, ch3);
+
+        let existing_p2 = self
+            .ecs
+            .get::<&PlatformerController2D>(entity)
+            .ok()
+            .map(|c| (*c).clone());
+        let p2 = data.platformer2d.map(|mut c| {
+            if let Some(prev) = &existing_p2 {
+                c.preserve_runtime_from(prev);
+            }
+            c
+        });
+        sync_optional_component(&mut self.ecs, entity, p2);
+
+        let existing_td2 = self
+            .ecs
+            .get::<&TopDownController2D>(entity)
+            .ok()
+            .map(|c| (*c).clone());
+        let td2 = data.topdown2d.map(|mut c| {
+            if let Some(prev) = &existing_td2 {
+                c.preserve_runtime_from(prev);
+            }
+            c
+        });
+        sync_optional_component(&mut self.ecs, entity, td2);
+
+        let existing_tp3 = self
+            .ecs
+            .get::<&ThirdPersonController3D>(entity)
+            .ok()
+            .map(|c| (*c).clone());
+        let tp3 = data.third_person3d.map(|mut c| {
+            if let Some(prev) = &existing_tp3 {
+                c.preserve_runtime_from(prev);
+            }
+            c
+        });
+        sync_optional_component(&mut self.ecs, entity, tp3);
+
+        let existing_inter = self
+            .ecs
+            .get::<&Interactable>(entity)
+            .ok()
+            .map(|c| (*c).clone());
+        let inter = data.interactable.map(|mut c| {
+            if let Some(prev) = &existing_inter {
+                c.preserve_runtime_from(prev);
+            }
+            c
+        });
+        sync_optional_component(&mut self.ecs, entity, inter);
+
+        sync_optional_component(&mut self.ecs, entity, data.dialogue);
+        if let Some(ref qt) = data.quest_tracker {
+            self.quests.register_missing_from(qt);
+        }
+        sync_optional_component(&mut self.ecs, entity, data.quest_tracker);
 
         sync_optional_component(&mut self.ecs, entity, data.camera);
         sync_optional_component(&mut self.ecs, entity, data.light2d);
@@ -1618,6 +2162,208 @@ impl EngineWorld {
         false
     }
 
+    pub fn set_entity_flip_y(&mut self, id: u64, flip_y: bool) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity) {
+            sp.flip_y = flip_y;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_entity_texture(&mut self, id: u64, texture_opt: Option<String>) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        let cleaned = texture_opt.filter(|s| !s.trim().is_empty());
+        if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity) {
+            sp.texture = cleaned;
+            return true;
+        }
+        if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(entity) {
+            match &mut ui.kind {
+                UiKind::Image { texture, .. } => {
+                    *texture = cleaned.unwrap_or_default();
+                    return true;
+                }
+                UiKind::Panel { texture, .. } | UiKind::Button { texture, .. } => {
+                    *texture = cleaned;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub fn set_entity_layer(&mut self, id: u64, layer: i32) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity) {
+            sp.layer = layer;
+            changed = true;
+        }
+        if let Ok(mut tm) = self.ecs.get::<&mut TileMap2D>(entity) {
+            tm.layer = layer;
+            changed = true;
+        }
+        if let Ok(mut em) = self.ecs.get::<&mut ParticleEmitter2D>(entity) {
+            em.layer = layer;
+            changed = true;
+        }
+        if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(entity) {
+            ui.layer = layer;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn set_entity_uv(&mut self, id: u64, uv_offset: [f32; 2], uv_scale: [f32; 2]) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity) {
+            sp.uv_offset = uv_offset;
+            sp.uv_scale = uv_scale;
+            return true;
+        }
+        false
+    }
+
+    pub fn play_entity_anim_clip(&mut self, id: u64, clip_name: &str) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        let switched_start = if let Ok(mut anim) = self.ecs.get::<&mut SpriteAnimation>(entity) {
+            let switched =
+                anim.current_clip.as_deref() != Some(clip_name) || !anim.playing;
+            if anim.play_clip(clip_name) && switched {
+                Some(anim.start_frame)
+            } else {
+                None
+            }
+        } else {
+            return false;
+        };
+        if let Some(sf) = switched_start
+            && let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity)
+        {
+            sp.frame = sf;
+        }
+        true
+    }
+
+    pub fn play_entity_anim_range(
+        &mut self,
+        id: u64,
+        start: u32,
+        end: u32,
+        fps: f32,
+        looping: bool,
+    ) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        let mut reset_frame = None;
+        let has_anim = if let Ok(mut anim) = self.ecs.get::<&mut SpriteAnimation>(entity) {
+            let range_changed = anim.start_frame != start
+                || anim.end_frame != end
+                || anim.current_clip.is_some();
+            anim.current_clip = None;
+            anim.start_frame = start;
+            anim.end_frame = end;
+            anim.fps = fps.max(0.1);
+            anim.looping = looping;
+            anim.playing = true;
+            if range_changed {
+                anim.timer = 0.0;
+                reset_frame = Some(start);
+            }
+            true
+        } else {
+            false
+        };
+        if !has_anim {
+            let anim = SpriteAnimation {
+                fps: fps.max(0.1),
+                start_frame: start,
+                end_frame: end,
+                looping,
+                playing: true,
+                ..Default::default()
+            };
+            reset_frame = Some(start);
+            if self.ecs.insert_one(entity, anim).is_err() {
+                return false;
+            }
+        }
+        if let Some(sf) = reset_frame
+            && let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity)
+        {
+            sp.frame = sf;
+        }
+        true
+    }
+
+    pub fn stop_entity_anim(&mut self, id: u64) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut anim) = self.ecs.get::<&mut SpriteAnimation>(entity) {
+            anim.playing = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn play_entity_anim_player(&mut self, id: u64, clip: &str) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut ap) = self.ecs.get::<&mut AnimationPlayer>(entity) {
+            ap.play(clip);
+            return true;
+        }
+        false
+    }
+
+    pub fn crossfade_entity_anim_player(&mut self, id: u64, clip: &str, duration: f32) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut ap) = self.ecs.get::<&mut AnimationPlayer>(entity) {
+            ap.crossfade(clip, duration);
+            return true;
+        }
+        false
+    }
+
+    pub fn stop_entity_anim_player(&mut self, id: u64) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut ap) = self.ecs.get::<&mut AnimationPlayer>(entity) {
+            ap.stop();
+            return true;
+        }
+        false
+    }
+
+    pub fn set_entity_anim_player_speed(&mut self, id: u64, speed: f32) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut ap) = self.ecs.get::<&mut AnimationPlayer>(entity) {
+            ap.speed = speed;
+            return true;
+        }
+        false
+    }
+
     pub fn set_entity_param(&mut self, id: u64, key: String, val: ScriptValue) -> bool {
         let Some(&entity) = self.id_to_entity.get(&id) else {
             return false;
@@ -1676,6 +2422,25 @@ impl EngineWorld {
         };
         if let Ok(mut light) = self.ecs.get::<&mut PointLight2D>(entity) {
             light.enabled = enabled;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_entity_light_cone(
+        &mut self,
+        id: u64,
+        direction_deg: f32,
+        cone_angle_deg: f32,
+        cone_softness: f32,
+    ) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut light) = self.ecs.get::<&mut PointLight2D>(entity) {
+            light.direction_deg = direction_deg;
+            light.cone_angle_deg = cone_angle_deg.clamp(0.0, 360.0);
+            light.cone_softness = cone_softness.clamp(0.0, 1.0);
             return true;
         }
         false
@@ -2013,6 +2778,35 @@ impl EngineWorld {
         self.set_ui_visible_by_id(target_id, visible)
     }
 
+    pub fn set_ui_group_visible_by_id(&mut self, id: u64, visible: bool) -> bool {
+        if !self.id_to_entity.contains_key(&id) {
+            return false;
+        }
+        let mut queue = VecDeque::from([id]);
+        let mut seen = BTreeSet::new();
+        while let Some(curr) = queue.pop_front() {
+            if !seen.insert(curr) {
+                continue;
+            }
+            if let Some(&entity) = self.id_to_entity.get(&curr)
+                && let Ok(mut ui) = self.ecs.get::<&mut UiElement>(entity)
+            {
+                ui.visible = visible;
+            }
+            for child in self.children_of(Some(curr)) {
+                queue.push_back(child);
+            }
+        }
+        true
+    }
+
+    pub fn set_ui_group_visible_by_name(&mut self, name: &str, visible: bool) -> bool {
+        let Some(target_id) = self.find_id_by_name(name) else {
+            return false;
+        };
+        self.set_ui_group_visible_by_id(target_id, visible)
+    }
+
     pub fn set_ui_visible_chars_by_id(&mut self, id: u64, count: Option<u32>) -> bool {
         let Some(&entity) = self.id_to_entity.get(&id) else {
             return false;
@@ -2130,9 +2924,48 @@ impl EngineWorld {
             .map(|v| (*v).clone());
         let ui = self.ecs.get::<&UiElement>(entity).ok().map(|v| (*v).clone());
         let mesh = self.ecs.get::<&Mesh3D>(entity).ok().map(|v| (*v).clone());
+        let terrain3d = self.ecs.get::<&Terrain3D>(entity).ok().map(|v| (*v).clone());
+        let material3d = self.ecs.get::<&Material3D>(entity).ok().map(|v| (*v).clone());
+        let light3d = self.ecs.get::<&Light3D>(entity).ok().map(|v| *v);
+        let billboard3d = self.ecs.get::<&Billboard3D>(entity).ok().map(|v| (*v).clone());
+        let particles3d = self.ecs.get::<&ParticleEmitter3D>(entity).ok().map(|v| (*v).clone());
+        let animator3d = self.ecs.get::<&Animator3D>(entity).ok().map(|v| (*v).clone());
         let velocity = self.ecs.get::<&Velocity>(entity).ok().map(|v| *v);
         let collider2d = self.ecs.get::<&Collider2D>(entity).ok().map(|v| *v);
         let rigidbody2d = self.ecs.get::<&RigidBody2D>(entity).ok().map(|v| *v);
+        let collider3d = self.ecs.get::<&Collider3D>(entity).ok().map(|v| *v);
+        let rigidbody3d = self.ecs.get::<&RigidBody3D>(entity).ok().map(|v| *v);
+        let character3d = self.ecs.get::<&CharacterController3D>(entity).ok().map(|v| *v);
+        let platformer2d = self
+            .ecs
+            .get::<&PlatformerController2D>(entity)
+            .ok()
+            .map(|v| (*v).clone());
+        let topdown2d = self
+            .ecs
+            .get::<&TopDownController2D>(entity)
+            .ok()
+            .map(|v| (*v).clone());
+        let third_person3d = self
+            .ecs
+            .get::<&ThirdPersonController3D>(entity)
+            .ok()
+            .map(|v| (*v).clone());
+        let interactable = self
+            .ecs
+            .get::<&Interactable>(entity)
+            .ok()
+            .map(|v| (*v).clone());
+        let dialogue = self
+            .ecs
+            .get::<&Dialogue>(entity)
+            .ok()
+            .map(|v| (*v).clone());
+        let quest_tracker = self
+            .ecs
+            .get::<&QuestTracker>(entity)
+            .ok()
+            .map(|v| (*v).clone());
         let camera = self.ecs.get::<&Camera>(entity).ok().map(|v| (*v).clone());
         let light2d = self.ecs.get::<&PointLight2D>(entity).ok().map(|v| (*v).clone());
         let script = self.ecs.get::<&Script>(entity).ok().map(|v| (*v).clone());
@@ -2158,9 +2991,24 @@ impl EngineWorld {
             particles,
             ui,
             mesh,
+            terrain3d,
+            material3d,
+            light3d,
+            billboard3d,
+            particles3d,
+            animator3d,
             velocity,
             collider2d,
             rigidbody2d,
+            collider3d,
+            rigidbody3d,
+            character3d,
+            platformer2d,
+            topdown2d,
+            third_person3d,
+            interactable,
+            dialogue,
+            quest_tracker,
             camera,
             light2d,
             script,
@@ -2172,6 +3020,30 @@ impl EngineWorld {
         self.to_scene_data().entities
     }
 
+    pub fn sample_terrain_height_3d(&self, x: f32, z: f32) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for (meta, ter) in self.ecs.query::<(&EntityMeta, &Terrain3D)>().iter() {
+            if !self.is_entity_active_in_hierarchy(meta.id) {
+                continue;
+            }
+            let wmat = self.world_matrix(meta.id);
+            let inv = wmat.inverse();
+            let local_pt = inv.transform_point3(glam::Vec3::new(x, 0.0, z));
+            let hw = (ter.width * 0.5).max(0.5);
+            let hd = (ter.depth * 0.5).max(0.5);
+            if local_pt.x < -hw || local_pt.x > hw || local_pt.z < -hd || local_pt.z > hd {
+                continue;
+            }
+            let local_h = ter.sample_height_local(local_pt.x, local_pt.z);
+            let world_pt = wmat.transform_point3(glam::Vec3::new(local_pt.x, local_h, local_pt.z));
+            best = Some(match best {
+                Some(prev) => prev.max(world_pt.y),
+                None => world_pt.y,
+            });
+        }
+        best
+    }
+
     pub fn active_camera(&self) -> Option<(Transform, Camera)> {
         for (meta, cam) in self.ecs.query::<(&EntityMeta, &Camera)>().iter() {
             if cam.active && self.is_entity_active_in_hierarchy(meta.id) {
@@ -2179,6 +3051,51 @@ impl EngineWorld {
             }
         }
         None
+    }
+
+    pub fn world_to_screen_3d(&self, pos: [f32; 3], viewport: [u32; 2]) -> ([f32; 2], bool) {
+        let w = viewport[0].max(1) as f32;
+        let h = viewport[1].max(1) as f32;
+        let aspect = (w / h).max(0.01);
+        let (eye, tgt, up, fov, near, far) = if let Some((tr, cam)) = self.active_camera()
+            && let CameraMode::Perspective3D { fov_deg, target } = cam.mode
+        {
+            let e = glam::Vec3::from_array(tr.position);
+            let t = if cam.use_transform_rotation {
+                e + glam::Vec3::from_array(crate::scene3d::transform_forward(&tr))
+            } else {
+                glam::Vec3::from_array(target)
+            };
+            let u = if cam.use_transform_rotation {
+                glam::Vec3::from_array(crate::scene3d::transform_up(&tr))
+            } else {
+                glam::Vec3::Y
+            };
+            let near = cam.near.max(0.02);
+            let far = cam.far.max(near + 1.0);
+            let fov = fov_deg.clamp(15.0, 140.0).to_radians();
+            (e, t, u, fov, near, far)
+        } else {
+            (
+                glam::Vec3::new(6.0, 5.0, 8.0),
+                glam::Vec3::ZERO,
+                glam::Vec3::Y,
+                55.0_f32.to_radians(),
+                0.1,
+                500.0,
+            )
+        };
+        let view = glam::camera::rh::view::look_at_mat4(eye, tgt, up);
+        let proj = glam::camera::rh::proj::directx::perspective(fov, aspect, near, far);
+        let clip = proj * view * glam::Vec4::new(pos[0], pos[1], pos[2], 1.0);
+        if clip.w <= 1e-4 {
+            return ([-10000.0, -10000.0], false);
+        }
+        let ndc = glam::Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+        let visible = ndc.z >= 0.0 && ndc.z <= 1.0 && ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0;
+        let sx = (ndc.x * 0.5 + 0.5) * w;
+        let sy = (0.5 - ndc.y * 0.5) * h;
+        ([sx, sy], visible)
     }
 }
 
@@ -2247,7 +3164,7 @@ fn layout_ui_children(
     out: &mut HashMap<u64, ([f32; 4], f32)>,
     depth: usize,
 ) {
-    use crate::components::UiKind;
+    use crate::components::{UiAlign, UiKind};
     if depth >= 16 {
         return;
     }
@@ -2258,49 +3175,104 @@ fn layout_ui_children(
         return;
     };
 
+    let layout_linear = |horizontal: bool,
+                         spacing: f32,
+                         padding: [f32; 4],
+                         align: UiAlign,
+                         justify: UiAlign,
+                         out: &mut HashMap<u64, ([f32; 4], f32)>| {
+        let gap = spacing * scale;
+        let inner_x = parent_rect[0] + padding[0] * scale;
+        let inner_y = parent_rect[1] + padding[1] * scale;
+        let inner_w = (parent_rect[2] - (padding[0] + padding[2]) * scale).max(1.0);
+        let inner_h = (parent_rect[3] - (padding[1] + padding[3]) * scale).max(1.0);
+        let (main_inner, cross_inner) = if horizontal {
+            (inner_w, inner_h)
+        } else {
+            (inner_h, inner_w)
+        };
+
+        let items: Vec<(u64, &UiElement, f32, f32)> = children
+            .iter()
+            .filter_map(|&(_, cid)| {
+                ui_nodes.get(&cid).map(|(_, cui)| {
+                    let cw = (cui.size[0] * scale).max(1.0);
+                    let ch = (cui.size[1] * scale).max(1.0);
+                    (cid, cui, cw, ch)
+                })
+            })
+            .collect();
+        let n = items.len();
+        if n == 0 {
+            return;
+        }
+        let total_gap = gap * (n.saturating_sub(1) as f32);
+        let total_main: f32 = items
+            .iter()
+            .map(|(_, _, cw, ch)| if horizontal { *cw } else { *ch })
+            .sum::<f32>()
+            + total_gap;
+        let stretch_main = ((main_inner - total_gap) / n as f32).max(1.0);
+        let mut cursor_main = match justify {
+            UiAlign::Start | UiAlign::Stretch => 0.0,
+            UiAlign::Center => ((main_inner - total_main) * 0.5).max(0.0),
+            UiAlign::End => (main_inner - total_main).max(0.0),
+        };
+
+        for (cid, cui, raw_w, raw_h) in items {
+            let (mut main_sz, mut cross_sz) = if horizontal {
+                (raw_w, raw_h)
+            } else {
+                (raw_h, raw_w)
+            };
+            if justify == UiAlign::Stretch {
+                main_sz = stretch_main;
+            }
+            let cross_off = match align {
+                UiAlign::Start => 0.0,
+                UiAlign::Center => ((cross_inner - cross_sz) * 0.5).max(0.0),
+                UiAlign::End => (cross_inner - cross_sz).max(0.0),
+                UiAlign::Stretch => {
+                    cross_sz = cross_inner;
+                    0.0
+                }
+            };
+            let rect = if horizontal {
+                [
+                    inner_x + cursor_main + cui.offset[0] * scale,
+                    inner_y + cross_off + cui.offset[1] * scale,
+                    main_sz,
+                    cross_sz,
+                ]
+            } else {
+                [
+                    inner_x + cross_off + cui.offset[0] * scale,
+                    inner_y + cursor_main + cui.offset[1] * scale,
+                    cross_sz,
+                    main_sz,
+                ]
+            };
+            out.insert(cid, (rect, scale));
+            layout_ui_children(cid, rect, scale, ui_nodes, children_map, out, depth + 1);
+            cursor_main += main_sz + gap;
+        }
+    };
+
     match &parent_ui.kind {
         UiKind::HBox {
-            spacing, padding, ..
-        } => {
-            let mut cursor_x = parent_rect[0] + padding[0] * scale;
-            let start_y = parent_rect[1] + padding[1] * scale;
-            for &(_, cid) in children {
-                if let Some((_, cui)) = ui_nodes.get(&cid) {
-                    let cw = (cui.size[0] * scale).max(1.0);
-                    let ch = (cui.size[1] * scale).max(1.0);
-                    let rect = [
-                        cursor_x + cui.offset[0] * scale,
-                        start_y + cui.offset[1] * scale,
-                        cw,
-                        ch,
-                    ];
-                    out.insert(cid, (rect, scale));
-                    layout_ui_children(cid, rect, scale, ui_nodes, children_map, out, depth + 1);
-                    cursor_x += cw + spacing * scale;
-                }
-            }
-        }
+            spacing,
+            padding,
+            align,
+            justify,
+            ..
+        } => layout_linear(true, *spacing, *padding, *align, *justify, out),
         UiKind::VBox {
-            spacing, padding, ..
-        } => {
-            let start_x = parent_rect[0] + padding[0] * scale;
-            let mut cursor_y = parent_rect[1] + padding[1] * scale;
-            for &(_, cid) in children {
-                if let Some((_, cui)) = ui_nodes.get(&cid) {
-                    let cw = (cui.size[0] * scale).max(1.0);
-                    let ch = (cui.size[1] * scale).max(1.0);
-                    let rect = [
-                        start_x + cui.offset[0] * scale,
-                        cursor_y + cui.offset[1] * scale,
-                        cw,
-                        ch,
-                    ];
-                    out.insert(cid, (rect, scale));
-                    layout_ui_children(cid, rect, scale, ui_nodes, children_map, out, depth + 1);
-                    cursor_y += ch + spacing * scale;
-                }
-            }
-        }
+            spacing,
+            padding,
+            align,
+            justify,
+            ..
+        } => layout_linear(false, *spacing, *padding, *align, *justify, out),
         UiKind::ScrollContainer {
             scroll_y,
             spacing,

@@ -1,12 +1,12 @@
-# Flopr 2D Game Tutorial
+# Flopr 2D & 3D Game Tutorial
 
 [English](TUTORIAL.md) | [Русский](TUTORIAL.ru.md)
 
-> Note: 3D tooling is currently an incomplete placeholder. Always use `Mode2D` and `Ortho2D` cameras for real games.
+Flopr supports both **2D** (`Mode2D` + `Ortho2D`) and **3D** (`Mode3D` + `Perspective3D`) game development with pure-Rust physics, built-in character/narrative controllers, procedural 2D/3D asset generation, and Rhai scripting.
 
 ## 1. Create a Project
 
-Open `flopr_editor` (`cargo run --release --bin flopr_editor`), click **New Project**, choose a template (Empty, Top-Down, or Platformer), or open the bundled [`projects/demo_sandbox`](../projects/demo_sandbox).
+Open `flopr_editor` (`cargo run --release --bin flopr_editor`), click **New Project**, choose a template (Empty, Top-Down, or Platformer), or open the bundled [`projects/demo_2d_lantern`](../projects/demo_2d_lantern) (2D pixel-art platformer) or [`projects/demo_3d_outpost`](../projects/demo_3d_outpost) (3D exploration mini-adventure).
 
 A project directory has the following structure:
 
@@ -99,13 +99,18 @@ if data != () {
 }
 ```
 
-## 7. Exporting Your Game
+## 7. 3D Scenes, Built-In Controllers & Narrative
+
+- **3D Mode**: Switch the scene to `Mode3D` (`set_view_mode("3d")`), add an active `Camera` (`mode: Perspective3D`), configure `Environment3D` (sky preset, clouds, fog, tonemapping) and optional `Terrain3D`, and spawn `.glb` models generated via `generate_model3d` (`.model3d.rhai` DSL or SDF/hard-surface specs) with `Material3D`, `Light3D`, `Collider3D`, `RigidBody3D`, and `Animator3D`. See [3D Architecture & Engineering Rules](3D_ARCHITECTURE.md).
+- **Built-In Controllers & Narrative**: Attach `PlatformerController2D`, `TopDownController2D`, or `ThirdPersonController3D` for responsive movement, coyote time, jump buffering, and animation clip switching out of the box, and wire `Interactable`, branching `Dialogue`, and `QuestTracker` for interactive world progression.
+
+## 8. Exporting Your Game
 
 Open **File -> Export Game...** in `flopr_editor`:
 - **Native Desktop**: Copies `flopr_player` and assets (enable `Pack project into single game.fpk bundle` for single-file distribution alongside the executable).
 - **Web (WASM Bundle)**: Generates `game.fpk`, `index.html`, `wasm_loader.js`, and build steps for `wasm-bindgen`.
 - **Android (APK)**: Packs `game.fpk`, generates the Gradle project, and builds a debug APK when NDK and Gradle are available. See [Android Guide](ANDROID.md).
 
-## 8. Building with an AI Assistant (MCP)
+## 9. Building with an AI Assistant (MCP)
 
 Run `flopr_mcp` as an MCP server (or let your AI client launch `flopr_mcp` over stdio) and install [`skills/flopr-engine`](../skills/flopr-engine/SKILL.md). From there, the AI agent can inspect `get_engine_api`, generate sprites, build scenes, simulate gameplay frames, inspect screenshots, and export builds autonomously.

@@ -1,4 +1,6 @@
+use crate::locale::tr;
 use crate::icon::{Icon, icon_button};
+use crate::theme::{self, draw_segmented_group, show_floating_pill, with_alpha};
 use crate::{
     ACCENT, BORDER, EditorApp, EntityDrag, GizmoAxis, GizmoDrag, SceneTool, TileBrushMode,
     ViewportTab, editor_panel, editor_tab,
@@ -96,7 +98,7 @@ impl EditorApp {
                         } else if let Some(path) = self.script_editor.active_path() {
                             ui.weak(path);
                         } else {
-                            ui.weak("No script open");
+                            ui.weak(tr("No script open"));
                         }
                     },
                 );
@@ -108,15 +110,14 @@ impl EditorApp {
                     return;
                 }
 
-                if self.viewport_tab == ViewportTab::Scene {
-                    self.draw_scene_tools(ui);
-                    if self.scene_tool == SceneTool::Tile
-                        && let Some(sel_id) = self.selected_id
-                        && let Some(ent) = self.runtime.world.get_entity_data(sel_id)
-                        && let Some(tm_preview) = ent.tilemap
-                    {
-                        self.draw_tile_palette(ui, &tm_preview);
-                    }
+                if self.viewport_tab == ViewportTab::Scene
+                    && self.scene_tool == SceneTool::Tile
+                    && let Some(sel_id) = self.selected_id
+                    && let Some(ent) = self.runtime.world.get_entity_data(sel_id)
+                    && let Some(tm_preview) = ent.tilemap
+                {
+                    self.draw_tile_brush_bar(ui);
+                    self.draw_tile_palette(ui, &tm_preview);
                 }
 
                 let size = ui.available_size().max(Vec2::splat(1.0));
@@ -126,50 +127,137 @@ impl EditorApp {
                 let response = ui.add(
                     egui::Image::new((viewport_tex_id, size)).sense(egui::Sense::click_and_drag()),
                 );
+                let p = theme::palette();
                 ui.painter().rect_stroke(
                     response.rect,
-                    2,
-                    egui::Stroke::new(1.0, BORDER),
+                    if p.is_glass() { 10 } else { 8 },
+                    egui::Stroke::new(
+                        1.0,
+                        if p.is_glass() {
+                            p.glass_rim
+                        } else {
+                            with_alpha(p.border, 120)
+                        },
+                    ),
                     egui::StrokeKind::Inside,
                 );
 
-                match self.viewport_tab {
-                    ViewportTab::Game if self.runtime.world.playing => {
-                        self.handle_game_view(ui, &response)
+                let pills_rect_id = egui::Id::unique("viewport_floating_pills_bounds");
+                let prev_pills: (egui::Rect, egui::Rect) = ui
+                    .ctx()
+                    .data(|d| d.get_temp(pills_rect_id))
+                    .unwrap_or((egui::Rect::NOTHING, egui::Rect::NOTHING));
+                let pointer_over_pill = ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|pt| prev_pills.0.contains(pt) || prev_pills.1.contains(pt));
+
+                if !pointer_over_pill && !self.add_object.open {
+                    match self.viewport_tab {
+                        ViewportTab::Game if self.runtime.world.playing => {
+                            self.handle_game_view(ui, &response)
+                        }
+                        ViewportTab::Scene => self.handle_scene_view(ui, &response),
+                        ViewportTab::Game | ViewportTab::Script => {}
                     }
-                    ViewportTab::Scene => self.handle_scene_view(ui, &response),
-                    ViewportTab::Game | ViewportTab::Script => {}
+                }
+                if self.viewport_tab == ViewportTab::Scene {
+                    let pill_rects = self.draw_floating_scene_tools(ui, response.rect);
+                    ui.ctx().data_mut(|d| d.insert_temp(pills_rect_id, pill_rects));
+                }
+                if self.ai_activity.draw_viewport_activity_pill(
+                    ui,
+                    response.rect,
+                    self.runtime.world.project_root.as_deref(),
+                ) {
+                    self.bottom_tab = crate::BottomTab::AiActivity;
+                    self.dock_open = true;
                 }
             });
     }
 
     fn draw_view_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button((Icon::Inspector.atom(), "View"), |ui| {
-            ui.checkbox(&mut self.show_grid, "Grid");
-            ui.checkbox(&mut self.show_colliders, "Colliders");
-            ui.checkbox(&mut self.show_camera_bounds, "Camera bounds");
+            ui.checkbox(&mut self.show_grid, tr("Grid"));
+            ui.checkbox(&mut self.show_colliders, tr("Colliders"));
+            ui.checkbox(&mut self.show_camera_bounds, tr("Camera bounds"));
             ui.checkbox(&mut self.show_ui, "UI overlay");
-            ui.checkbox(&mut self.use_editor_camera, "Editor camera");
+            ui.checkbox(&mut self.use_editor_camera, tr("Editor camera"));
             ui.separator();
             ui.add_enabled_ui(self.runtime.world.view_mode == ViewMode::Mode2D, |ui| {
-                ui.checkbox(&mut self.snap_enabled, "Snap to grid");
+                ui.checkbox(&mut self.snap_enabled, tr("Snap to grid"));
                 if self.snap_enabled {
                     ui.add(
                         egui::DragValue::new(&mut self.snap_size)
                             .speed(1.0)
                             .range(1.0..=256.0)
-                            .prefix("Step "),
+                            .prefix(tr("Step ")),
+                    );
+                }
+            });
+            ui.add_enabled_ui(self.runtime.world.view_mode == ViewMode::Mode3D, |ui| {
+                ui.separator();
+                ui.checkbox(&mut self.editor_3d.local_space, tr("3D Local Axes"));
+                ui.checkbox(&mut self.editor_3d.snap_enabled, tr("3D Snap"));
+                if self.editor_3d.snap_enabled {
+                    ui.add(
+                        egui::DragValue::new(&mut self.editor_3d.snap_move)
+                            .speed(0.05)
+                            .range(0.05..=10.0)
+                            .prefix("Move "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.editor_3d.snap_rotate_deg)
+                            .speed(1.0)
+                            .range(1.0..=90.0)
+                            .prefix("Rot "),
                     );
                 }
             });
         });
         ui.add_enabled_ui(!self.runtime.world.playing, |ui| {
-            ui.selectable_value(&mut self.runtime.world.view_mode, ViewMode::Mode3D, "3D");
-            ui.selectable_value(&mut self.runtime.world.view_mode, ViewMode::Mode2D, "2D");
+            draw_segmented_group(
+                ui,
+                "view_mode_seg",
+                &mut self.runtime.world.view_mode,
+                &[(ViewMode::Mode2D, "2D"), (ViewMode::Mode3D, "3D")],
+            );
         });
     }
 
-    fn draw_scene_tools(&mut self, ui: &mut egui::Ui) {
+    fn draw_tile_brush_bar(&mut self, ui: &mut egui::Ui) {
+        let mut active_tile_id = self.active_tile_id;
+        let mut tile_brush_mode = self.tile_brush_mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::DragValue::new(&mut active_tile_id).prefix("Tile #"));
+            for (mode, label, tip) in [
+                (
+                    TileBrushMode::Paint,
+                    "Brush",
+                    "Left click to paint, right click to erase",
+                ),
+                (
+                    TileBrushMode::Rect,
+                    "Rectangle",
+                    "Drag a rectangle to paint or erase",
+                ),
+                (TileBrushMode::Fill, "Fill", "Flood fill or erase a region"),
+            ] {
+                ui.selectable_value(&mut tile_brush_mode, mode, label)
+                    .on_hover_text(tip);
+            }
+        });
+        self.active_tile_id = active_tile_id;
+        self.tile_brush_mode = tile_brush_mode;
+    }
+
+    fn draw_floating_scene_tools(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport_rect: egui::Rect,
+    ) -> (egui::Rect, egui::Rect) {
+        if viewport_rect.width() < 240.0 || viewport_rect.height() < 80.0 {
+            return (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        }
         let playing = self.runtime.world.playing;
         let is_2d = self.runtime.world.view_mode == ViewMode::Mode2D;
         let use_editor_camera = self.use_editor_camera;
@@ -181,120 +269,116 @@ impl EditorApp {
             self.scene_tool = SceneTool::Move;
         }
         let mut scene_tool = self.scene_tool;
-        let mut active_tile_id = self.active_tile_id;
-        let mut tile_brush_mode = self.tile_brush_mode;
-        egui::Sides::new().show(
-            ui,
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (tool, icon, label, enabled) in [
-                    (
-                        SceneTool::Select,
-                        Icon::Cursor,
-                        "Select · Q",
-                        !playing && is_2d,
-                    ),
-                    (SceneTool::Move, Icon::Move, "Move · W", !playing),
-                    (
-                        SceneTool::Rotate,
-                        Icon::Rotate,
-                        "Rotate · E",
-                        !playing && is_2d,
-                    ),
-                    (
-                        SceneTool::Scale,
-                        Icon::Scale,
-                        "Scale · R",
-                        !playing && is_2d,
-                    ),
-                    (
-                        SceneTool::Pan,
-                        Icon::Hand,
-                        "Pan camera · H",
-                        use_editor_camera,
-                    ),
-                ] {
-                    if icon_button(ui, icon, label, enabled, scene_tool == tool).clicked() {
-                        scene_tool = tool;
-                    }
-                }
-                if has_tilemap
-                    && icon_button(
-                        ui,
-                        Icon::Tile,
-                        "Paint tiles · T",
-                        !playing && is_2d,
-                        scene_tool == SceneTool::Tile,
-                    )
-                    .clicked()
-                {
-                    scene_tool = SceneTool::Tile;
-                }
-            },
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.add_enabled_ui(use_editor_camera, |ui| {
-                    let entity = self
-                        .selected_id
-                        .and_then(|id| self.runtime.world.get_entity_data(id));
-                    if icon_button(ui, Icon::Frame, "Frame selection", entity.is_some(), false)
-                        .clicked()
-                        && let Some(entity) = entity
-                    {
-                        let [x, y, z] = entity.transform.position;
-                        self.cam_2d_center = [x, y];
-                        self.cam_3d_target = [x, y, z];
-                    }
-                    if icon_button(ui, Icon::Plus, "Zoom in", true, false).clicked() {
-                        self.zoom_view(1.25);
-                    }
-                    let zoom = match self.runtime.world.view_mode {
-                        ViewMode::Mode2D => self.cam_2d_zoom,
-                        ViewMode::Mode3D => 10.0 / self.cam_3d_distance,
-                    };
-                    if ui
-                        .button(format!("{:.0}%", zoom * 100.0))
-                        .on_hover_text("Reset zoom")
-                        .clicked()
-                    {
-                        match self.runtime.world.view_mode {
-                            ViewMode::Mode2D => self.cam_2d_zoom = 1.0,
-                            ViewMode::Mode3D => self.cam_3d_distance = 10.0,
+        let glass_source = Some(crate::glass::Source::viewport(viewport_rect));
+
+        let left_pos = viewport_rect.center_bottom() + egui::vec2(0.0, -10.0);
+        let left_rect = egui::Area::new(egui::Id::unique("viewport_tools_pill"))
+            .fixed_pos(left_pos)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .order(egui::Order::Middle)
+            .show(ui.ctx(), |ui| {
+                let frame_resp = show_floating_pill(ui, glass_source, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for (tool, icon, label, enabled) in [
+                            (SceneTool::Select, Icon::Cursor, "Select · Q", !playing),
+                            (SceneTool::Move, Icon::Move, "Move · W", !playing),
+                            (SceneTool::Rotate, Icon::Rotate, "Rotate · E", !playing),
+                            (SceneTool::Scale, Icon::Scale, "Scale · R", !playing),
+                            (
+                                SceneTool::Pan,
+                                Icon::Hand,
+                                "Pan camera · H",
+                                use_editor_camera,
+                            ),
+                        ] {
+                            if icon_button(ui, icon, label, enabled, scene_tool == tool).clicked() {
+                                scene_tool = tool;
+                            }
                         }
-                    }
-                    if icon_button(ui, Icon::Minus, "Zoom out", true, false).clicked() {
-                        self.zoom_view(0.8);
-                    }
+                        if has_tilemap
+                            && icon_button(
+                                ui,
+                                Icon::Tile,
+                                "Paint tiles · T",
+                                !playing && is_2d,
+                                scene_tool == SceneTool::Tile,
+                            )
+                            .clicked()
+                        {
+                            scene_tool = SceneTool::Tile;
+                        }
+                    });
                 });
-            },
-        );
-        if scene_tool == SceneTool::Tile {
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::DragValue::new(&mut active_tile_id).prefix("Tile #"));
-                for (mode, label, tip) in [
-                    (
-                        TileBrushMode::Paint,
-                        "Brush",
-                        "Left click to paint, right click to erase",
-                    ),
-                    (
-                        TileBrushMode::Rect,
-                        "Rectangle",
-                        "Drag a rectangle to paint or erase",
-                    ),
-                    (TileBrushMode::Fill, "Fill", "Flood fill or erase a region"),
-                ] {
-                    ui.selectable_value(&mut tile_brush_mode, mode, label)
-                        .on_hover_text(tip);
-                }
-            });
+                frame_resp.response.rect
+            })
+            .inner;
+
+        let mut right_rect = egui::Rect::NOTHING;
+        if viewport_rect.width() >= 380.0 {
+            let right_pos = viewport_rect.right_top() + egui::vec2(-10.0, 10.0);
+            right_rect = egui::Area::new(egui::Id::unique("viewport_zoom_pill"))
+                .fixed_pos(right_pos)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .order(egui::Order::Middle)
+                .show(ui.ctx(), |ui| {
+                    let frame_resp = show_floating_pill(ui, glass_source, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.add_enabled_ui(use_editor_camera, |ui| {
+                                let entity = self
+                                    .selected_id
+                                    .and_then(|id| self.runtime.world.get_entity_data(id));
+                                if icon_button(
+                                    ui,
+                                    Icon::Frame,
+                                    "Frame selection",
+                                    entity.is_some(),
+                                    false,
+                                )
+                                .clicked()
+                                    && let Some(entity) = entity
+                                {
+                                    let [x, y, z] = entity.transform.position;
+                                    self.cam_2d_center = [x, y];
+                                    self.cam_3d_target = [x, y, z];
+                                }
+                                if icon_button(ui, Icon::Minus, "Zoom out", true, false).clicked() {
+                                    self.zoom_view(0.8);
+                                }
+                                let zoom = match self.runtime.world.view_mode {
+                                    ViewMode::Mode2D => self.cam_2d_zoom,
+                                    ViewMode::Mode3D => 10.0 / self.cam_3d_distance,
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(format!("{:.0}%", zoom * 100.0))
+                                            .frame(false),
+                                    )
+                                    .on_hover_text(tr("Reset zoom"))
+                                    .clicked()
+                                {
+                                    match self.runtime.world.view_mode {
+                                        ViewMode::Mode2D => self.cam_2d_zoom = 1.0,
+                                        ViewMode::Mode3D => self.cam_3d_distance = 10.0,
+                                    }
+                                }
+                                if icon_button(ui, Icon::Plus, "Zoom in", true, false).clicked() {
+                                    self.zoom_view(1.25);
+                                }
+                            });
+                        });
+                    });
+                    frame_resp.response.rect
+                })
+                .inner;
         }
+
         self.scene_tool = scene_tool;
-        self.active_tile_id = active_tile_id;
-        self.tile_brush_mode = tile_brush_mode;
+        (left_rect, right_rect)
     }
 
-    fn zoom_view(&mut self, factor: f32) {
+    pub(crate) fn zoom_view(&mut self, factor: f32) {
         match self.runtime.world.view_mode {
             ViewMode::Mode2D => self.cam_2d_zoom = (self.cam_2d_zoom * factor).clamp(0.1, 8.0),
             ViewMode::Mode3D => {
@@ -306,6 +390,11 @@ impl EditorApp {
     fn handle_game_view(&mut self, ui: &egui::Ui, response: &egui::Response) {
         if response.clicked() {
             response.surrender_focus();
+            ui.ctx().memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
         }
         let rect = response.rect;
         if let Some(pos) = ui
@@ -340,6 +429,10 @@ impl EditorApp {
     }
 
     fn handle_scene_view(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        if self.runtime.world.view_mode == ViewMode::Mode3D {
+            self.handle_scene_view_3d(ui, response);
+            return;
+        }
         let primary = egui::PointerButton::Primary;
         let secondary = egui::PointerButton::Secondary;
         let middle = egui::PointerButton::Middle;

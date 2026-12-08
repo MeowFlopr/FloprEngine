@@ -1,7 +1,14 @@
+use crate::scene3d::{
+    Animator3D, Billboard3D, Environment3D, Light3D, Material3D, ParticleEmitter3D,
+};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Scene/project schemas serialized via RON.
+///
+/// INVARIANT: Every newly added field on persisted structs/enums must use `#[serde(default ...)]`
+/// so older `.ron` scenes and prefabs continue to deserialize without breaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ViewMode {
     #[default]
@@ -37,6 +44,10 @@ impl ScriptValue {
 
 pub fn default_gravity() -> [f32; 2] {
     [0.0, -920.0]
+}
+
+pub fn default_gravity_3d() -> [f32; 3] {
+    [0.0, -9.81, 0.0]
 }
 
 pub fn default_input_map() -> BTreeMap<String, Vec<String>> {
@@ -331,6 +342,8 @@ pub struct ProjectConfig {
     pub fixed_dt: f32,
     #[serde(default = "default_gravity")]
     pub gravity: [f32; 2],
+    #[serde(default = "default_gravity_3d")]
+    pub gravity_3d: [f32; 3],
     #[serde(default = "default_input_map")]
     pub input_map: BTreeMap<String, Vec<String>>,
     #[serde(default = "default_window_size")]
@@ -357,6 +370,7 @@ impl Default for ProjectConfig {
             default_view: ViewMode::Mode2D,
             fixed_dt: 1.0 / 60.0,
             gravity: default_gravity(),
+            gravity_3d: default_gravity_3d(),
             input_map: default_input_map(),
             window_size: default_window_size(),
             fullscreen: false,
@@ -383,6 +397,7 @@ pub struct EntityMeta {
     pub prefab_source: Option<String>,
 }
 
+/// Local TRS transform; rotations are Euler XYZ in degrees (`glam::EulerRot::XYZ`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
     pub position: [f32; 3],
@@ -433,6 +448,7 @@ pub enum BlendMode2D {
     Additive,
 }
 
+/// 2D sprite component (`color` is sRGB `[0.0..1.0]`; `pivot` `[0..1]` is shared across render and 2D picking).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sprite2D {
     pub size: [f32; 2],
@@ -553,6 +569,8 @@ pub struct ParticleEmitter2D {
     pub pixel_art: bool,
     #[serde(default)]
     pub local_space: bool,
+    #[serde(default)]
+    pub auto_despawn: bool,
     #[serde(skip)]
     pub spawn_accum: f32,
     #[serde(skip)]
@@ -582,6 +600,7 @@ impl Default for ParticleEmitter2D {
             texture: None,
             pixel_art: true,
             local_space: false,
+            auto_despawn: false,
             spawn_accum: 0.0,
             burst_queue: 0,
             particles: Vec::new(),
@@ -654,13 +673,27 @@ impl EasingKind {
 pub enum TweenProperty {
     PosX,
     PosY,
+    PosZ,
+    RotX,
+    RotY,
     RotZ,
     ScaleX,
     ScaleY,
+    ScaleZ,
     Alpha,
     ColorR,
     ColorG,
     ColorB,
+    UiOffsetX,
+    UiOffsetY,
+    UiWidth,
+    UiHeight,
+    UiScale,
+    CameraFov,
+    CameraTargetX,
+    CameraTargetY,
+    CameraTargetZ,
+    LightIntensity,
 }
 
 impl TweenProperty {
@@ -668,13 +701,27 @@ impl TweenProperty {
         match s.trim().to_ascii_lowercase().as_str() {
             "x" | "pos_x" | "position_x" => Some(Self::PosX),
             "y" | "pos_y" | "position_y" => Some(Self::PosY),
+            "z" | "pos_z" | "position_z" => Some(Self::PosZ),
+            "rot_x" | "rotation_x" => Some(Self::RotX),
+            "rot_y" | "rotation_y" => Some(Self::RotY),
             "rot" | "rot_z" | "rotation" | "rotation_z" => Some(Self::RotZ),
             "scale_x" | "sx" => Some(Self::ScaleX),
             "scale_y" | "sy" => Some(Self::ScaleY),
+            "scale_z" | "sz" => Some(Self::ScaleZ),
             "alpha" | "a" => Some(Self::Alpha),
             "r" | "color_r" => Some(Self::ColorR),
             "g" | "color_g" => Some(Self::ColorG),
             "b" | "color_b" => Some(Self::ColorB),
+            "offset_x" | "ui_x" | "ui_offset_x" => Some(Self::UiOffsetX),
+            "offset_y" | "ui_y" | "ui_offset_y" => Some(Self::UiOffsetY),
+            "width" | "size_x" | "ui_w" | "ui_width" => Some(Self::UiWidth),
+            "height" | "size_y" | "ui_h" | "ui_height" => Some(Self::UiHeight),
+            "ui_scale" => Some(Self::UiScale),
+            "fov" | "camera_fov" => Some(Self::CameraFov),
+            "target_x" | "camera_target_x" => Some(Self::CameraTargetX),
+            "target_y" | "camera_target_y" => Some(Self::CameraTargetY),
+            "target_z" | "camera_target_z" => Some(Self::CameraTargetZ),
+            "light_intensity" | "intensity" => Some(Self::LightIntensity),
             _ => None,
         }
     }
@@ -947,6 +994,27 @@ pub enum UiTextAlign {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+impl UiAlign {
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "start" | "left" | "top" => Some(Self::Start),
+            "center" | "middle" => Some(Self::Center),
+            "end" | "right" | "bottom" => Some(Self::End),
+            "stretch" | "fill" => Some(Self::Stretch),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum UiKind {
     Panel {
@@ -965,6 +1033,10 @@ pub enum UiKind {
         shadow_color: Option<[f32; 4]>,
         #[serde(default)]
         shadow_offset: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gradient_bottom_color: Option<[f32; 4]>,
+        #[serde(default)]
+        chamfer: f32,
     },
     Label {
         text: String,
@@ -982,6 +1054,10 @@ pub enum UiKind {
         shadow_color: Option<[f32; 4]>,
         #[serde(default)]
         shadow_offset: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline_color: Option<[f32; 4]>,
+        #[serde(default)]
+        outline_width: f32,
     },
     ProgressBar {
         value: f32,
@@ -1032,6 +1108,10 @@ pub enum UiKind {
         padding: [f32; 4],
         #[serde(default)]
         bg_color: [f32; 4],
+        #[serde(default)]
+        align: UiAlign,
+        #[serde(default)]
+        justify: UiAlign,
     },
     VBox {
         #[serde(default)]
@@ -1040,6 +1120,10 @@ pub enum UiKind {
         padding: [f32; 4],
         #[serde(default)]
         bg_color: [f32; 4],
+        #[serde(default)]
+        align: UiAlign,
+        #[serde(default)]
+        justify: UiAlign,
     },
     Margin {
         #[serde(default)]
@@ -1231,6 +1315,8 @@ pub struct UiElement {
     pub show_focus_ring: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_color: Option<[f32; 4]>,
+    #[serde(default = "default_one")]
+    pub ui_scale: f32,
 }
 
 impl Default for UiElement {
@@ -1249,11 +1335,14 @@ impl Default for UiElement {
                 visible_chars: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 0,
             visible: true,
             show_focus_ring: true,
             focus_color: None,
+            ui_scale: 1.0,
         }
     }
 }
@@ -1295,11 +1384,15 @@ impl UiElement {
             UiKind::Label {
                 color,
                 shadow_color,
+                outline_color,
                 ..
             } => {
                 color[3] = a;
                 if let Some(sc) = shadow_color {
                     sc[3] = a;
+                }
+                if let Some(oc) = outline_color {
+                    oc[3] = a;
                 }
             }
             UiKind::Image { color, .. } => {
@@ -1393,6 +1486,56 @@ impl UiElement {
             }
             UiKind::Toggle { check_color, .. } => {
                 *check_color = c;
+            }
+        }
+    }
+
+    pub fn color_rgba(&self) -> [f32; 4] {
+        match &self.kind {
+            UiKind::Panel { color, .. }
+            | UiKind::Label { color, .. }
+            | UiKind::Image { color, .. }
+            | UiKind::Button { color, .. } => *color,
+            UiKind::ProgressBar { fill_color, .. } => *fill_color,
+            UiKind::HBox { bg_color, .. }
+            | UiKind::VBox { bg_color, .. }
+            | UiKind::Margin { bg_color, .. }
+            | UiKind::ScrollContainer { bg_color, .. }
+            | UiKind::GridContainer { bg_color, .. }
+            | UiKind::TextInput { bg_color, .. } => *bg_color,
+            UiKind::Slider { fill_color, .. } => *fill_color,
+            UiKind::Toggle { check_color, .. } => *check_color,
+        }
+    }
+
+    pub fn set_color_channel(&mut self, idx: usize, val: f32) {
+        if idx >= 4 {
+            return;
+        }
+        let v = val.clamp(0.0, 1.0);
+        match &mut self.kind {
+            UiKind::Panel { color, .. }
+            | UiKind::Label { color, .. }
+            | UiKind::Image { color, .. }
+            | UiKind::Button { color, .. } => {
+                color[idx] = v;
+            }
+            UiKind::ProgressBar { fill_color, .. } => {
+                fill_color[idx] = v;
+            }
+            UiKind::HBox { bg_color, .. }
+            | UiKind::VBox { bg_color, .. }
+            | UiKind::Margin { bg_color, .. }
+            | UiKind::ScrollContainer { bg_color, .. }
+            | UiKind::GridContainer { bg_color, .. }
+            | UiKind::TextInput { bg_color, .. } => {
+                bg_color[idx] = v;
+            }
+            UiKind::Slider { fill_color, .. } => {
+                fill_color[idx] = v;
+            }
+            UiKind::Toggle { check_color, .. } => {
+                check_color[idx] = v;
             }
         }
     }
@@ -1501,6 +1644,18 @@ pub enum AudioCommand {
         max_distance: f32,
     },
     SetListenerPos([f32; 2]),
+    PlaySfxSpatial3D {
+        path: String,
+        volume: f32,
+        pitch: f32,
+        pos: [f32; 3],
+        max_distance: f32,
+    },
+    SetListener3D {
+        pos: [f32; 3],
+        forward: [f32; 3],
+        up: [f32; 3],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1643,6 +1798,12 @@ pub enum MeshKind {
     Cube,
     Plane,
     Pyramid,
+    Sphere,
+    Capsule,
+    Cylinder,
+    Cone,
+    Torus,
+    Asset,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1650,6 +1811,14 @@ pub struct Mesh3D {
     pub kind: MeshKind,
     pub color: [f32; 4],
     pub unlit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_path: Option<String>,
+    #[serde(default)]
+    pub submesh: u32,
+    #[serde(default = "default_true")]
+    pub cast_shadows: bool,
+    #[serde(default = "default_true")]
+    pub receive_shadows: bool,
 }
 
 impl Default for Mesh3D {
@@ -1658,6 +1827,10 @@ impl Default for Mesh3D {
             kind: MeshKind::Cube,
             color: [0.95, 0.55, 0.25, 1.0],
             unlit: false,
+            asset_path: None,
+            submesh: 0,
+            cast_shadows: true,
+            receive_shadows: true,
         }
     }
 }
@@ -1686,6 +1859,8 @@ pub struct Collider2D {
     pub offset: [f32; 2],
     pub is_static: bool,
     #[serde(default)]
+    pub is_kinematic: bool,
+    #[serde(default)]
     pub is_trigger: bool,
     #[serde(default)]
     pub is_one_way: bool,
@@ -1705,6 +1880,7 @@ impl Default for Collider2D {
             half_extents: [32.0, 32.0],
             offset: [0.0, 0.0],
             is_static: false,
+            is_kinematic: false,
             is_trigger: false,
             is_one_way: false,
             ccd: false,
@@ -1764,6 +1940,15 @@ pub enum CameraAspectMode {
     Cover,
 }
 
+fn default_cam_near() -> f32 {
+    0.1
+}
+
+fn default_cam_far() -> f32 {
+    500.0
+}
+
+/// Active scene camera (`clear_color` is sRGB `[0.0..1.0]`; `aspect_mode` and virtual bounds govern viewport & UI rect).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
     pub mode: CameraMode,
@@ -1783,6 +1968,12 @@ pub struct Camera {
     pub virtual_width: Option<f32>,
     #[serde(default)]
     pub aspect_mode: CameraAspectMode,
+    #[serde(default = "default_cam_near")]
+    pub near: f32,
+    #[serde(default = "default_cam_far")]
+    pub far: f32,
+    #[serde(default)]
+    pub use_transform_rotation: bool,
 }
 
 impl Default for Camera {
@@ -1798,8 +1989,15 @@ impl Default for Camera {
             virtual_height: None,
             virtual_width: None,
             aspect_mode: CameraAspectMode::default(),
+            near: default_cam_near(),
+            far: default_cam_far(),
+            use_transform_rotation: false,
         }
     }
+}
+
+fn default_cone_softness() -> f32 {
+    0.25
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1811,6 +2009,12 @@ pub struct PointLight2D {
     pub radius: f32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub cone_angle_deg: f32,
+    #[serde(default)]
+    pub direction_deg: f32,
+    #[serde(default = "default_cone_softness")]
+    pub cone_softness: f32,
 }
 
 impl Default for PointLight2D {
@@ -1820,6 +2024,9 @@ impl Default for PointLight2D {
             intensity: 1.0,
             radius: default_light_radius(),
             enabled: true,
+            cone_angle_deg: 0.0,
+            direction_deg: 0.0,
+            cone_softness: default_cone_softness(),
         }
     }
 }
@@ -1882,10 +2089,40 @@ pub struct EntityData {
     #[serde(default)]
     pub ui: Option<UiElement>,
     pub mesh: Option<Mesh3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain3d: Option<crate::scene3d::Terrain3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material3d: Option<Material3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light3d: Option<Light3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billboard3d: Option<Billboard3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub particles3d: Option<ParticleEmitter3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animator3d: Option<Animator3D>,
     pub velocity: Option<Velocity>,
     pub collider2d: Option<Collider2D>,
     #[serde(default)]
     pub rigidbody2d: Option<RigidBody2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider3d: Option<flopr_physics3d::Collider3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigidbody3d: Option<flopr_physics3d::RigidBody3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character3d: Option<flopr_physics3d::CharacterController3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platformer2d: Option<crate::controllers::PlatformerController2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topdown2d: Option<crate::controllers::TopDownController2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub third_person3d: Option<crate::controllers::ThirdPersonController3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactable: Option<crate::narrative::Interactable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialogue: Option<crate::narrative::Dialogue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quest_tracker: Option<crate::narrative::QuestTracker>,
     pub camera: Option<Camera>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light2d: Option<PointLight2D>,
@@ -1912,9 +2149,24 @@ impl EntityData {
             particles: None,
             ui: None,
             mesh: None,
+            terrain3d: None,
+            material3d: None,
+            light3d: None,
+            billboard3d: None,
+            particles3d: None,
+            animator3d: None,
             velocity: None,
             collider2d: None,
             rigidbody2d: None,
+            collider3d: None,
+            rigidbody3d: None,
+            character3d: None,
+            platformer2d: None,
+            topdown2d: None,
+            third_person3d: None,
+            interactable: None,
+            dialogue: None,
+            quest_tracker: None,
             camera: None,
             light2d: None,
             script: None,
@@ -1951,6 +2203,8 @@ pub struct SceneData {
     pub light2d_ambient: Option<[f32; 4]>,
     #[serde(default)]
     pub post_process: PostProcessSettings,
+    #[serde(default)]
+    pub env3d: Environment3D,
     pub entities: Vec<EntityData>,
 }
 
@@ -1963,7 +2217,35 @@ impl Default for SceneData {
             light_dir: [-0.4, -0.8, -0.5],
             light2d_ambient: None,
             post_process: PostProcessSettings::default(),
+            env3d: Environment3D::default(),
             entities: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneTransitionPhase {
+    FadeOut,
+    FadeIn,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneTransitionState {
+    pub target_scene: String,
+    pub phase: SceneTransitionPhase,
+    pub elapsed: f32,
+    pub half_duration: f32,
+    pub color: [f32; 4],
+}
+
+impl SceneTransitionState {
+    pub fn alpha(&self) -> f32 {
+        let half = self.half_duration.max(0.001);
+        let t = (self.elapsed / half).clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        match self.phase {
+            SceneTransitionPhase::FadeOut => smooth,
+            SceneTransitionPhase::FadeIn => 1.0 - smooth,
         }
     }
 }

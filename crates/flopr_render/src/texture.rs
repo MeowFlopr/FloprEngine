@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 struct CachedGpuTexture {
     view: wgpu::TextureView,
+    size: [u32; 2],
     modified: Option<SystemTime>,
     last_checked: Instant,
 }
@@ -21,6 +22,7 @@ pub struct TextureCache {
     font_bind_group: wgpu::BindGroup,
     brand_logo_bind_group: Option<wgpu::BindGroup>,
     gpu_textures: HashMap<PathBuf, CachedGpuTexture>,
+    dimensions_cache: HashMap<PathBuf, ([u32; 2], Option<SystemTime>, Instant)>,
     bind_groups: HashMap<(PathBuf, bool, bool), wgpu::BindGroup>,
 }
 
@@ -121,6 +123,7 @@ impl TextureCache {
             font_bind_group,
             brand_logo_bind_group: None,
             gpu_textures: HashMap::new(),
+            dimensions_cache: HashMap::new(),
             bind_groups: HashMap::new(),
         }
     }
@@ -249,7 +252,69 @@ impl TextureCache {
 
     pub fn clear_dynamic(&mut self) {
         self.gpu_textures.clear();
+        self.dimensions_cache.clear();
         self.bind_groups.clear();
+    }
+
+    pub fn texture_dimensions(
+        &mut self,
+        project_root: Option<&Path>,
+        pack: Option<&AssetPack>,
+        rel_path: &str,
+    ) -> Option<[u32; 2]> {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(p) = pack
+            && let Some(bytes) = p.read_bytes(trimmed)
+        {
+            let key = PathBuf::from(trimmed);
+            if let Some(cached) = self.gpu_textures.get(&key) {
+                return Some(cached.size);
+            }
+            if let Some(&(size, _, _)) = self.dimensions_cache.get(&key) {
+                return Some(size);
+            }
+            let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()?;
+            let size = [w.max(1), h.max(1)];
+            self.dimensions_cache
+                .insert(key, (size, None, Instant::now()));
+            return Some(size);
+        }
+
+        let full = resolve_texture_path(project_root, trimmed);
+        let now = Instant::now();
+        if let Some(cached) = self.gpu_textures.get_mut(&full) {
+            if now.duration_since(cached.last_checked) < Duration::from_millis(500) {
+                return Some(cached.size);
+            }
+            let modified = fs::metadata(&full).and_then(|m| m.modified()).ok();
+            if cached.modified == modified {
+                cached.last_checked = now;
+                return Some(cached.size);
+            }
+        }
+        if let Some(cached) = self.dimensions_cache.get_mut(&full) {
+            if now.duration_since(cached.2) < Duration::from_millis(500) {
+                return Some(cached.0);
+            }
+            let modified = fs::metadata(&full).and_then(|m| m.modified()).ok();
+            if cached.1 == modified {
+                cached.2 = now;
+                return Some(cached.0);
+            }
+        }
+
+        let modified = fs::metadata(&full).and_then(|m| m.modified()).ok();
+        let (w, h) = image::image_dimensions(&full).ok()?;
+        let size = [w.max(1), h.max(1)];
+        self.dimensions_cache.insert(full, (size, modified, now));
+        Some(size)
     }
 
     pub fn ensure_loaded_ex(
@@ -301,6 +366,7 @@ impl TextureCache {
                     tex_key.clone(),
                     CachedGpuTexture {
                         view,
+                        size: [w.max(1), h.max(1)],
                         modified: None,
                         last_checked: Instant::now(),
                     },
@@ -377,13 +443,16 @@ impl TextureCache {
             trimmed,
         );
         self.gpu_textures.insert(
-            full,
+            full.clone(),
             CachedGpuTexture {
                 view,
+                size: [w.max(1), h.max(1)],
                 modified,
                 last_checked: now,
             },
         );
+        self.dimensions_cache
+            .insert(full, ([w.max(1), h.max(1)], modified, now));
         self.bind_groups.insert(bg_key, bind_group);
     }
 
@@ -425,6 +494,8 @@ impl TextureCache {
         let rel_buf = PathBuf::from(trimmed);
         self.gpu_textures.remove(&full);
         self.gpu_textures.remove(&rel_buf);
+        self.dimensions_cache.remove(&full);
+        self.dimensions_cache.remove(&rel_buf);
         for pixel_art in [false, true] {
             for repeat in [false, true] {
                 self.bind_groups.remove(&(full.clone(), pixel_art, repeat));

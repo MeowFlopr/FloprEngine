@@ -1,12 +1,12 @@
-# Туториал по созданию 2D-игр в Flopr
+# Туториал по созданию 2D и 3D-игр в Flopr
 
 [English](TUTORIAL.md) | [Русский](TUTORIAL.ru.md)
 
-> Примечание: 3D-часть движка сейчас является недоделанной заглушкой. Для реальных игр используйте `Mode2D` и камеру `Ortho2D`.
+Flopr поддерживает разработку как **2D-игр** (`Mode2D` + `Ortho2D`), так и **3D-игр** (`Mode3D` + `Perspective3D`) с собственной 2D/3D-физикой на Rust, встроенными контроллерами персонажей и нарратива, процедурной генерацией 2D/3D-ассетов и скриптингом на Rhai.
 
 ## 1. Создание проекта
 
-Запустите редактор (`cargo run --release --bin flopr_editor`), нажмите **New Project**, выберите шаблон (Empty, Top-Down или Platformer) либо откройте готовый пример [`projects/demo_sandbox`](../projects/demo_sandbox).
+Запустите редактор (`cargo run --release --bin flopr_editor`), нажмите **New Project**, выберите шаблон (Empty, Top-Down или Platformer) либо откройте готовые примеры [`projects/demo_2d_lantern`](../projects/demo_2d_lantern) (2D-платформер в пиксель-арте) и [`projects/demo_3d_outpost`](../projects/demo_3d_outpost) (3D-мини-приключение).
 
 Структура проекта:
 
@@ -99,13 +99,18 @@ if data != () {
 }
 ```
 
-## 7. Экспорт игры
+## 7. 3D-сцены, встроенные контроллеры и нарратив
+
+- **Режим 3D**: переключите сцену в `Mode3D` (`set_view_mode("3d")`), добавьте активную камеру `Camera` (`mode: Perspective3D`), настройте `Environment3D` (пресет неба, облака, туман, тонмаппинг) и при необходимости `Terrain3D`, а модели `.glb` сгенерируйте через `generate_model3d` (`.model3d.rhai` DSL или SDF/hard-surface спецификации) с `Material3D`, `Light3D`, `Collider3D`, `RigidBody3D` и `Animator3D`. Подробнее в [архитектуре 3D-подсистемы](3D_ARCHITECTURE.md).
+- **Встроенные контроллеры и нарратив**: используйте `PlatformerController2D`, `TopDownController2D` или `ThirdPersonController3D` для готового управления с coyote time, jump buffer и переключением анимаций, а также `Interactable`, ветвящиеся диалоги `Dialogue` и `QuestTracker`.
+
+## 8. Экспорт игры
 
 В редакторе откройте **File -> Export Game...**:
 - **Native Desktop**: копирует `flopr_player` и ресурсы (с галочкой `Pack project into single game.fpk bundle` вся игра упаковывается в один архив `game.fpk`).
 - **Web (WASM Bundle)**: создаёт `game.fpk`, `index.html`, `wasm_loader.js` и инструкцию для сборки через `wasm-bindgen`.
 - **Android (APK)**: пакует `game.fpk`, генерирует готовый Gradle-проект и при наличии NDK и Gradle сразу собирает `app-debug.apk`. Подробнее в [гайде по Android](ANDROID.ru.md).
 
-## 8. Работа через AI-агента (MCP)
+## 9. Работа через AI-агента (MCP)
 
 Запустите `flopr_mcp` как MCP-сервер по stdio и подключите скилл [`skills/flopr-engine`](../skills/flopr-engine/SKILL.md). Агент сможет вызывать `get_engine_api`, рисовать спрайты, собирать сцены, тестировать управление и физику по скриншотам и экспортировать готовые билды.

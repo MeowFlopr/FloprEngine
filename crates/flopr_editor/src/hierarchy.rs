@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::icon::{Icon, describe_icon_button};
 use crate::{ACCENT, EditorApp, MUTED, TEXT, ViewportTab, editor_panel, heading};
 use egui::{Color32, RichText};
@@ -22,19 +23,18 @@ pub(crate) enum HierarchySortMode {
 impl EditorApp {
     pub(crate) fn draw_hierarchy(&mut self, ui: &mut egui::Ui) {
         let max_width = (ui.available_width() * 0.26).max(152.0);
-        egui::Panel::left("hierarchy")
+        let panel = egui::Panel::left("hierarchy")
             .show_separator_line(false)
             .default_size(232.0)
-            .size_range(152.0..=max_width)
-            .frame(editor_panel())
-            .show(ui, |ui| {
+            .size_range(152.0..=max_width);
+        crate::theme::show_dock_panel(panel, editor_panel(), ui, |ui| {
                 let header_rect = ui
                     .scope(|ui| {
                         egui::Sides::new().show(
                             ui,
                             |ui| {
                                 Icon::Hierarchy.show(ui, MUTED);
-                                ui.label(heading("Hierarchy", 15.0));
+                                ui.label(heading(tr("Hierarchy"), 15.0));
                             },
                             |ui| {
                                 ui.horizontal(|ui| {
@@ -153,7 +153,7 @@ impl EditorApp {
                     Icon::Search.show(ui, MUTED);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.hierarchy_filter)
-                            .hint_text("Filter entities…")
+                            .hint_text(tr("Filter entities…"))
                             .desired_width(ui.available_width()),
                     );
                 });
@@ -502,7 +502,7 @@ impl EditorApp {
         if !playing {
             response.context_menu(|ui| {
                 ui.label(RichText::new(format!("Entity #{}", ent.id)).color(MUTED));
-                if ui.button("Add Child").clicked() {
+                if ui.button(tr("Add Child")).clicked() {
                     self.push_undo();
                     let mut child = EntityData::new_empty(0, format!("{}_child", ent.name));
                     child.parent = Some(ent.id);
@@ -511,19 +511,19 @@ impl EditorApp {
                     self.select_single(Some(cid));
                     ui.close();
                 }
-                if ent.parent.is_some() && ui.button("Unparent").clicked() {
+                if ent.parent.is_some() && ui.button(tr("Unparent")).clicked() {
                     self.push_undo();
                     let _ = self.runtime.world.set_parent(ent.id, None);
                     ui.close();
                 }
-                if ui.button("Duplicate").clicked() {
+                if ui.button(tr("Duplicate")).clicked() {
                     if !self.is_selected(ent.id) {
                         self.select_single(Some(ent.id));
                     }
                     self.duplicate_selected();
                     ui.close();
                 }
-                if ui.button("Delete").clicked() {
+                if ui.button(tr("Delete")).clicked() {
                     if self.is_selected(ent.id) && self.selected_ids.len() > 1 {
                         self.delete_selected();
                     } else {
@@ -537,289 +537,280 @@ impl EditorApp {
     }
 
     fn draw_add_object(&mut self, ui: &mut egui::Ui) {
-        ui.add_enabled_ui(!self.runtime.world.playing, |ui| {
-            let menu = ui
-                .menu_button(Icon::Plus.atom(), |ui| {
-                    ui.strong("Add Object");
-                    for name in [
-                        "Folder / Group",
-                        "Empty",
-                        "Sprite",
-                        "Particles",
-                        "TileMap",
-                        "Camera",
-                        "UI Label",
-                        "UI Bar",
-                        "UI Button",
-                        "UI HBox",
-                        "UI VBox",
-                        "UI Margin",
-                        "UI Scroll",
-                        "UI Grid",
-                        "UI Slider",
-                        "UI Toggle",
-                        "UI TextInput",
-                        "Cube",
-                        "Plane",
-                    ] {
-                        let button = if name == "Folder / Group" {
-                            egui::Button::new((Icon::Folder.atom(), name))
-                        } else {
-                            egui::Button::new(name)
-                        };
-                        if ui.add(button).clicked() {
-                            let initial_name = if name == "Folder / Group" {
-                                String::from("Group")
-                            } else {
-                                name.replace(' ', "")
-                            };
-                            let mut ent = EntityData::new_empty(0, initial_name);
-                            match name {
-                                "Folder / Group" => {
-                                    ent.tag = String::from("group");
-                                }
-                                "Sprite" => ent.sprite = Some(Sprite2D::default()),
-                                "Particles" => ent.particles = Some(ParticleEmitter2D::default()),
-                                "TileMap" => {
-                                    let mut tm = TileMap2D::default();
-                                    tm.tiles.insert((0, 0), 0);
-                                    ent.tilemap = Some(tm);
-                                }
-                                "Camera" => {
-                                    ent.camera = Some(Camera {
-                                        active: self.runtime.world.active_camera().is_none(),
-                                        ..Camera::default()
-                                    });
-                                }
-                                "UI Label" => {
-                                    ent.ui = Some(UiElement {
-                                        kind: UiKind::Label {
-                                            text: String::from("Label"),
-                                            font_size: 16.0,
-                                            color: [1.0, 1.0, 1.0, 1.0],
-                                            font: None,
-                                            align: UiTextAlign::Left,
-                                            wrap: false,
-                                            visible_chars: None,
-                                            shadow_color: None,
-                                            shadow_offset: [0.0, 0.0],
-                                        },
-                                        ..UiElement::default()
-                                    });
-                                }
-                                "UI Bar" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::TopLeft,
-                                        offset: [16.0, 52.0],
-                                        size: [180.0, 18.0],
-                                        kind: UiKind::ProgressBar {
-                                            value: 80.0,
-                                            max: 100.0,
-                                            fill_color: [0.30, 0.85, 0.45, 1.0],
-                                            bg_color: [0.14, 0.16, 0.22, 0.90],
-                                        },
-                                        layer: 1,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI Button" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::Center,
-                                        offset: [0.0, 0.0],
-                                        size: [160.0, 40.0],
-                                        kind: UiKind::Button {
-                                            text: String::from("Play"),
-                                            font_size: 16.0,
-                                            color: [0.28, 0.24, 0.56, 1.0],
-                                            hover_color: [0.40, 0.34, 0.78, 1.0],
-                                            text_color: [1.0, 1.0, 1.0, 1.0],
-                                            event: String::from("ui_click"),
-                                            font: None,
-                                            texture: None,
-                                            pixel_art: true,
-                                            nine_slice: None,
-                                            corner_radius: 0.0,
-                                            border_color: [0.0; 4],
-                                            border_width: 0.0,
-                                            pressed_color: None,
-                                        },
-                                        layer: 1,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI HBox" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::TopLeft,
-                                        offset: [16.0, 16.0],
-                                        size: [320.0, 56.0],
-                                        kind: UiKind::HBox {
-                                            spacing: 8.0,
-                                            padding: [8.0, 8.0, 8.0, 8.0],
-                                            bg_color: [0.08, 0.10, 0.16, 0.65],
-                                        },
-                                        layer: 0,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI VBox" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::TopLeft,
-                                        offset: [16.0, 16.0],
-                                        size: [220.0, 200.0],
-                                        kind: UiKind::VBox {
-                                            spacing: 8.0,
-                                            padding: [8.0, 8.0, 8.0, 8.0],
-                                            bg_color: [0.08, 0.10, 0.16, 0.65],
-                                        },
-                                        layer: 0,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI Margin" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::Center,
-                                        offset: [0.0, 0.0],
-                                        size: [260.0, 140.0],
-                                        kind: UiKind::Margin {
-                                            padding: [12.0, 12.0, 12.0, 12.0],
-                                            bg_color: [0.08, 0.10, 0.16, 0.55],
-                                        },
-                                        layer: 0,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI Scroll" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::Center,
-                                        offset: [0.0, 0.0],
-                                        size: [260.0, 180.0],
-                                        kind: UiKind::ScrollContainer {
-                                            scroll_y: 0.0,
-                                            content_height: 360.0,
-                                            spacing: 8.0,
-                                            padding: [8.0; 4],
-                                            bg_color: [0.08, 0.10, 0.16, 0.65],
-                                        },
-                                        layer: 0,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI Grid" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::Center,
-                                        offset: [0.0, 0.0],
-                                        size: [260.0, 180.0],
-                                        kind: UiKind::GridContainer {
-                                            columns: 3,
-                                            spacing: [8.0, 8.0],
-                                            padding: [8.0; 4],
-                                            bg_color: [0.08, 0.10, 0.16, 0.65],
-                                        },
-                                        layer: 0,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI Slider" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::TopLeft,
-                                        offset: [16.0, 88.0],
-                                        size: [200.0, 28.0],
-                                        kind: UiKind::Slider {
-                                            value: 0.5,
-                                            min: 0.0,
-                                            max: 1.0,
-                                            track_color: [0.22, 0.25, 0.30, 0.95],
-                                            fill_color: [0.35, 0.65, 0.95, 1.0],
-                                            knob_color: [1.0, 1.0, 1.0, 1.0],
-                                            event: String::from("slider_changed"),
-                                        },
-                                        layer: 1,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI Toggle" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::TopLeft,
-                                        offset: [16.0, 124.0],
-                                        size: [180.0, 28.0],
-                                        kind: UiKind::Toggle {
-                                            checked: false,
-                                            label: String::from("Option"),
-                                            font_size: 16.0,
-                                            box_color: [0.22, 0.25, 0.30, 0.95],
-                                            check_color: [0.35, 0.85, 0.45, 1.0],
-                                            text_color: [1.0, 1.0, 1.0, 1.0],
-                                            event: String::from("toggle_changed"),
-                                            font: None,
-                                        },
-                                        layer: 1,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "UI TextInput" => {
-                                    ent.ui = Some(UiElement {
-                                        anchor: UiAnchor::TopLeft,
-                                        offset: [16.0, 160.0],
-                                        size: [220.0, 34.0],
-                                        kind: UiKind::TextInput {
-                                            text: String::new(),
-                                            placeholder: String::from("Type here..."),
-                                            font_size: 16.0,
-                                            bg_color: [0.14, 0.16, 0.20, 0.95],
-                                            border_color: [0.35, 0.65, 0.95, 1.0],
-                                            text_color: [1.0, 1.0, 1.0, 1.0],
-                                            event: String::from("input_submit"),
-                                            font: None,
-                                            max_len: 64,
-                                        },
-                                        layer: 1,
-                                        visible: true,
-                                        ..Default::default()
-                                    });
-                                }
-                                "Cube" => ent.mesh = Some(Mesh3D::default()),
-                                "Plane" => {
-                                    ent.transform.scale = [8.0, 1.0, 8.0];
-                                    ent.mesh = Some(Mesh3D {
-                                        kind: MeshKind::Plane,
-                                        color: [0.35, 0.38, 0.44, 1.0],
-                                        unlit: false,
-                                    });
-                                }
-                                _ => {}
-                            }
-                            self.push_undo();
-                            if ent.sprite.is_some()
-                                || ent.tilemap.is_some()
-                                || ent.particles.is_some()
-                            {
-                                self.runtime.world.view_mode = ViewMode::Mode2D;
-                                if self.use_editor_camera {
-                                    ent.transform.position[..2]
-                                        .copy_from_slice(&self.cam_2d_center);
-                                }
-                            } else if ent.mesh.is_some() {
-                                self.runtime.world.view_mode = ViewMode::Mode3D;
-                            }
-                            let spawned_id = self.runtime.world.spawn_from_data(ent);
-                            self.select_single(Some(spawned_id));
-                            self.select_viewport(ViewportTab::Scene);
-                            self.hierarchy_filter.clear();
-                            ui.close();
-                        }
-                    }
-                })
-                .response;
-            describe_icon_button(menu, "Add Object or Group", false);
-        });
+        let enabled = !self.runtime.world.playing;
+        let resp = crate::icon::icon_button(
+            ui,
+            Icon::Plus,
+            "Add Object or Group (Shift+A)",
+            enabled,
+            self.add_object.open,
+        );
+        if resp.clicked() && enabled {
+            if self.add_object.open {
+                self.add_object.close();
+            } else {
+                let anchor = resp.rect.left_bottom() + egui::vec2(0.0, 6.0);
+                self.add_object.open_at(Some(anchor));
+            }
+        }
+    }
+
+    pub(crate) fn spawn_preset_by_name(&mut self, name: &str) {
+        let initial_name = if name == "Folder / Group" {
+            String::from("Group")
+        } else {
+            name.replace(' ', "")
+        };
+        let mut ent = EntityData::new_empty(0, initial_name);
+        match name {
+            "Folder / Group" => {
+                ent.tag = String::from("group");
+            }
+            "Sprite" => ent.sprite = Some(Sprite2D::default()),
+            "Particles" => ent.particles = Some(ParticleEmitter2D::default()),
+            "TileMap" => {
+                let mut tm = TileMap2D::default();
+                tm.tiles.insert((0, 0), 0);
+                ent.tilemap = Some(tm);
+            }
+            "Camera" => {
+                ent.camera = Some(Camera {
+                    active: self.runtime.world.active_camera().is_none(),
+                    ..Camera::default()
+                });
+            }
+            "UI Label" => {
+                ent.ui = Some(UiElement {
+                    kind: UiKind::Label {
+                        text: String::from("Label"),
+                        font_size: 16.0,
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        font: None,
+                        align: UiTextAlign::Left,
+                        wrap: false,
+                        visible_chars: None,
+                        shadow_color: None,
+                        shadow_offset: [0.0, 0.0],
+                        outline_color: None,
+                        outline_width: 0.0,
+                    },
+                    ..UiElement::default()
+                });
+            }
+            "UI Bar" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [16.0, 52.0],
+                    size: [180.0, 18.0],
+                    kind: UiKind::ProgressBar {
+                        value: 80.0,
+                        max: 100.0,
+                        fill_color: [0.30, 0.85, 0.45, 1.0],
+                        bg_color: [0.14, 0.16, 0.22, 0.90],
+                    },
+                    layer: 1,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI Button" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::Center,
+                    offset: [0.0, 0.0],
+                    size: [160.0, 40.0],
+                    kind: UiKind::Button {
+                        text: String::from("Play"),
+                        font_size: 16.0,
+                        color: [0.28, 0.24, 0.56, 1.0],
+                        hover_color: [0.40, 0.34, 0.78, 1.0],
+                        text_color: [1.0, 1.0, 1.0, 1.0],
+                        event: String::from("ui_click"),
+                        font: None,
+                        texture: None,
+                        pixel_art: true,
+                        nine_slice: None,
+                        corner_radius: 0.0,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        pressed_color: None,
+                    },
+                    layer: 1,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI HBox" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [16.0, 16.0],
+                    size: [320.0, 56.0],
+                    kind: UiKind::HBox {
+                        spacing: 8.0,
+                        padding: [8.0, 8.0, 8.0, 8.0],
+                        bg_color: [0.08, 0.10, 0.16, 0.65],
+                        align: flopr_core::UiAlign::Start,
+                        justify: flopr_core::UiAlign::Start,
+                    },
+                    layer: 0,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI VBox" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [16.0, 16.0],
+                    size: [220.0, 200.0],
+                    kind: UiKind::VBox {
+                        spacing: 8.0,
+                        padding: [8.0, 8.0, 8.0, 8.0],
+                        bg_color: [0.08, 0.10, 0.16, 0.65],
+                        align: flopr_core::UiAlign::Start,
+                        justify: flopr_core::UiAlign::Start,
+                    },
+                    layer: 0,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI Margin" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::Center,
+                    offset: [0.0, 0.0],
+                    size: [260.0, 140.0],
+                    kind: UiKind::Margin {
+                        padding: [12.0, 12.0, 12.0, 12.0],
+                        bg_color: [0.08, 0.10, 0.16, 0.55],
+                    },
+                    layer: 0,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI Scroll" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::Center,
+                    offset: [0.0, 0.0],
+                    size: [260.0, 180.0],
+                    kind: UiKind::ScrollContainer {
+                        scroll_y: 0.0,
+                        content_height: 360.0,
+                        spacing: 8.0,
+                        padding: [8.0; 4],
+                        bg_color: [0.08, 0.10, 0.16, 0.65],
+                    },
+                    layer: 0,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI Grid" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::Center,
+                    offset: [0.0, 0.0],
+                    size: [260.0, 180.0],
+                    kind: UiKind::GridContainer {
+                        columns: 3,
+                        spacing: [8.0, 8.0],
+                        padding: [8.0; 4],
+                        bg_color: [0.08, 0.10, 0.16, 0.65],
+                    },
+                    layer: 0,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI Slider" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [16.0, 88.0],
+                    size: [200.0, 28.0],
+                    kind: UiKind::Slider {
+                        value: 0.5,
+                        min: 0.0,
+                        max: 1.0,
+                        track_color: [0.22, 0.25, 0.30, 0.95],
+                        fill_color: [0.35, 0.65, 0.95, 1.0],
+                        knob_color: [1.0, 1.0, 1.0, 1.0],
+                        event: String::from("slider_changed"),
+                    },
+                    layer: 1,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI Toggle" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [16.0, 124.0],
+                    size: [180.0, 28.0],
+                    kind: UiKind::Toggle {
+                        checked: false,
+                        label: String::from("Option"),
+                        font_size: 16.0,
+                        box_color: [0.22, 0.25, 0.30, 0.95],
+                        check_color: [0.35, 0.85, 0.45, 1.0],
+                        text_color: [1.0, 1.0, 1.0, 1.0],
+                        event: String::from("toggle_changed"),
+                        font: None,
+                    },
+                    layer: 1,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI TextInput" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::TopLeft,
+                    offset: [16.0, 160.0],
+                    size: [220.0, 34.0],
+                    kind: UiKind::TextInput {
+                        text: String::new(),
+                        placeholder: String::from("Type here..."),
+                        font_size: 16.0,
+                        bg_color: [0.14, 0.16, 0.20, 0.95],
+                        border_color: [0.35, 0.65, 0.95, 1.0],
+                        text_color: [1.0, 1.0, 1.0, 1.0],
+                        event: String::from("input_submit"),
+                        font: None,
+                        max_len: 64,
+                    },
+                    layer: 1,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "Cube" => ent.mesh = Some(Mesh3D::default()),
+            "Plane" => {
+                ent.transform.scale = [8.0, 1.0, 8.0];
+                ent.mesh = Some(Mesh3D {
+                    kind: MeshKind::Plane,
+                    color: [0.35, 0.38, 0.44, 1.0],
+                    unlit: false,
+                    ..Default::default()
+                });
+            }
+            other => {
+                if let Some(p3d) = crate::editor3d::templates3d::build_3d_entity_preset(other) {
+                    ent = p3d;
+                }
+            }
+        }
+        self.push_undo();
+        if ent.sprite.is_some()
+            || ent.tilemap.is_some()
+            || ent.particles.is_some()
+        {
+            self.runtime.world.view_mode = ViewMode::Mode2D;
+            if self.use_editor_camera {
+                ent.transform.position[..2].copy_from_slice(&self.cam_2d_center);
+            }
+        } else if ent.mesh.is_some() || ent.light3d.is_some() {
+            self.runtime.world.view_mode = ViewMode::Mode3D;
+        }
+        let spawned_id = self.runtime.world.spawn_from_data(ent);
+        self.select_single(Some(spawned_id));
+        self.select_viewport(ViewportTab::Scene);
+        self.hierarchy_filter.clear();
     }
 }

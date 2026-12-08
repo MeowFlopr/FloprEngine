@@ -1,3 +1,5 @@
+//! Procedural tracker/sequencer music generator with harmonic scales, instrument synthesis, delay/reverb sends, and `.music.ron` presets.
+
 pub mod instrument;
 pub mod presets;
 pub mod render;

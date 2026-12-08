@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::{ACCENT, BORDER, EditorApp, MUTED, PRIMARY, sanitize_asset_stem};
 use egui::{Color32, RichText, Vec2};
 use flopr_core::LogLevel;
@@ -229,7 +230,7 @@ impl EditorApp {
         let mut save_requested = false;
         let mut load_rel_requested: Option<String> = None;
 
-        egui::Window::new("Sprite Editor")
+        egui::Window::new(tr("Sprite Editor"))
             .open(&mut open)
             .default_size([860.0, 580.0])
             .min_size([620.0, 440.0])
@@ -244,11 +245,11 @@ impl EditorApp {
                     }
                     ui.separator();
                     egui::ComboBox::from_id_salt("sprite_editor_open_tex")
-                        .selected_text("Open PNG...")
+                        .selected_text(tr("Open PNG..."))
                         .width(150.0)
                         .show_ui(ui, |ui| {
                             if textures.is_empty() {
-                                ui.weak("No PNGs in assets/textures");
+                                ui.weak(tr("No PNGs in assets/textures"));
                             }
                             for t in &textures {
                                 if ui.button(t).clicked() {
@@ -258,13 +259,13 @@ impl EditorApp {
                             }
                         });
                     ui.separator();
-                    ui.label("Path:");
+                    ui.label(tr("Path:"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.sprite_editor.save_path)
                             .desired_width(210.0),
                     );
                     if ui
-                        .add(egui::Button::new("Save PNG").fill(PRIMARY))
+                        .add(egui::Button::new(tr("Save PNG")).fill(PRIMARY))
                         .clicked()
                     {
                         save_requested = true;
@@ -299,14 +300,14 @@ impl EditorApp {
                                 }
                             });
                             ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.sprite_editor.symmetry_x, "Symmetry X");
-                                ui.checkbox(&mut self.sprite_editor.show_grid, "Grid");
+                                ui.checkbox(&mut self.sprite_editor.symmetry_x, tr("Symmetry X"));
+                                ui.checkbox(&mut self.sprite_editor.show_grid, tr("Grid"));
                             });
                             ui.horizontal(|ui| {
                                 if ui
                                     .add_enabled(
                                         !self.sprite_editor.undo_stack.is_empty(),
-                                        egui::Button::new("Undo"),
+                                        egui::Button::new(tr("Undo")),
                                     )
                                     .clicked()
                                 {
@@ -315,7 +316,7 @@ impl EditorApp {
                                 if ui
                                     .add_enabled(
                                         !self.sprite_editor.redo_stack.is_empty(),
-                                        egui::Button::new("Redo"),
+                                        egui::Button::new(tr("Redo")),
                                     )
                                     .clicked()
                                 {
@@ -352,7 +353,7 @@ impl EditorApp {
                                         self.sprite_editor.preview_frame_rendered = usize::MAX;
                                     }
                                 }
-                                if ui.button("Mirror L->R").clicked() {
+                                if ui.button(tr("Mirror L->R")).clicked() {
                                     self.sprite_editor.push_undo();
                                     let idx = self.sprite_editor.active_frame;
                                     if let Some(c) = self.sprite_editor.frames.get_mut(idx) {
@@ -361,7 +362,7 @@ impl EditorApp {
                                         self.sprite_editor.preview_frame_rendered = usize::MAX;
                                     }
                                 }
-                                if ui.button("Clear").clicked() {
+                                if ui.button(tr("Clear")).clicked() {
                                     self.sprite_editor.push_undo();
                                     let idx = self.sprite_editor.active_frame;
                                     if let Some(c) = self.sprite_editor.frames.get_mut(idx) {
@@ -375,9 +376,9 @@ impl EditorApp {
                             ui.separator();
                             ui.strong("Color & Palette");
                             ui.horizontal(|ui| {
-                                ui.label("Active:");
+                                ui.label(tr("Active:"));
                                 edit_rgba_u8(ui, &mut self.sprite_editor.active_color);
-                                ui.label("Outline:");
+                                ui.label(tr("Outline:"));
                                 edit_rgba_u8(ui, &mut self.sprite_editor.outline_color);
                             });
                             egui::ComboBox::from_label("Palette")
@@ -430,7 +431,7 @@ impl EditorApp {
                     .show(ui, |ui| {
                         ui.strong(format!("Frames ({})", self.sprite_editor.frames.len()));
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("+ Frame").clicked() {
+                            if ui.button(tr("+ Frame")).clicked() {
                                 self.sprite_editor.push_undo();
                                 let (w, h) = self
                                     .sprite_editor
@@ -445,7 +446,7 @@ impl EditorApp {
                                     self.sprite_editor.texture_dirty = true;
                                 }
                             }
-                            if ui.button("Duplicate").clicked()
+                            if ui.button(tr("Duplicate")).clicked()
                                 && let Some(cur) = self
                                     .sprite_editor
                                     .frames
@@ -461,7 +462,7 @@ impl EditorApp {
                             if ui
                                 .add_enabled(
                                     self.sprite_editor.frames.len() > 1,
-                                    egui::Button::new("Delete"),
+                                    egui::Button::new(tr("Delete")),
                                 )
                                 .clicked()
                             {

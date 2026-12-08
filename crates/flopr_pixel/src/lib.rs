@@ -1,3 +1,5 @@
+//! Procedural 2D pixel-art sprite and spritesheet generator with indexed palettes, ramps, dithering, and selective outlines.
+
 pub mod canvas;
 pub mod palette;
 pub mod spec;

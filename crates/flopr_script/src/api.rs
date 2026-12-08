@@ -3,16 +3,16 @@ use crate::convert::{
     ron_value_to_dynamic, script_value_to_dynamic,
 };
 use crate::snapshot::{
-    script_find_path, script_find_path_by_id, script_overlap_box, script_overlap_circle,
-    script_point_query, script_raycast, snapshot_to_map,
+    script_find_path, script_find_path_by_id, script_move_and_slide, script_overlap_box,
+    script_overlap_circle, script_point_query, script_raycast, snapshot_to_map,
 };
 use crate::state::{
     EntityMutation, ParticleMutation, PendingScriptEvent, SharedScriptFrame, SpawnPrefabReq,
     TimerMutation, TweenMutation, UiMutation,
 };
 use flopr_core::{
-    AssetPack, AudioCommand, EasingKind, EntityData, LogLevel, Sprite2D, TweenProperty,
-    WindowCommand, normalize_rel_path,
+    AssetPack, AudioCommand, BlendMode2D, EasingKind, EntityData, LogLevel, ParticleEmitter2D,
+    Sprite2D, TweenProperty, WindowCommand, normalize_rel_path,
 };
 use rhai::{Array, Dynamic, Engine, Map};
 use serde_json::{Value, json};
@@ -705,6 +705,26 @@ pub(crate) fn register_api(
     }
     {
         let s = Arc::clone(&shared);
+        engine.register_fn("set_ui_group_visible", move |name: &str, visible: bool| {
+            s.lock()
+                .unwrap()
+                .ui_mutations
+                .push(UiMutation::SetGroupVisible(name.to_string(), visible));
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_ui_group_visible_by_id", move |id: i64, visible: bool| {
+            if id > 0 {
+                s.lock()
+                    .unwrap()
+                    .ui_mutations
+                    .push(UiMutation::SetGroupVisibleById(id as u64, visible));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
         engine.register_fn("set_ui_visible_chars_by_id", move |id: i64, count: i64| {
             if id > 0 {
                 let val = if count < 0 { None } else { Some(count as u32) };
@@ -1254,6 +1274,151 @@ pub(crate) fn register_api(
     }
     {
         let s = Arc::clone(&shared);
+        engine.register_fn("set_entity_flip_y", move |id: i64, flip: bool| {
+            if id > 0 {
+                s.lock()
+                    .unwrap()
+                    .entity_mutations
+                    .push(EntityMutation::SetFlipY(id as u64, flip));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_entity_texture", move |id: i64, path: &str| {
+            if id > 0 {
+                let tex = (!path.trim().is_empty()).then(|| path.to_string());
+                s.lock()
+                    .unwrap()
+                    .entity_mutations
+                    .push(EntityMutation::SetTexture(id as u64, tex));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_entity_layer", move |id: i64, layer: i64| {
+            if id > 0 {
+                s.lock()
+                    .unwrap()
+                    .entity_mutations
+                    .push(EntityMutation::SetLayer(id as u64, layer as i32));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_entity_uv",
+            move |id: i64, u: f64, v: f64, su: f64, sv: f64| {
+                if id > 0 {
+                    s.lock()
+                        .unwrap()
+                        .entity_mutations
+                        .push(EntityMutation::SetUv(
+                            id as u64,
+                            [u as f32, v as f32],
+                            [su as f32, sv as f32],
+                        ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("play_anim_on", move |id: i64, clip: &str| {
+            if id > 0 {
+                s.lock()
+                    .unwrap()
+                    .entity_mutations
+                    .push(EntityMutation::PlayAnimClip(id as u64, clip.to_string()));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "play_anim_on",
+            move |id: i64, start: i64, end: i64, fps: f64, looping: bool| {
+                if id > 0 {
+                    s.lock()
+                        .unwrap()
+                        .entity_mutations
+                        .push(EntityMutation::PlayAnimRange(
+                            id as u64,
+                            start.max(0) as u32,
+                            end.max(0) as u32,
+                            fps.max(0.1) as f32,
+                            looping,
+                        ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("stop_anim_on", move |id: i64| {
+            if id > 0 {
+                s.lock()
+                    .unwrap()
+                    .entity_mutations
+                    .push(EntityMutation::StopAnim(id as u64));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("play_anim_player_on", move |id: i64, clip: &str| {
+            if id > 0 {
+                s.lock()
+                    .unwrap()
+                    .entity_mutations
+                    .push(EntityMutation::PlayAnimPlayer(id as u64, clip.to_string()));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "crossfade_anim_player_on",
+            move |id: i64, clip: &str, duration: f64| {
+                if id > 0 {
+                    s.lock()
+                        .unwrap()
+                        .entity_mutations
+                        .push(EntityMutation::CrossfadeAnimPlayer(
+                            id as u64,
+                            clip.to_string(),
+                            duration.max(0.0) as f32,
+                        ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("stop_anim_player_on", move |id: i64| {
+            if id > 0 {
+                s.lock()
+                    .unwrap()
+                    .entity_mutations
+                    .push(EntityMutation::StopAnimPlayer(id as u64));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_anim_player_speed_on", move |id: i64, speed: f64| {
+            if id > 0 {
+                s.lock()
+                    .unwrap()
+                    .entity_mutations
+                    .push(EntityMutation::SetAnimPlayerSpeed(id as u64, speed as f32));
+            }
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
         engine.register_fn("set_entity_param", move |id: i64, key: &str, val: Dynamic| {
             if id > 0 {
                 s.lock().unwrap().entity_mutations.push(EntityMutation::SetParam(
@@ -1512,6 +1677,41 @@ pub(crate) fn register_api(
     {
         let s = Arc::clone(&shared);
         engine.register_fn(
+            "set_light_cone",
+            move |direction_deg: f64, cone_angle_deg: f64, softness: f64| {
+                let mut f = s.lock().unwrap();
+                let id = f.self_id;
+                f.entity_mutations.push(EntityMutation::SetLightCone(
+                    id,
+                    direction_deg as f32,
+                    cone_angle_deg as f32,
+                    softness as f32,
+                ));
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_entity_light_cone",
+            move |id: i64, direction_deg: f64, cone_angle_deg: f64, softness: f64| {
+                if id > 0 {
+                    s.lock()
+                        .unwrap()
+                        .entity_mutations
+                        .push(EntityMutation::SetLightCone(
+                            id as u64,
+                            direction_deg as f32,
+                            cone_angle_deg as f32,
+                            softness as f32,
+                        ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
             "set_collider_layer",
             move |id: i64, layer: i64, mask: i64| {
                 if id > 0 {
@@ -1642,6 +1842,93 @@ pub(crate) fn register_api(
                     max_dist,
                     mask.max(0) as u32,
                 )
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("move_and_slide", move |dx: f64, dy: f64| -> Map {
+            let (snap, self_id, sx, sy) = {
+                let f = s.lock().unwrap();
+                (Arc::clone(&f.snapshot), f.self_id, f.pos[0], f.pos[1])
+            };
+            let res = script_move_and_slide(&snap, self_id, sx, sy, dx as f32, dy as f32, u32::MAX);
+            if let (Some(nx), Some(ny)) = (
+                res.get("x").and_then(dyn_to_f32),
+                res.get("y").and_then(dyn_to_f32),
+            ) {
+                let mut f = s.lock().unwrap();
+                f.pos[0] = nx;
+                f.pos[1] = ny;
+                f.pos_dirty = true;
+            }
+            res
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "move_and_slide_mask",
+            move |dx: f64, dy: f64, mask: i64| -> Map {
+                let (snap, self_id, sx, sy) = {
+                    let f = s.lock().unwrap();
+                    (Arc::clone(&f.snapshot), f.self_id, f.pos[0], f.pos[1])
+                };
+                let res = script_move_and_slide(
+                    &snap,
+                    self_id,
+                    sx,
+                    sy,
+                    dx as f32,
+                    dy as f32,
+                    mask.max(0) as u32,
+                );
+                if let (Some(nx), Some(ny)) = (
+                    res.get("x").and_then(dyn_to_f32),
+                    res.get("y").and_then(dyn_to_f32),
+                ) {
+                    let mut f = s.lock().unwrap();
+                    f.pos[0] = nx;
+                    f.pos[1] = ny;
+                    f.pos_dirty = true;
+                }
+                res
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "move_entity_and_slide",
+            move |id: i64, dx: f64, dy: f64| -> Map {
+                move_entity_and_slide_impl(&s, id, dx, dy, u32::MAX)
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "move_entity_and_slide_mask",
+            move |id: i64, dx: f64, dy: f64, mask: i64| -> Map {
+                move_entity_and_slide_impl(&s, id, dx, dy, mask.max(0) as u32)
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "spawn_particle_burst",
+            move |x: f64, y: f64, count: i64| -> i64 {
+                spawn_particle_burst_impl(&s, x, y, count, None)
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "spawn_particle_burst",
+            move |x: f64, y: f64, count: i64, opts: Map| -> i64 {
+                spawn_particle_burst_impl(&s, x, y, count, Some(opts))
             },
         );
     }
@@ -2081,6 +2368,49 @@ pub(crate) fn register_api(
     }
     {
         let s = Arc::clone(&shared);
+        engine.register_fn("unload_scene", move |path: &str| {
+            s.lock()
+                .unwrap()
+                .pending_scene_unloads
+                .push(path.to_string());
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("transition_to_scene", move |path: &str, duration: f64| {
+            s.lock().unwrap().pending_scene_transition = Some((
+                path.to_string(),
+                duration.max(0.02) as f32,
+                [0.0, 0.0, 0.0, 1.0],
+            ));
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "transition_to_scene",
+            move |path: &str, duration: f64, r: f64, g: f64, b: f64| {
+                s.lock().unwrap().pending_scene_transition = Some((
+                    path.to_string(),
+                    duration.max(0.02) as f32,
+                    [
+                        (r as f32).clamp(0.0, 1.0),
+                        (g as f32).clamp(0.0, 1.0),
+                        (b as f32).clamp(0.0, 1.0),
+                        1.0,
+                    ],
+                ));
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("is_transitioning", move || -> bool {
+            s.lock().unwrap().is_transitioning
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
         engine.register_fn("despawn_by_id", move |id: i64| {
             if id > 0 {
                 s.lock().unwrap().despawn_ids.push(id as u64);
@@ -2339,9 +2669,258 @@ pub(crate) fn register_api(
             }
         });
     }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "tween_ui",
+            move |name: &str, property: &str, target: f64, duration: f64, easing: &str| {
+                if let Some(prop) = TweenProperty::from_name(property) {
+                    let mut f = s.lock().unwrap();
+                    if let Some(ent) = f.snapshot.get_by_name(name) {
+                        let id = ent.id;
+                        f.tween_mutations.push(TweenMutation::Start {
+                            entity_id: id,
+                            property: prop,
+                            to: target as f32,
+                            duration: duration as f32,
+                            easing: EasingKind::from_name(easing),
+                        });
+                    }
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "tween_ui_by_id",
+            move |id: i64, property: &str, target: f64, duration: f64, easing: &str| {
+                if id > 0
+                    && let Some(prop) = TweenProperty::from_name(property)
+                {
+                    s.lock().unwrap().tween_mutations.push(TweenMutation::Start {
+                        entity_id: id as u64,
+                        property: prop,
+                        to: target as f32,
+                        duration: duration as f32,
+                        easing: EasingKind::from_name(easing),
+                    });
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("cancel_ui_tweens", move |name: &str| {
+            let mut f = s.lock().unwrap();
+            if let Some(ent) = f.snapshot.get_by_name(name) {
+                let id = ent.id;
+                f.tween_mutations.push(TweenMutation::Cancel(id));
+            }
+        });
+    }
     engine.register_fn("ease", |kind: &str, t: f64| -> f64 {
         EasingKind::from_name(kind).eval(t as f32) as f64
     });
+    engine.register_fn("clamp", |v: f64, lo: f64, hi: f64| -> f64 {
+        let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        v.clamp(a, b)
+    });
+    engine.register_fn("clamp", |v: i64, lo: i64, hi: i64| -> i64 {
+        let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        v.clamp(a, b)
+    });
+    engine.register_fn("lerp", |a: f64, b: f64, t: f64| -> f64 {
+        a + (b - a) * t
+    });
+    engine.register_fn("move_toward", |cur: f64, target: f64, max_delta: f64| -> f64 {
+        let step = max_delta.abs();
+        let diff = target - cur;
+        if diff.abs() <= step {
+            target
+        } else {
+            cur + diff.signum() * step
+        }
+    });
+    engine.register_fn("smoothstep", |edge0: f64, edge1: f64, x: f64| -> f64 {
+        let span = edge1 - edge0;
+        if span.abs() < 1e-9 {
+            return if x >= edge1 { 1.0 } else { 0.0 };
+        }
+        let t = ((x - edge0) / span).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    });
+    engine.register_fn("atan2", |y: f64, x: f64| -> f64 { y.atan2(x) });
+    engine.register_fn("sign", |v: f64| -> f64 {
+        if v > 0.0 {
+            1.0
+        } else if v < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
+    });
+    engine.register_fn("sign", |v: i64| -> i64 { v.signum() });
+    engine.register_fn("angle_lerp_deg", |cur: f64, target: f64, t: f64| -> f64 {
+        let diff = (target - cur + 540.0).rem_euclid(360.0) - 180.0;
+        cur + diff * t.clamp(0.0, 1.0)
+    });
+}
+
+fn dyn_to_f32(d: &Dynamic) -> Option<f32> {
+    if let Ok(v) = d.as_float() {
+        Some(v as f32)
+    } else if let Ok(v) = d.as_int() {
+        Some(v as f32)
+    } else {
+        None
+    }
+}
+
+fn dyn_to_color4(d: &Dynamic) -> Option<[f32; 4]> {
+    let arr = d.clone().try_cast::<Array>()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let r = dyn_to_f32(&arr[0])?;
+    let g = dyn_to_f32(&arr[1])?;
+    let b = dyn_to_f32(&arr[2])?;
+    let a = arr.get(3).and_then(dyn_to_f32).unwrap_or(1.0);
+    Some([r, g, b, a])
+}
+
+fn move_entity_and_slide_impl(
+    s: &Arc<Mutex<SharedScriptFrame>>,
+    id: i64,
+    dx: f64,
+    dy: f64,
+    mask: u32,
+) -> Map {
+    if id <= 0 {
+        let mut out = Map::new();
+        out.insert("x".into(), Dynamic::from(0.0f64));
+        out.insert("y".into(), Dynamic::from(0.0f64));
+        out.insert("dx".into(), Dynamic::from(0.0f64));
+        out.insert("dy".into(), Dynamic::from(0.0f64));
+        out.insert("collided".into(), Dynamic::from(false));
+        out.insert("hit_x".into(), Dynamic::from(false));
+        out.insert("hit_y".into(), Dynamic::from(false));
+        out.insert("nx".into(), Dynamic::from(0.0f64));
+        out.insert("ny".into(), Dynamic::from(0.0f64));
+        out.insert("hit_id".into(), Dynamic::from(-1i64));
+        out.insert("hit_name".into(), Dynamic::from(""));
+        return out;
+    }
+    let tid = id as u64;
+    let (snap, sx, sy) = {
+        let f = s.lock().unwrap();
+        let (x, y) = if tid == f.self_id {
+            (f.pos[0], f.pos[1])
+        } else if let Some(ent) = f.snapshot.get_by_id(tid) {
+            (ent.pos[0], ent.pos[1])
+        } else {
+            (0.0, 0.0)
+        };
+        (Arc::clone(&f.snapshot), x, y)
+    };
+    let res = script_move_and_slide(&snap, tid, sx, sy, dx as f32, dy as f32, mask);
+    if let (Some(nx), Some(ny)) = (
+        res.get("x").and_then(dyn_to_f32),
+        res.get("y").and_then(dyn_to_f32),
+    ) {
+        let mut f = s.lock().unwrap();
+        if tid == f.self_id {
+            f.pos[0] = nx;
+            f.pos[1] = ny;
+            f.pos_dirty = true;
+        } else {
+            f.entity_mutations.push(EntityMutation::SetPos(tid, [nx, ny]));
+        }
+    }
+    res
+}
+
+fn spawn_particle_burst_impl(
+    s: &Arc<Mutex<SharedScriptFrame>>,
+    x: f64,
+    y: f64,
+    count: i64,
+    opts: Option<Map>,
+) -> i64 {
+    let mut f = s.lock().unwrap();
+    let id = f.next_spawn_id.max(1);
+    f.next_spawn_id = id + 1;
+    let n = count.clamp(1, 512) as u32;
+    let mut em = ParticleEmitter2D {
+        emitting: false,
+        one_shot: true,
+        auto_despawn: true,
+        rate: 0.0,
+        max_particles: n,
+        burst_queue: n,
+        ..Default::default()
+    };
+    if let Some(map) = opts {
+        if let Some(v) = map.get("color").and_then(dyn_to_color4) {
+            em.color_start = v;
+        }
+        if let Some(v) = map.get("color_end").and_then(dyn_to_color4) {
+            em.color_end = v;
+        }
+        if let Some(v) = map.get("speed_min").and_then(dyn_to_f32) {
+            em.speed[0] = v;
+            em.speed[1] = em.speed[1].max(v);
+        }
+        if let Some(v) = map.get("speed_max").and_then(dyn_to_f32) {
+            em.speed[1] = v.max(em.speed[0]);
+        }
+        if let Some(v) = map.get("life_min").and_then(dyn_to_f32) {
+            em.lifetime[0] = v.max(0.02);
+            em.lifetime[1] = em.lifetime[1].max(em.lifetime[0]);
+        }
+        if let Some(v) = map.get("life_max").and_then(dyn_to_f32) {
+            em.lifetime[1] = v.max(em.lifetime[0]);
+        }
+        if let Some(v) = map.get("size_start").and_then(dyn_to_f32) {
+            em.size_start = v.max(0.1);
+        }
+        if let Some(v) = map.get("size_end").and_then(dyn_to_f32) {
+            em.size_end = v.max(0.0);
+        }
+        if let Some(v) = map.get("gravity_x").and_then(dyn_to_f32) {
+            em.gravity[0] = v;
+        }
+        if let Some(v) = map.get("gravity_y").and_then(dyn_to_f32) {
+            em.gravity[1] = v;
+        }
+        if let Some(v) = map.get("direction").and_then(dyn_to_f32) {
+            em.direction_deg = v;
+        }
+        if let Some(v) = map.get("spread").and_then(dyn_to_f32) {
+            em.spread_deg = v;
+        }
+        if let Some(v) = map.get("layer").and_then(|d| d.as_int().ok()) {
+            em.layer = v as i32;
+        }
+        if let Some(v) = map.get("texture").and_then(|d| d.clone().into_string().ok()) {
+            em.texture = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Some(v) = map.get("pixel_art").and_then(|d| d.as_bool().ok()) {
+            em.pixel_art = v;
+        }
+        if let Some(v) = map.get("additive").and_then(|d| d.as_bool().ok()) {
+            em.blend_mode = if v {
+                BlendMode2D::Additive
+            } else {
+                BlendMode2D::Alpha
+            };
+        }
+    }
+    let mut ent = EntityData::new_empty(id, format!("ParticleBurst_{id}"));
+    ent.transform.position = [x as f32, y as f32, 0.0];
+    ent.particles = Some(em);
+    f.spawn_queue.push(ent);
+    id as i64
 }
 
 fn read_project_asset_string(
@@ -2481,7 +3060,7 @@ fn legacy_user_save_slot_path(
 }
 
 pub fn rhai_api_reference() -> Value {
-    json!({
+    let mut base = json!({
         "callbacks": [
             "fn on_start()",
             "fn on_update(dt)",
@@ -2512,7 +3091,7 @@ pub fn rhai_api_reference() -> Value {
             "set_frame(index) / play_anim(start, end, fps, looping) / play_anim(clip_name) / stop_anim() / get_anim() -> string",
             "play_anim_player(clip) / crossfade_anim_player(clip, duration) / stop_anim_player() / set_anim_player_speed(speed)",
             "set_uv_offset(u, v) / set_uv_scale(u, v) / set_shader_params(x, y, z, w)",
-            "set_light(r, g, b, intensity, radius) / set_light_enabled(bool)",
+            "set_light(r, g, b, intensity, radius) / set_light_enabled(bool) / set_light_cone(dir_deg, angle_deg, softness)",
             "emit_particles(count) / emit_particles_on(id, count) / set_emitting(bool) / set_emitting_on(id, bool)",
             "is_grounded() -> bool",
             "get_param(name) / get_param_or(name, fallback)",
@@ -2523,7 +3102,14 @@ pub fn rhai_api_reference() -> Value {
             "start_timer(name, seconds, event_name) / start_timer_repeat(name, seconds, event_name)",
             "cancel_timer(name) / has_timer(name) -> bool",
             "tween(prop, target, duration, easing) / tween_entity(id, prop, target, duration, easing)",
-            "cancel_tweens() / cancel_tweens_on(id) / ease(kind, t) -> float"
+            "tween_ui(name, prop, target, duration, easing) / tween_ui_by_id(id, prop, target, duration, easing)",
+            "cancel_tweens() / cancel_tweens_on(id) / cancel_ui_tweens(name) / ease(kind, t) -> float"
+        ],
+        "math_functions": [
+            "clamp(v, lo, hi) -> float|int",
+            "lerp(a, b, t) -> float / angle_lerp_deg(cur, target, t) -> float",
+            "move_toward(cur, target, max_delta) -> float / smoothstep(edge0, edge1, x) -> float",
+            "atan2(y, x) -> float / sign(v) -> float|int"
         ],
         "hierarchy_functions": [
             "set_parent(child_id, parent_id)",
@@ -2539,6 +3125,7 @@ pub fn rhai_api_reference() -> Value {
             "set_ui_text(name, text) / set_ui_text_by_id(id, text)",
             "set_ui_progress(name, value, max) / set_ui_progress_by_id(id, value, max)",
             "set_ui_visible(name, visible) / set_ui_visible_by_id(id, visible)",
+            "set_ui_group_visible(name, visible) / set_ui_group_visible_by_id(id, visible)",
             "set_ui_visible_chars(name, count) / set_ui_visible_chars_by_id(id, count) -> negative count resets to show all",
             "set_ui_alpha(name, alpha) / set_ui_alpha_by_id(id, alpha)",
             "set_ui_color(name, r, g, b, a) / set_ui_color_by_id(id, r, g, b, a)",
@@ -2584,18 +3171,51 @@ pub fn rhai_api_reference() -> Value {
             "find_by_name(name) -> #{ id, name, tag, active, x, y, z, vx, vy } | ()",
             "find_by_tag(tag) -> [#{ id, name, tag, active, x, y, z, vx, vy }] / get_entity(id) -> map | ()",
             "set_entity_pos(id, x, y) / set_entity_vel(id, vx, vy) / set_entity_active(id, active)",
+            "move_and_slide(dx, dy) / move_and_slide_mask(dx, dy, mask) -> #{ x, y, dx, dy, collided, hit_x, hit_y, nx, ny, hit_id, hit_name }",
+            "move_entity_and_slide(id, dx, dy) / move_entity_and_slide_mask(id, dx, dy, mask)",
             "set_entity_color(id, r, g, b, a) / set_entity_scale(id, sx, sy) / set_entity_rot_z(id, deg)",
-            "set_entity_frame(id, frame) / set_entity_flip_x(id, flip) / set_entity_param(id, key, val) / get_entity_param(id, key)",
+            "set_entity_frame(id, frame) / set_entity_flip_x(id, flip) / set_entity_flip_y(id, flip)",
+            "set_entity_texture(id, path) / set_entity_layer(id, layer) / set_entity_uv(id, u, v, su, sv)",
+            "play_anim_on(id, clip) / play_anim_on(id, start, end, fps, looping) / stop_anim_on(id)",
+            "play_anim_player_on(id, clip) / crossfade_anim_player_on(id, clip, dur) / stop_anim_player_on(id) / set_anim_player_speed_on(id, speed)",
+            "set_entity_param(id, key, val) / get_entity_param(id, key)",
             "get_entity_state(id, key) / set_entity_state(id, key, val) / get_entity_state_slot(id, slot, key) / set_entity_state_slot(id, slot, key, val)",
-            "set_entity_shader_params(id, x, y, z, w) / set_entity_light(id, r, g, b, intensity, radius) / set_entity_light_enabled(id, bool)",
+            "set_entity_shader_params(id, x, y, z, w) / set_entity_light(id, r, g, b, intensity, radius) / set_entity_light_enabled(id, bool) / set_entity_light_cone(id, dir_deg, angle_deg, softness)",
             "set_collider_layer(id, layer, mask) / set_collider_trigger(id, is_trigger)",
             "set_persistent(bool) / set_entity_persistent(id, bool)",
             "raycast(x, y, dx, dy, max_dist) / raycast_mask(x, y, dx, dy, max_dist, mask)",
             "overlap_circle(x, y, r) / overlap_circle_mask(x, y, r, mask) / overlap_box(x, y, hw, hh) / overlap_box_mask(x, y, hw, hh, mask) / point_query(x, y) / point_query_mask(x, y, mask)",
             "spawn_sprite(name, x, y, w, h, r, g, b) -> id / spawn_prefab(path, x, y[, name][, params]) -> id",
-            "load_scene(path) / load_scene_additive(path) / despawn_by_id(id) / despawn_by_name(name)",
+            "spawn_particle_burst(x, y, count[, opts_map]) -> id",
+            "load_scene(path) / load_scene_additive(path) / unload_scene(path)",
+            "transition_to_scene(path, duration[, r, g, b]) / is_transitioning() -> bool",
+            "despawn_by_id(id) / despawn_by_name(name)",
             "emit(name, data) / emit_to(target_id, name, data) / get_global(key) / get_global_or(key, fallback) / set_global(key, val)",
             "log(msg) / log_warn(msg)"
         ]
-    })
+    });
+    if let (Some(base_obj), Value::Object(ext_obj)) =
+        (base.as_object_mut(), crate::api3d::rhai_api_3d_reference())
+    {
+        for (k, v) in ext_obj {
+            base_obj.insert(k, v);
+        }
+    }
+    if let (Some(base_obj), Value::Object(ext_obj)) = (
+        base.as_object_mut(),
+        crate::api_cinematics::rhai_api_cinematics_reference(),
+    ) {
+        for (k, v) in ext_obj {
+            base_obj.insert(k, v);
+        }
+    }
+    if let (Some(base_obj), Value::Object(ext_obj)) = (
+        base.as_object_mut(),
+        crate::api_gameplay::rhai_api_gameplay_reference(),
+    ) {
+        for (k, v) in ext_obj {
+            base_obj.insert(k, v);
+        }
+    }
+    base
 }

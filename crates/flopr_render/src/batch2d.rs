@@ -68,12 +68,14 @@ pub(crate) fn push_quad_uv_params(
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
+/// Emits a quad for `sp` offset by `sp.pivot`; bounds must match `flopr_core::physics::pick_entity_2d`.
 pub(crate) fn push_sprite_quad(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
     model: Mat4,
     sp: &Sprite2D,
     frustum: Option<Frustum2D>,
+    tex_size: Option<[u32; 2]>,
 ) {
     let x0 = -sp.size[0] * sp.pivot[0];
     let x1 = sp.size[0] * (1.0 - sp.pivot[0]);
@@ -140,6 +142,7 @@ pub(crate) fn push_sprite_quad(
             sp.pivot,
             slice,
             [u0, u1, v0, v1],
+            tex_size,
             sp.color,
             sp.shader_params,
         );
@@ -165,6 +168,71 @@ pub(crate) fn push_sprite_quad(
     );
 }
 
+// INVARIANT: `slice` is specified in source texels of the sprite/frame region; UV splits must
+// divide by the source region pixel dimensions rather than the stretched target panel size.
+pub(crate) fn compute_nine_slice_splits(
+    slice: [f32; 4],
+    target_size: [f32; 2],
+    ui_scale: f32,
+    uv_bounds: [f32; 4],
+    tex_size: Option<[u32; 2]>,
+) -> ([f32; 4], [f32; 4]) {
+    let cw = target_size[0].abs().max(0.01);
+    let ch = target_size[1].abs().max(0.01);
+    let l_raw = slice[0].max(0.0);
+    let t_raw = slice[1].max(0.0);
+    let r_raw = slice[2].max(0.0);
+    let b_raw = slice[3].max(0.0);
+
+    let sum_x_target = (l_raw + r_raw) * ui_scale;
+    let sum_y_target = (t_raw + b_raw) * ui_scale;
+    let target_fit_x = if sum_x_target > cw && sum_x_target > 0.0 {
+        cw / sum_x_target
+    } else {
+        1.0
+    };
+    let target_fit_y = if sum_y_target > ch && sum_y_target > 0.0 {
+        ch / sum_y_target
+    } else {
+        1.0
+    };
+
+    let sl = l_raw * ui_scale * target_fit_x;
+    let st = t_raw * ui_scale * target_fit_y;
+    let sr = r_raw * ui_scale * target_fit_x;
+    let sb = b_raw * ui_scale * target_fit_y;
+
+    let du_abs = (uv_bounds[1] - uv_bounds[0]).abs().max(1e-5);
+    let dv_abs = (uv_bounds[3] - uv_bounds[2]).abs().max(1e-5);
+    let (region_w, region_h) = match tex_size {
+        Some([tw, th]) => (
+            (tw.max(1) as f32 * du_abs).max(1.0),
+            (th.max(1) as f32 * dv_abs).max(1.0),
+        ),
+        None => (cw, ch),
+    };
+
+    let sum_x_tex = l_raw + r_raw;
+    let sum_y_tex = t_raw + b_raw;
+    let tex_fit_x = if sum_x_tex > region_w && sum_x_tex > 0.0 {
+        region_w / sum_x_tex
+    } else {
+        1.0
+    };
+    let tex_fit_y = if sum_y_tex > region_h && sum_y_tex > 0.0 {
+        region_h / sum_y_tex
+    } else {
+        1.0
+    };
+
+    let u_l = ((l_raw * tex_fit_x * target_fit_x) / region_w).clamp(0.0, 0.5);
+    let u_r = ((r_raw * tex_fit_x * target_fit_x) / region_w).clamp(0.0, 0.5);
+    let v_t = ((t_raw * tex_fit_y * target_fit_y) / region_h).clamp(0.0, 0.5);
+    let v_b = ((b_raw * tex_fit_y * target_fit_y) / region_h).clamp(0.0, 0.5);
+
+    ([sl, st, sr, sb], [u_l, v_t, u_r, v_b])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_nine_slice_quads(
     vertices: &mut Vec<Vertex>,
@@ -174,17 +242,12 @@ fn push_nine_slice_quads(
     pivot: [f32; 2],
     slice: [f32; 4],
     uv_bounds: [f32; 4],
+    tex_size: Option<[u32; 2]>,
     color: [f32; 4],
     shader_params: [f32; 4],
 ) {
-    let w = size[0].abs().max(0.01);
-    let h = size[1].abs().max(0.01);
-    let hw = w * 0.5;
-    let hh = h * 0.5;
-    let sl = slice[0].max(0.0).min(hw);
-    let st = slice[1].max(0.0).min(hh);
-    let sr = slice[2].max(0.0).min(hw);
-    let sb = slice[3].max(0.0).min(hh);
+    let ([sl, st, sr, sb], [u_l, v_t, u_r, v_b]) =
+        compute_nine_slice_splits(slice, size, 1.0, uv_bounds, tex_size);
 
     let x0 = -size[0] * pivot[0];
     let x1 = size[0] * (1.0 - pivot[0]);
@@ -196,10 +259,6 @@ fn push_nine_slice_quads(
     let [u0, u1, v0, v1] = uv_bounds;
     let du = u1 - u0;
     let dv = v1 - v0;
-    let u_l = (sl / w).clamp(0.0, 0.5);
-    let u_r = (sr / w).clamp(0.0, 0.5);
-    let v_t = (st / h).clamp(0.0, 0.5);
-    let v_b = (sb / h).clamp(0.0, 0.5);
 
     let us = [u0, u0 + du * u_l, u1 - du * u_r, u1];
     let vs = [v1, v1 - dv * v_b, v0 + dv * v_t, v0];

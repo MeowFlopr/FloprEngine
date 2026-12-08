@@ -1,9 +1,13 @@
+use crate::locale::tr;
 use crate::config::{DiscoveredProject, EditorSettings, open_in_file_manager, pick_folder_dialog};
 use crate::icon::{Icon, describe_icon_button, icon_button};
 use crate::settings_ui::draw_editor_settings_body;
 use crate::templates::ProjectTemplate;
-use crate::{ACCENT, BORDER, HEADER, MUTED, PRIMARY, SELECTED, SHELL, editor_panel, heading};
-use egui::{Color32, RichText, Vec2};
+use crate::theme::{
+    self, draw_interactive_logo, draw_primary_button, draw_tonal_button,
+    heading, lerp_color, paint_glass_sheen, spring_scalar, trigger_sparkle_burst, with_alpha,
+};
+use egui::{Color32, CornerRadius, Rect, RichText, Shadow, Stroke, StrokeKind, Vec2};
 use flopr_core::ViewMode;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -104,6 +108,7 @@ impl HubState {
             self.new_parent_dir = settings.projects_dir.clone();
         }
     }
+
     pub fn close_project_dialog(&mut self) {
         self.dialog = None;
         self.status_error = None;
@@ -123,6 +128,7 @@ impl HubState {
             image,
             egui::TextureOptions::LINEAR,
         );
+        theme::reset_motion(ctx, egui::Id::unique("hub_preview_fade").with(&path), 0.0);
         self.previews.textures.insert(path, Some(texture));
     }
 }
@@ -134,196 +140,163 @@ pub fn draw_hub(
     ipc_addr: &str,
 ) -> HubAction {
     let mut action = HubAction::None;
+    let p = theme::palette();
 
-    ui.painter().rect_filled(ui.max_rect(), 0, SHELL);
+    let sidebar_frame = if p.is_glass() {
+        egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(20)
+            .outer_margin(10)
+            .inner_margin(14)
+            .shadow(Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_black_alpha(110),
+            })
+    } else {
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, with_alpha(p.border, 100)))
+            .corner_radius(18)
+            .outer_margin(10)
+            .inner_margin(14)
+    };
 
-    egui::Panel::left("hub_sidebar")
-        .exact_size(202.0)
-        .show_separator_line(false)
-        .frame(editor_panel().inner_margin(13))
-        .show(ui, |ui| {
+    let sidebar = egui::Panel::left("hub_sidebar")
+        .exact_size(234.0)
+        .resizable(false)
+        .show_separator_line(false);
+    theme::show_dock_panel(sidebar, sidebar_frame, ui, |ui| {
             ui.horizontal(|ui| {
-                let (mark, _) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), egui::Sense::hover());
-                crate::icon::paint_flopr_logo(ui.painter(), mark, 1.0);
+                draw_interactive_logo(ui, 30.0, "hub_logo");
+                ui.add_space(4.0);
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(heading("Flopr", 19.0));
+                    ui.label(RichText::new(tr("2D / 3D Engine")).small().color(p.muted));
                 });
             });
 
-            ui.add_space(16.0);
+            ui.add_space(18.0);
             ui.separator();
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             for (tab, icon, label) in [
                 (HubTab::Projects, Icon::Folder, "Projects"),
+                (HubTab::Create, Icon::Plus, "New Project"),
                 (HubTab::Settings, Icon::Inspector, "Editor Settings"),
             ] {
-                let active =
-                    state.tab == tab || (state.tab == HubTab::Create && tab == HubTab::Projects);
-                let glyph = icon.tinted(if active { ACCENT } else { MUTED });
-                let button = egui::Button::selectable(active, (glyph, label, egui::Atom::grow()))
-                    .min_size(Vec2::new(ui.available_width(), 32.0));
-                if ui.add(button).clicked() {
+                if draw_hub_nav_item(ui, state.tab == tab, icon, tr(label)).clicked() {
                     state.tab = tab;
                     state.status_error = None;
                 }
+                ui.add_space(4.0);
             }
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.label(
-                    RichText::new(concat!("Flopr ", env!("CARGO_PKG_VERSION")))
-                        .small()
-                        .color(MUTED),
-                )
-                .on_hover_text(format!("MCP IPC: {ipc_addr}"));
+                egui::Frame::new()
+                    .fill(if p.is_glass() {
+                        with_alpha(p.header, 190)
+                    } else {
+                        p.header
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if p.is_glass() {
+                            p.glass_rim
+                        } else {
+                            with_alpha(p.border, 110)
+                        },
+                    ))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .small()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(tr(settings.ui_theme.label()))
+                                .small()
+                                .color(p.accent),
+                        )
+                        .on_hover_text(format!("MCP IPC: {ipc_addr}"));
+                    });
             });
         });
 
     egui::CentralPanel::default()
-        .frame(editor_panel().inner_margin(16))
+        .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(18))
         .show(ui, |ui| {
             if state.dialog.is_none()
                 && let Some(ref err) = state.status_error
             {
                 egui::Frame::new()
                     .fill(Color32::from_rgb(56, 24, 32))
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(200, 80, 100)))
-                    .corner_radius(4)
-                    .inner_margin(8)
+                    .stroke(Stroke::new(1.0, p.danger))
+                    .corner_radius(12)
+                    .inner_margin(10)
                     .show(ui, |ui| {
-                        ui.colored_label(Color32::from_rgb(251, 143, 157), err);
+                        ui.colored_label(Color32::from_rgb(251, 165, 178), err);
                     });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+            }
+
+            let tab_id = egui::Id::unique("hub_active_tab_track");
+            let prev_tab = ui
+                .ctx()
+                .data(|d| d.get_temp::<u8>(tab_id))
+                .unwrap_or(0);
+            let cur_tab_code = match state.tab {
+                HubTab::Projects => 0,
+                HubTab::Create => 1,
+                HubTab::Settings => 2,
+            };
+            let enter_id = egui::Id::unique("hub_tab_enter");
+            if prev_tab != cur_tab_code {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(tab_id, cur_tab_code);
+                });
+                theme::reset_motion(ui.ctx(), enter_id, 0.0);
+            }
+            let enter_raw = spring_scalar(
+                ui.ctx(),
+                enter_id,
+                1.0,
+                320.0,
+                22.0,
+            );
+            if (1.0 - enter_raw).abs() > 0.01 {
+                ui.add_space(((1.0 - enter_raw) * 12.0).max(0.0));
             }
 
             match state.tab {
                 HubTab::Projects => {
                     action = draw_projects(ui, state, settings);
                 }
-
                 HubTab::Create => {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(heading("New Project", 22.0));
-                        ui.add_space(12.0);
-
-                        ui.horizontal(|ui| {
-                            ui.add_sized([120.0, 24.0], egui::Label::new("Project Name:"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.new_name)
-                                    .desired_width(300.0),
-                            );
-                        });
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.add_sized([120.0, 24.0], egui::Label::new("Location:"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.new_parent_dir)
-                                    .desired_width((ui.available_width() - 220.0).max(200.0)),
-                            );
-                            if ui.button("Browse...").clicked() {
-                                if let Some(dir) = pick_folder_dialog(Some(&state.new_parent_dir)) {
-                                    state.new_parent_dir = dir.display().to_string();
-                                }
-                            }
-                        });
-
-                        let folder_slug: String = state
-                            .new_name
-                            .trim()
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                    c.to_ascii_lowercase()
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .collect();
-                        let folder_name = if folder_slug.is_empty() {
-                            String::from("my_game")
-                        } else {
-                            folder_slug
-                        };
-                        let target_dir =
-                            PathBuf::from(state.new_parent_dir.trim()).join(&folder_name);
-
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Target path: {}", target_dir.display()))
-                                .small()
-                                .color(MUTED),
-                        );
-
-                        ui.add_space(14.0);
-                        ui.label(RichText::new("Template").size(16.0).strong());
-                        ui.add_space(6.0);
-
-                        for tmpl in ProjectTemplate::ALL {
-                            let is_sel = state.new_template == tmpl;
-                            let resp = egui::Frame::new()
-                                .fill(if is_sel { SELECTED } else { HEADER })
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    if is_sel { ACCENT } else { BORDER },
-                                ))
-                                .corner_radius(6)
-                                .inner_margin(10)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.radio_value(&mut state.new_template, tmpl, "");
-                                        ui.vertical(|ui| {
-                                            ui.label(RichText::new(tmpl.label()).strong());
-                                            ui.label(
-                                                RichText::new(tmpl.description())
-                                                    .small()
-                                                    .color(MUTED),
-                                            );
-                                        });
-                                    });
-                                })
-                                .response;
-                            if resp.interact(egui::Sense::click()).clicked() {
-                                state.new_template = tmpl;
-                            }
-                            ui.add_space(6.0);
-                        }
-
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new((
-                                        Icon::Plus.atom(),
-                                        heading("Create & Open", 14.0),
-                                    ))
-                                    .fill(PRIMARY)
-                                    .min_size(Vec2::new(150.0, 34.0)),
-                                )
-                                .clicked()
-                            {
-                                action = HubAction::CreateProject {
-                                    dir: target_dir,
-                                    name: state.new_name.clone(),
-                                    template: state.new_template,
-                                };
-                            }
-                            if ui
-                                .add(egui::Button::new("Cancel").min_size(Vec2::new(90.0, 34.0)))
-                                .clicked()
-                            {
-                                state.tab = HubTab::Projects;
-                            }
-                        });
-                    });
+                    action = draw_create_project(ui, state);
                 }
-
                 HubTab::Settings => {
-                    ui.label(heading("Editor Settings", 22.0));
-                    ui.add_space(10.0);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        draw_editor_settings_body(ui, settings);
-                    });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let max_w = ui.available_width().min(780.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(max_w);
+                                ui.label(heading(tr("Editor Settings"), 24.0));
+                                ui.label(
+                                    RichText::new(tr("Customize theme style, accent palette, motion, and editor defaults."))
+                                        .color(p.muted),
+                                );
+                                ui.add_space(12.0);
+                                draw_editor_settings_body(ui, settings);
+                            });
+                        });
                 }
             }
         });
@@ -335,34 +308,443 @@ pub fn draw_hub(
     }
 }
 
+fn draw_hub_nav_item(
+    ui: &mut egui::Ui,
+    active: bool,
+    icon: Icon,
+    label: &str,
+) -> egui::Response {
+    let p = theme::palette();
+    let w = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, 38.0), egui::Sense::click());
+    let hover_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("nav_h"),
+        if response.hovered() || response.has_focus() {
+            1.0
+        } else {
+            0.0
+        },
+        400.0,
+        26.0,
+    )
+    .clamp(0.0, 1.0);
+    let active_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("nav_a"),
+        if active { 1.0 } else { 0.0 },
+        340.0,
+        24.0,
+    )
+    .clamp(0.0, 1.0);
+
+    if ui.is_rect_visible(rect) {
+        let hover_bg = lerp_color(Color32::TRANSPARENT, p.header, hover_t * 0.8);
+        let active_bg = if p.is_glass() {
+            with_alpha(lerp_color(p.header, p.selected, 0.85), 225)
+        } else {
+            p.selected
+        };
+        let bg = lerp_color(hover_bg, active_bg, active_t);
+        if bg.a() > 2 {
+            let stroke = if p.is_glass() {
+                lerp_color(Color32::TRANSPARENT, p.glass_rim, active_t.max(hover_t * 0.5))
+            } else {
+                lerp_color(
+                    Color32::TRANSPARENT,
+                    with_alpha(p.accent, 110),
+                    active_t * 0.8,
+                )
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(19),
+                bg,
+                Stroke::new(1.0, stroke),
+                StrokeKind::Inside,
+            );
+            if p.is_glass() && active_t > 0.2 {
+                paint_glass_sheen(ui.painter(), rect, 19);
+            }
+        }
+
+        if active_t > 0.05 {
+            let dot_r = 3.0 * active_t;
+            ui.painter().circle_filled(
+                egui::pos2(rect.right() - 14.0, rect.center().y),
+                dot_r,
+                p.accent,
+            );
+        }
+
+        let ic_col = lerp_color(p.muted, p.accent, active_t.max(hover_t * 0.5));
+        let txt_col = lerp_color(p.muted, p.text, active_t.max(hover_t * 0.8));
+        let ic_rect = Rect::from_center_size(
+            egui::pos2(rect.left() + 20.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        icon.paint(ui, ic_rect, ic_col);
+        ui.painter().text(
+            egui::pos2(rect.left() + 38.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::new(14.0, egui::FontFamily::Name("editor heading".into())),
+            txt_col,
+        );
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn draw_create_project(ui: &mut egui::Ui, state: &mut HubState) -> HubAction {
+    let p = theme::palette();
+    let mut action = HubAction::None;
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let max_w = ui.available_width().min(780.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(max_w);
+
+                ui.horizontal(|ui| {
+                    if draw_tonal_button(ui, Some(Icon::ChevronRight), "Projects", Vec2::new(96.0, 32.0))
+                        .clicked()
+                    {
+                        state.tab = HubTab::Projects;
+                        state.status_error = None;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(heading(tr("New Project"), 24.0));
+                });
+                ui.add_space(14.0);
+
+                let card_frame = egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if p.is_glass() {
+                            p.glass_rim
+                        } else {
+                            with_alpha(p.border, 120)
+                        },
+                    ))
+                    .corner_radius(16)
+                    .inner_margin(16);
+
+                card_frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(heading(tr("Project Details"), 15.0));
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized([116.0, 28.0], egui::Label::new(tr("Project Name")));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_name)
+                                .desired_width((ui.available_width() - 8.0).max(200.0)),
+                        );
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized([116.0, 28.0], egui::Label::new(tr("Location")));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_parent_dir)
+                                .desired_width((ui.available_width() - 118.0).max(180.0)),
+                        );
+                        if draw_tonal_button(ui, Some(Icon::Folder), "Browse", Vec2::new(96.0, 28.0))
+                            .clicked()
+                        {
+                            if let Some(dir) = pick_folder_dialog(Some(&state.new_parent_dir)) {
+                                state.new_parent_dir = dir.display().to_string();
+                            }
+                        }
+                    });
+
+                    let folder_slug: String = state
+                        .new_name
+                        .trim()
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let folder_name = if folder_slug.is_empty() {
+                        String::from("my_game")
+                    } else {
+                        folder_slug
+                    };
+                    let target_dir = PathBuf::from(state.new_parent_dir.trim()).join(&folder_name);
+
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(if p.is_glass() {
+                            with_alpha(p.shell, 185)
+                        } else {
+                            p.shell
+                        })
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                Icon::Folder.show(ui, p.accent);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(target_dir.display().to_string())
+                                            .small()
+                                            .color(p.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                });
+
+                ui.add_space(16.0);
+                ui.label(heading(tr("Choose Template"), 16.0));
+                ui.add_space(8.0);
+
+                let gap = 12.0;
+                let cols = if ui.available_width() >= 520.0 { 2 } else { 1 };
+                let tile_w = if cols == 2 {
+                    ((ui.available_width() - gap) * 0.5).max(220.0)
+                } else {
+                    ui.available_width().max(220.0)
+                };
+                let tile_h = 112.0;
+
+                for row in ProjectTemplate::ALL.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &tmpl in row {
+                            if draw_template_card(
+                                ui,
+                                tmpl,
+                                state.new_template == tmpl,
+                                Vec2::new(tile_w, tile_h),
+                            )
+                            .clicked()
+                            {
+                                state.new_template = tmpl;
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+
+                let folder_slug: String = state
+                    .new_name
+                    .trim()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let folder_name = if folder_slug.is_empty() {
+                    String::from("my_game")
+                } else {
+                    folder_slug
+                };
+                let target_dir = PathBuf::from(state.new_parent_dir.trim()).join(&folder_name);
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let create_resp = draw_primary_button(
+                        ui,
+                        Some(Icon::Plus),
+                        "Create & Open",
+                        Vec2::new(164.0, 36.0),
+                        p.primary,
+                    );
+                    if create_resp.clicked() {
+                        trigger_sparkle_burst(ui.ctx(), create_resp.rect.center(), 12);
+                        action = HubAction::CreateProject {
+                            dir: target_dir,
+                            name: state.new_name.clone(),
+                            template: state.new_template,
+                        };
+                    }
+                    if draw_tonal_button(ui, None, "Cancel", Vec2::new(96.0, 36.0)).clicked() {
+                        state.tab = HubTab::Projects;
+                    }
+                });
+            });
+        });
+
+    action
+}
+
+fn draw_template_card(
+    ui: &mut egui::Ui,
+    tmpl: ProjectTemplate,
+    selected: bool,
+    size: Vec2,
+) -> egui::Response {
+    let p = theme::palette();
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hover_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("tmpl_h"),
+        if response.hovered() || response.has_focus() {
+            1.0
+        } else {
+            0.0
+        },
+        400.0,
+        26.0,
+    )
+    .clamp(0.0, 1.0);
+    let sel_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("tmpl_s"),
+        if selected { 1.0 } else { 0.0 },
+        360.0,
+        24.0,
+    )
+    .clamp(0.0, 1.0);
+
+    if ui.is_rect_visible(rect) {
+        let base = if p.is_glass() { p.panel } else { p.header };
+        let fill = lerp_color(
+            lerp_color(base, p.elevated, hover_t * 0.7),
+            p.selected,
+            sel_t,
+        );
+        let stroke = lerp_color(
+            if p.is_glass() {
+                p.glass_rim
+            } else {
+                with_alpha(p.border, 120)
+            },
+            p.accent,
+            sel_t.max(hover_t * 0.45),
+        );
+        let r = if p.is_glass() { 18 } else { 16 };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(r),
+            fill,
+            Stroke::new(if selected { 1.5 } else { 1.0 }, stroke),
+            StrokeKind::Inside,
+        );
+        if p.is_glass() || sel_t > 0.2 {
+            paint_glass_sheen(ui.painter(), rect, r);
+        }
+
+        let icon = match tmpl {
+            ProjectTemplate::Platformer2D => Icon::Game,
+            ProjectTemplate::TopDown2D => Icon::Particles,
+            ProjectTemplate::Blank2D => Icon::Scene,
+            ProjectTemplate::Sandbox3D => Icon::Cube,
+        };
+        let badge_rect = Rect::from_min_size(rect.min + Vec2::new(14.0, 14.0), Vec2::splat(36.0));
+        let badge_bg = lerp_color(p.elevated, p.primary, sel_t * 0.85);
+        ui.painter().rect_filled(badge_rect, CornerRadius::same(11), badge_bg);
+        icon.paint(
+            ui,
+            Rect::from_center_size(badge_rect.center(), Vec2::splat(19.0)),
+            lerp_color(p.accent, p.on_primary, sel_t * 0.85),
+        );
+
+        let mode_str = if tmpl.view_mode() == ViewMode::Mode3D {
+            "3D"
+        } else {
+            "2D"
+        };
+        let mode_rect = Rect::from_min_size(
+            egui::pos2(rect.right() - 48.0, rect.top() + 14.0),
+            Vec2::new(34.0, 20.0),
+        );
+        ui.painter().rect_filled(
+            mode_rect,
+            CornerRadius::same(10),
+            lerp_color(p.shell, with_alpha(p.primary, 210), sel_t),
+        );
+        ui.painter().text(
+            mode_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            mode_str,
+            egui::FontId::new(11.0, egui::FontFamily::Name("editor heading".into())),
+            lerp_color(p.muted, p.on_primary, sel_t),
+        );
+
+        let title_pos = egui::pos2(badge_rect.right() + 12.0, badge_rect.center().y - 1.0);
+        ui.painter().text(
+            title_pos,
+            egui::Align2::LEFT_CENTER,
+            tr(tmpl.label()),
+            egui::FontId::new(15.5, egui::FontFamily::Name("editor heading".into())),
+            p.text,
+        );
+
+        let desc_w = (rect.width() - 28.0).max(80.0);
+        let desc_galley = ui.painter().layout(
+            tr(tmpl.description()).to_owned(),
+            egui::FontId::proportional(12.5),
+            p.muted,
+            desc_w,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + 14.0, badge_rect.bottom() + 10.0),
+            desc_galley,
+            p.muted,
+        );
+
+        if sel_t > 0.05 {
+            let check_center = egui::pos2(rect.right() - 20.0, rect.bottom() - 18.0);
+            ui.painter()
+                .circle_filled(check_center, 7.5 * sel_t, p.accent);
+            ui.painter()
+                .circle_filled(check_center, 3.0 * sel_t, p.on_primary);
+        }
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn draw_projects(
     ui: &mut egui::Ui,
     state: &mut HubState,
     settings: &mut EditorSettings,
 ) -> HubAction {
+    let p = theme::palette();
     let mut action = HubAction::None;
-    egui::Sides::new().height(32.0).show(
+
+    egui::Sides::new().height(36.0).show(
         ui,
         |ui| {
-            ui.label(heading("Projects", 22.0));
+            ui.label(heading(tr("Projects"), 24.0));
+            let count = state.discovered.len();
+            egui::Frame::new()
+                .fill(p.header)
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(9, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(format!("{count}")).small().color(p.accent));
+                });
         },
         |ui| {
-            if ui
-                .add(
-                    egui::Button::new((Icon::Plus.atom(), heading("New Project", 14.0)))
-                        .fill(PRIMARY)
-                        .min_size(Vec2::new(125.0, 32.0)),
-                )
-                .clicked()
+            if draw_primary_button(
+                ui,
+                Some(Icon::Plus),
+                "New Project",
+                Vec2::new(134.0, 34.0),
+                p.primary,
+            )
+            .clicked()
             {
                 state.tab = HubTab::Create;
                 state.status_error = None;
             }
-            if ui
-                .add(
-                    egui::Button::new((Icon::Folder.atom(), "Open Folder…"))
-                        .min_size(Vec2::new(114.0, 32.0)),
-                )
+            if draw_tonal_button(ui, Some(Icon::Folder), "Open Folder...", Vec2::new(126.0, 34.0))
                 .clicked()
                 && let Some(dir) = pick_folder_dialog(Some(&settings.projects_dir))
             {
@@ -370,51 +752,77 @@ fn draw_projects(
             }
         },
     );
-    ui.add_space(5.0);
-    let mut reload = false;
-    egui::Sides::new().shrink_left().show(
-        ui,
-        |ui| {
-            Icon::Search.show(ui, MUTED);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.search)
-                    .hint_text("Search projects…")
-                    .desired_width(ui.available_width()),
-            );
-        },
-        |ui| {
-            if icon_button(ui, Icon::Rotate, "Refresh projects", true, false).clicked() {
-                reload = true;
-            }
-            ui.menu_button("Open Path", |ui| {
-                ui.set_min_width(265.0);
-                ui.label("Project folder");
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut state.open_path_input)
-                        .hint_text("Paste project path…")
-                        .desired_width(265.0),
-                );
-                let path = state.open_path_input.trim();
-                let submit =
-                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if (ui
-                    .add_enabled(!path.is_empty(), egui::Button::new("Open"))
-                    .clicked()
-                    || submit)
-                    && !path.is_empty()
-                {
-                    action = HubAction::OpenProject(PathBuf::from(path));
-                    ui.close();
-                }
-            });
-        },
-    );
 
+    ui.add_space(10.0);
+    let mut reload = false;
+    let mut clear_search = false;
+    let search_non_empty = !state.search.is_empty();
+    egui::Frame::new()
+        .fill(if p.is_glass() { p.panel } else { p.header })
+        .stroke(Stroke::new(
+            1.0,
+            if p.is_glass() {
+                p.glass_rim
+            } else {
+                with_alpha(p.border, 110)
+            },
+        ))
+        .corner_radius(18)
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    Icon::Search.show(ui, p.muted);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.search)
+                            .frame(egui::Frame::NONE)
+                            .hint_text(tr("Search projects by name or path..."))
+                            .desired_width(ui.available_width()),
+                    );
+                },
+                |ui| {
+                    if search_non_empty
+                        && icon_button(ui, Icon::Close, "Clear search", true, false).clicked()
+                    {
+                        clear_search = true;
+                    }
+                    if icon_button(ui, Icon::Rotate, "Refresh projects", true, false).clicked() {
+                        reload = true;
+                    }
+                    ui.menu_button(tr("Open Path"), |ui| {
+                        ui.set_min_width(275.0);
+                        ui.label(tr("Project folder"));
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut state.open_path_input)
+                                .hint_text(tr("Paste project path..."))
+                                .desired_width(275.0),
+                        );
+                        let path = state.open_path_input.trim();
+                        let submit = response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if (ui
+                            .add_enabled(!path.is_empty(), egui::Button::new(tr("Open")))
+                            .clicked()
+                            || submit)
+                            && !path.is_empty()
+                        {
+                            action = HubAction::OpenProject(PathBuf::from(path));
+                            ui.close();
+                        }
+                    });
+                },
+            );
+        });
+
+    if clear_search {
+        state.search.clear();
+    }
     if reload {
         state.previews = ProjectPreviews::default();
         state.refresh(settings);
     }
-    ui.add_space(10.0);
+    ui.add_space(14.0);
     let query = state.search.trim().to_lowercase();
     let projects: Vec<_> = state
         .discovered
@@ -430,17 +838,17 @@ fn draw_projects(
         })
         .collect();
     if projects.is_empty() && !query.is_empty() {
-        ui.weak("No matching projects");
+        ui.weak(tr("No matching projects"));
         ui.add_space(6.0);
     }
 
-    let gap = 12.0;
+    let gap = 14.0;
     let available_width = ui.available_width() - gap;
-    let columns = ((available_width + gap) / 248.0).floor().clamp(1.0, 4.0) as usize;
+    let columns = ((available_width + gap) / 256.0).floor().clamp(1.0, 4.0) as usize;
     let card_width =
-        ((available_width - gap * (columns - 1) as f32) / columns as f32).clamp(100.0, 370.0);
+        ((available_width - gap * (columns - 1) as f32) / columns as f32).clamp(160.0, 380.0);
     let cover_height = (card_width - 2.0) * 9.0 / 16.0;
-    let row_height = cover_height + 77.0;
+    let row_height = cover_height + 80.0;
     let mut card_action = None;
     let mut create_requested = false;
     ui.spacing_mut().item_spacing.y = gap;
@@ -473,10 +881,10 @@ fn draw_projects(
                                     card_action = Some(((*project).clone(), command));
                                 }
                             } else {
-                                ui.vertical(|ui| {
-                                    create_requested |= draw_create_card(ui, card_width);
-                                    ui.set_min_height(row_height);
-                                });
+                                create_requested |= draw_create_card(
+                                    ui,
+                                    Vec2::new(card_width, row_height),
+                                );
                             }
                         }
                     });
@@ -512,35 +920,56 @@ fn draw_projects(
     action
 }
 
-fn draw_create_card(ui: &mut egui::Ui, width: f32) -> bool {
-    let tile = ui.allocate_response(Vec2::new(width, 99.0), egui::Sense::click());
+fn draw_create_card(ui: &mut egui::Ui, size: Vec2) -> bool {
+    let p = theme::palette();
+    let tile = ui.allocate_response(size, egui::Sense::click());
+    let hover_t = spring_scalar(
+        ui.ctx(),
+        tile.id.with("create_card_h"),
+        if tile.hovered() || tile.has_focus() {
+            1.0
+        } else {
+            0.0
+        },
+        380.0,
+        24.0,
+    )
+    .clamp(0.0, 1.0);
     if ui.is_rect_visible(tile.rect) {
-        let active = tile.hovered() || tile.has_focus();
-        let color = if active { ACCENT } else { MUTED };
+        let color = lerp_color(p.muted, p.accent, hover_t);
         let painter = ui.painter();
-        let rect = tile.rect.shrink(0.5);
-        painter.rect_filled(rect, 7, SHELL);
-        let corners = [
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom(),
-            rect.left_bottom(),
-            rect.left_top(),
-        ];
-        painter.extend(egui::Shape::dashed_line(
-            &corners,
-            egui::Stroke::new(1.0, if active { ACCENT } else { BORDER }),
-            4.0,
-            4.0,
-        ));
-        let icon_rect =
-            egui::Rect::from_center_size(rect.center() - Vec2::new(0.0, 12.0), Vec2::splat(22.0));
-        Icon::Plus.paint(ui, icon_rect, color);
+        let rect = tile.rect.shrink(1.0);
+        let fill = lerp_color(
+            with_alpha(p.panel, 145),
+            with_alpha(p.selected, 185),
+            hover_t,
+        );
+        let rad = 16.0_f32;
+        painter.rect(
+            rect,
+            CornerRadius::same(16),
+            fill,
+            Stroke::new(
+                1.2,
+                lerp_color(with_alpha(p.border, 150), p.accent, hover_t),
+            ),
+            StrokeKind::Inside,
+        );
+        let _ = rad;
+        let circle_center = rect.center() - Vec2::new(0.0, 14.0);
+        let circle_r = 22.0 + hover_t * 3.0;
+        painter.circle_filled(
+            circle_center,
+            circle_r,
+            lerp_color(p.header, p.primary, hover_t),
+        );
+        let icon_rect = egui::Rect::from_center_size(circle_center, Vec2::splat(20.0));
+        Icon::Plus.paint(ui, icon_rect, lerp_color(p.accent, p.on_primary, hover_t));
         painter.text(
-            rect.center() + Vec2::new(0.0, 15.0),
+            rect.center() + Vec2::new(0.0, 22.0),
             egui::Align2::CENTER_CENTER,
-            "Create project",
-            egui::FontId::proportional(14.0),
+            tr("Create New Project"),
+            egui::FontId::new(14.5, egui::FontFamily::Name("editor heading".into())),
             color,
         );
     }
@@ -558,152 +987,194 @@ fn draw_project_card(
     width: f32,
     cover_height: f32,
 ) -> Option<ProjectCardAction> {
+    let p = theme::palette();
     let mut command = None;
+    let card_r = if p.is_glass() { 18 } else { 16 };
+    let card_frame = egui::Frame::new()
+        .fill(if p.is_glass() { p.panel } else { p.header })
+        .corner_radius(card_r)
+        .stroke(Stroke::new(
+            1.0,
+            if p.is_glass() {
+                p.glass_rim
+            } else {
+                with_alpha(p.border, 110)
+            },
+        ));
+
     ui.vertical(|ui| {
-        egui::Frame::new()
-            .fill(HEADER)
-            .corner_radius(8)
-            .stroke(egui::Stroke::new(1.0, BORDER))
-            .show(ui, |ui| {
-                ui.set_width(width - 2.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let cover = ui
-                    .allocate_response(Vec2::new(width - 2.0, cover_height), egui::Sense::click());
-                if ui.is_rect_visible(cover.rect) {
-                    let tint = if cover.hovered() || cover.has_focus() {
-                        Color32::from_rgb(46, 37, 66)
+        card_frame.show(ui, |ui| {
+            ui.set_width(width - 2.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let cover =
+                ui.allocate_response(Vec2::new(width - 2.0, cover_height), egui::Sense::click());
+            let hover_t = spring_scalar(
+                ui.ctx(),
+                cover.id.with("card_hover"),
+                if cover.hovered() || cover.has_focus() {
+                    1.0
+                } else {
+                    0.0
+                },
+                380.0,
+                25.0,
+            )
+            .clamp(0.0, 1.0);
+
+            if ui.is_rect_visible(cover.rect) {
+                let tint = lerp_color(p.header, p.elevated, hover_t);
+                let round_top = CornerRadius {
+                    nw: card_r.saturating_sub(1),
+                    ne: card_r.saturating_sub(1),
+                    ..Default::default()
+                };
+                ui.painter().rect_filled(cover.rect, round_top, tint);
+                if let Some(texture) = previews.texture(&project.path) {
+                    let fade_id = egui::Id::unique("hub_preview_fade").with(&project.path);
+                    let alpha_t = spring_scalar(ui.ctx(), fade_id, 1.0, 260.0, 24.0).clamp(0.0, 1.0);
+                    let image = egui::Image::new((texture, cover.rect.size()))
+                        .fit_to_exact_size(cover.rect.size())
+                        .corner_radius(round_top)
+                        .tint(Color32::from_white_alpha((alpha_t * 255.0).round() as u8));
+                    image.paint_at(ui, cover.rect);
+                } else {
+                    let icon = if project.view_mode == ViewMode::Mode2D {
+                        Icon::Game
                     } else {
-                        Color32::from_rgb(36, 30, 52)
+                        Icon::Cube
                     };
-                    let round_top = egui::CornerRadius {
-                        nw: 7,
-                        ne: 7,
-                        ..Default::default()
-                    };
-                    ui.painter().rect_filled(cover.rect, round_top, tint);
-                    if let Some(texture) = previews.texture(&project.path) {
-                        let image = egui::Image::new((texture, cover.rect.size()))
-                            .fit_to_exact_size(cover.rect.size())
-                            .corner_radius(round_top);
-                        image.paint_at(ui, cover.rect);
-                    } else {
-                        let icon = if project.view_mode == ViewMode::Mode2D {
-                            Icon::Game
-                        } else {
-                            Icon::Cube
-                        };
-                        icon.paint(
-                            ui,
-                            egui::Rect::from_center_size(cover.rect.center(), Vec2::splat(33.0)),
-                            ACCENT,
-                        );
-                    }
-                    if cover.hovered() || cover.has_focus() {
-                        ui.painter().rect_stroke(
-                            cover.rect,
-                            round_top,
-                            egui::Stroke::new(1.0, ACCENT),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-                cover.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::Button,
-                        ui.is_enabled(),
-                        format!("Open {}", project.name),
-                    )
-                });
-                if cover
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    command = Some(ProjectCardAction::Open);
+                    icon.paint(
+                        ui,
+                        egui::Rect::from_center_size(cover.rect.center(), Vec2::splat(34.0)),
+                        lerp_color(p.muted, p.accent, 0.45 + 0.55 * hover_t),
+                    );
                 }
 
-                egui::Frame::new().inner_margin(10).show(ui, |ui| {
-                    ui.set_min_height(55.0);
-                    let (opened, ()) = egui::Sides::new()
-                        .height(26.0)
-                        .shrink_left()
-                        .truncate()
-                        .show(
-                            ui,
-                            |ui| {
-                                ui.add(
-                                    egui::Button::new(heading(&project.name, 16.0))
-                                        .frame(false)
-                                        .truncate(),
-                                )
-                                .clicked()
-                            },
-                            |ui| {
-                                let more = ui
-                                    .menu_button(Icon::More.atom(), |ui| {
-                                        if ui
-                                            .add(egui::Button::new((
-                                                Icon::Folder.atom(),
-                                                "Show in Explorer",
-                                            )))
-                                            .clicked()
-                                        {
-                                            open_in_file_manager(&project.path);
-                                            ui.close();
-                                        }
-                                        if ui.button("Rename…").clicked() {
-                                            command = Some(ProjectCardAction::Rename);
-                                            ui.close();
-                                        }
-                                        if project.is_recent
-                                            && ui.button("Remove from Recent").clicked()
-                                        {
-                                            command = Some(ProjectCardAction::RemoveRecent);
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui
-                                            .add_enabled(
-                                                cfg!(windows),
-                                                egui::Button::new((
-                                                    Icon::Trash.atom(),
-                                                    "Delete Project…",
-                                                )),
-                                            )
-                                            .on_disabled_hover_text(
-                                                "Requires the Windows Recycle Bin",
-                                            )
-                                            .clicked()
-                                        {
-                                            command = Some(ProjectCardAction::Recycle);
-                                            ui.close();
-                                        }
-                                    })
-                                    .response;
-                                describe_icon_button(more, "Project actions", false);
-                            },
-                        );
-                    if opened {
-                        command = Some(ProjectCardAction::Open);
-                    }
-                    let mode = if project.view_mode == ViewMode::Mode2D {
-                        "2D"
-                    } else {
-                        "3D"
-                    };
-                    ui.weak(format!("{mode} · Rust + Rhai"));
-                    let path = project.path.to_string_lossy();
-                    ui.add(
-                        egui::Label::new(RichText::new(path.as_ref()).small().color(MUTED))
-                            .truncate(),
-                    )
-                    .on_hover_text(path.as_ref());
-                });
+                let mode_str = if project.view_mode == ViewMode::Mode2D {
+                    "2D"
+                } else {
+                    "3D"
+                };
+                let pill_rect = Rect::from_min_size(
+                    cover.rect.min + Vec2::new(10.0, 10.0),
+                    Vec2::new(34.0, 20.0),
+                );
+                ui.painter().rect(
+                    pill_rect,
+                    CornerRadius::same(10),
+                    with_alpha(p.shell, 205),
+                    Stroke::new(1.0, p.glass_rim),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    mode_str,
+                    egui::FontId::new(11.0, egui::FontFamily::Name("editor heading".into())),
+                    p.accent,
+                );
+
+                paint_glass_sheen(ui.painter(), cover.rect, card_r);
+                if hover_t > 0.02 {
+                    ui.painter().rect_stroke(
+                        cover.rect,
+                        round_top,
+                        Stroke::new(1.2, lerp_color(p.border, p.accent, hover_t)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            cover.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    format!("Open {}", project.name),
+                )
             });
+            if cover
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                command = Some(ProjectCardAction::Open);
+            }
+
+            egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                ui.set_min_height(52.0);
+                let (opened, ()) = egui::Sides::new()
+                    .height(26.0)
+                    .shrink_left()
+                    .truncate()
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.add(
+                                egui::Button::new(heading(&project.name, 16.0))
+                                    .frame(false)
+                                    .truncate(),
+                            )
+                            .clicked()
+                        },
+                        |ui| {
+                            let more = ui
+                                .menu_button(Icon::More.atom(), |ui| {
+                                    if ui
+                                        .add(egui::Button::new((
+                                            Icon::Folder.atom(),
+                                            "Show in Explorer",
+                                        )))
+                                        .clicked()
+                                    {
+                                        open_in_file_manager(&project.path);
+                                        ui.close();
+                                    }
+                                    if ui.button(tr("Rename...")).clicked() {
+                                        command = Some(ProjectCardAction::Rename);
+                                        ui.close();
+                                    }
+                                    if project.is_recent && ui.button(tr("Remove from Recent")).clicked()
+                                    {
+                                        command = Some(ProjectCardAction::RemoveRecent);
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(
+                                            cfg!(windows),
+                                            egui::Button::new((
+                                                Icon::Trash.atom(),
+                                                "Delete Project...",
+                                            )),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Requires the Windows Recycle Bin",
+                                        )
+                                        .clicked()
+                                    {
+                                        command = Some(ProjectCardAction::Recycle);
+                                        ui.close();
+                                    }
+                                })
+                                .response;
+                            describe_icon_button(more, "Project actions", false);
+                        },
+                    );
+                if opened {
+                    command = Some(ProjectCardAction::Open);
+                }
+                let path = project.path.to_string_lossy();
+                ui.add(
+                    egui::Label::new(RichText::new(path.as_ref()).small().color(p.muted))
+                        .truncate(),
+                )
+                .on_hover_text(path.as_ref());
+            });
+        });
     });
     command
 }
 
 fn draw_project_dialog(ctx: &egui::Context, state: &mut HubState) -> HubAction {
+    let p = theme::palette();
     let Some(dialog) = &mut state.dialog else {
         return HubAction::None;
     };
@@ -717,8 +1188,8 @@ fn draw_project_dialog(ctx: &egui::Context, state: &mut HubState) -> HubAction {
                 name,
                 focus_name,
             } => {
-                ui.label(heading("Rename Project", 19.0));
-                ui.weak("Project name");
+                ui.label(heading(tr("Rename Project"), 19.0));
+                ui.weak(tr("Project name"));
                 let response =
                     ui.add(egui::TextEdit::singleline(name).desired_width(ui.available_width()));
                 if *focus_name {
@@ -727,10 +1198,11 @@ fn draw_project_dialog(ctx: &egui::Context, state: &mut HubState) -> HubAction {
                 }
                 let enter =
                     response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let valid = crate::project_files::valid_project_name(name);
                     let save = ui
-                        .add_enabled(valid, egui::Button::new("Rename").fill(PRIMARY))
+                        .add_enabled(valid, egui::Button::new(tr("Rename")).fill(p.primary))
                         .clicked();
                     if valid && (save || enter) {
                         action = HubAction::RenameProject {
@@ -738,21 +1210,19 @@ fn draw_project_dialog(ctx: &egui::Context, state: &mut HubState) -> HubAction {
                             name: name.trim().to_owned(),
                         };
                     }
-                    cancelled = ui.button("Cancel").clicked();
+                    cancelled = ui.button(tr("Cancel")).clicked();
                 });
             }
             ProjectDialog::Recycle(project) => {
-                ui.label(heading("Delete Project?", 19.0));
-                ui.label(format!(
-                    "Move {} and all its files to the Recycle Bin?",
-                    project.name
-                ));
-                ui.label(RichText::new(project.path.to_string_lossy()).color(MUTED));
+                ui.label(heading(tr("Delete Project?"), 19.0));
+                ui.label(tr("Move {project} and all its files to the Recycle Bin?").replace("{project}", &project.name));
+                ui.label(RichText::new(project.path.to_string_lossy()).color(p.muted));
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    cancelled = ui.button("Cancel").clicked();
+                    cancelled = ui.button(tr("Cancel")).clicked();
                     if ui
                         .add(
-                            egui::Button::new((Icon::Trash.atom(), "Move to Recycle Bin"))
+                            egui::Button::new((Icon::Trash.atom(), tr("Move to Recycle Bin")))
                                 .fill(Color32::from_rgb(136, 49, 68)),
                         )
                         .clicked()

@@ -1,15 +1,17 @@
+use flopr_mcp::activity::{McpSessionMode, McpSessionWriter};
 use flopr_mcp::{EngineRuntime, IpcRequest, IpcResponse, mcp_tool_definitions};
 use flopr_render::SceneRenderer;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 enum Backend {
     Remote(String),
     Headless {
         runtime: EngineRuntime,
         gpu: Option<(wgpu::Device, wgpu::Queue, SceneRenderer)>,
+        activity: McpSessionWriter,
     },
 }
 
@@ -50,7 +52,12 @@ fn main() {
         Backend::Remote(ipc_addr)
     } else {
         let gpu = SceneRenderer::new_headless().ok();
-        Backend::Headless { runtime, gpu }
+        let activity = McpSessionWriter::new(McpSessionMode::Headless, None);
+        Backend::Headless {
+            runtime,
+            gpu,
+            activity,
+        }
     };
 
     let stdin = io::stdin();
@@ -86,7 +93,7 @@ fn main() {
                     "capabilities": { "tools": {} },
                     "serverInfo": {
                         "name": "flopr-engine-mcp",
-                        "version": "0.1.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     }
                 }
             }),
@@ -134,11 +141,47 @@ fn dispatch_tool(backend: &mut Backend, tool: &str, args: &Value) -> IpcResponse
                 screenshot_png_base64: None,
             }
         }
-        Backend::Headless { runtime, gpu } => {
-            let gpu_ref = gpu
-                .as_mut()
-                .map(|(d, q, r)| (&*d, &*q, r));
-            runtime.execute_tool(tool, args, gpu_ref)
+        Backend::Headless {
+            runtime,
+            gpu,
+            activity,
+        } => {
+            let proj_root = runtime.world.project_root.clone();
+            let proj_name = runtime
+                .world
+                .project_config
+                .as_ref()
+                .map(|c| c.name.clone());
+            let scene_name = (!runtime.world.scene_name.is_empty())
+                .then(|| runtime.world.scene_name.clone());
+            activity.begin_tool(
+                tool,
+                proj_root.as_deref(),
+                proj_name.as_deref(),
+                scene_name.as_deref(),
+            );
+            let started = Instant::now();
+            let gpu_ref = gpu.as_mut().map(|(d, q, r)| (&*d, &*q, r));
+            let resp = runtime.execute_tool(tool, args, gpu_ref);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let proj_root = runtime.world.project_root.clone();
+            let proj_name = runtime
+                .world
+                .project_config
+                .as_ref()
+                .map(|c| c.name.clone());
+            let scene_name = (!runtime.world.scene_name.is_empty())
+                .then(|| runtime.world.scene_name.clone());
+            activity.finish_tool(
+                tool,
+                args,
+                &resp,
+                elapsed_ms,
+                proj_root.as_deref(),
+                proj_name.as_deref(),
+                scene_name.as_deref(),
+            );
+            resp
         }
     }
 }

@@ -1,8 +1,12 @@
+//! Headless engine runtime and JSON-RPC stdio MCP server for scene authoring, simulation, previews, anti-slop audits, and project export.
+
 use flopr_audio::AudioEngine;
 use flopr_core::{
-    AnimationPlayer, AssetPack, BlendMode2D, ColliderShape2D, EngineWorld, EntityData, LogLevel,
-    MeshKind, PointLight2D, ProjectConfig, RigidBody2D, SceneData, Script, ScriptValue, TileMap2D,
-    UiAnchor, UiKind, UiTextAlign, ViewMode, default_input_map,
+    AnimationPlayer, AssetPack, BlendMode2D, Collider2D, ColliderShape2D, EngineWorld, EntityData,
+    EntityMeta, LogLevel, MeshKind, PointLight2D, PrefabData, ProjectConfig, RigidBody2D,
+    SceneData, Script, ScriptValue, TileMap2D, UiAnchor, UiElement, UiKind, UiTextAlign, ViewMode,
+    collide_aabb_aabb_2d, collide_circle_aabb_2d, collide_circle_circle_2d, collide_circle_obb_2d,
+    collide_obb_obb_2d, default_input_map, normalize_rel_path,
 };
 use flopr_render::{RenderOptions, SceneRenderer};
 use flopr_script::{ScriptHost, rhai_api_reference};
@@ -12,7 +16,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod activity;
 mod android_export;
+mod anti_slop;
+mod character_quality;
+mod composite;
+mod design_pipeline;
+mod gameplay;
+mod playtest;
+mod preview3d;
+mod sim_seq;
+mod spatial;
+mod tools3d;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
@@ -76,11 +91,15 @@ impl EngineRuntime {
             self.editor_snapshot = Some(self.world.to_scene_data());
             self.scripts.reset_runtime();
             self.world.globals.clear();
+            self.world.quests.clear();
+            self.world.seed_quests_from_ecs();
             self.world.pending_events.clear();
             self.world.pending_scene_load = None;
             self.world.pending_audio.clear();
             self.world.clicked_ui_buttons.clear();
+            let prompt_ui = self.world.interact_prompt_ui.clone();
             self.world.clear_runtime_events();
+            self.world.interact_prompt_ui = prompt_ui;
             self.world.playing = true;
             self.world.log(LogLevel::Info, "runtime", "Play started");
         }
@@ -90,6 +109,8 @@ impl EngineRuntime {
         if self.world.playing {
             self.world.playing = false;
             self.audio.stop_all();
+            self.world.quests.clear();
+            let prompt_ui = self.world.interact_prompt_ui.clone();
             if let Some(snap) = self.editor_snapshot.take() {
                 self.world.load_scene_data(&snap);
             }
@@ -102,6 +123,7 @@ impl EngineRuntime {
             self.world.pending_audio.clear();
             self.world.clicked_ui_buttons.clear();
             self.world.clear_runtime_events();
+            self.world.interact_prompt_ui = prompt_ui;
             self.world
                 .log(LogLevel::Info, "runtime", "Play stopped and scene restored");
         }
@@ -275,46 +297,14 @@ impl EngineRuntime {
                 Ok((json!({ "view_mode": format!("{:?}", mode) }), None))
             }
             "set_scene_settings" => {
-                if let Some(l2d) = args.get("light2d_ambient") {
-                    self.world.light2d_ambient = if l2d.is_null() {
-                        None
-                    } else {
-                        parse_color(l2d)
-                    };
-                }
-                if let Some(pp) = args.get("post_process") {
-                    if pp.is_null() {
-                        self.world.post_process = flopr_core::PostProcessSettings::default();
-                    } else {
-                        if let Some(v) = pp.get("bloom_intensity").and_then(|v| v.as_f64()) {
-                            self.world.post_process.bloom_intensity = v.max(0.0) as f32;
-                        }
-                        if let Some(v) = pp.get("bloom_threshold").and_then(|v| v.as_f64()) {
-                            self.world.post_process.bloom_threshold = v.max(0.0) as f32;
-                        }
-                        if let Some(v) = pp.get("vignette").and_then(|v| v.as_f64()) {
-                            self.world.post_process.vignette = v.max(0.0) as f32;
-                        }
-                        if let Some(v) = pp.get("chromatic_aberration").and_then(|v| v.as_f64()) {
-                            self.world.post_process.chromatic_aberration = v as f32;
-                        }
-                        if let Some(tint) = pp.get("tint").and_then(parse_color) {
-                            self.world.post_process.tint = tint;
-                        }
-                    }
-                }
-                if let Some(amb) = args.get("ambient_color").and_then(parse_vec3) {
-                    self.world.ambient_color = amb;
-                }
-                if let Some(ld) = args.get("light_dir").and_then(parse_vec3) {
-                    self.world.light_dir = ld;
-                }
+                apply_scene_settings_patch(&mut self.world, args);
                 Ok((
                     json!({
                         "light2d_ambient": self.world.light2d_ambient,
                         "post_process": self.world.post_process,
                         "ambient_color": self.world.ambient_color,
-                        "light_dir": self.world.light_dir
+                        "light_dir": self.world.light_dir,
+                        "env3d": self.world.env3d
                     }),
                     None,
                 ))
@@ -356,6 +346,10 @@ impl EngineRuntime {
                     if let Some(g) = args.get("gravity").and_then(parse_vec2) {
                         cfg.gravity = g;
                         self.world.gravity = g;
+                    }
+                    if let Some(g3) = args.get("gravity_3d").and_then(parse_vec3) {
+                        cfg.gravity_3d = g3;
+                        self.world.gravity_3d = g3;
                     }
                     if let Some(im) = args.get("input_map").and_then(|v| v.as_object()) {
                         for (action, keys_val) in im {
@@ -435,7 +429,21 @@ impl EngineRuntime {
             "query_entities" => {
                 let name_filter = args.get("name_contains").and_then(|v| v.as_str());
                 let tag_filter = args.get("tag").and_then(|v| v.as_str());
-                let list: Vec<EntityData> = self
+                let summary = args
+                    .get("summary")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let include_nulls = args
+                    .get("include_nulls")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+
+                let filtered: Vec<EntityData> = self
                     .world
                     .list_entities()
                     .into_iter()
@@ -447,15 +455,47 @@ impl EngineRuntime {
                         name_ok && tag_ok
                     })
                     .collect();
-                Ok((json!({ "entities": list }), None))
+                let total_count = filtered.len();
+                let sliced: Vec<EntityData> = filtered
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit.unwrap_or(usize::MAX))
+                    .collect();
+
+                let entities: Vec<Value> = if summary {
+                    sliced
+                        .iter()
+                        .map(entity_summary_json)
+                        .collect()
+                } else if include_nulls {
+                    sliced
+                        .into_iter()
+                        .filter_map(|e| serde_json::to_value(e).ok())
+                        .collect()
+                } else {
+                    sliced
+                        .into_iter()
+                        .filter_map(|e| {
+                            let mut val = serde_json::to_value(e).ok()?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.retain(|_, v| !v.is_null());
+                            }
+                            Some(val)
+                        })
+                        .collect()
+                };
+                let count = entities.len();
+                Ok((
+                    json!({
+                        "entities": entities,
+                        "count": count,
+                        "total_count": total_count
+                    }),
+                    None,
+                ))
             }
             "spawn_entity" => {
-                let mut data = EntityData::new_empty(
-                    0,
-                    args.get("name").and_then(|v| v.as_str()).unwrap_or("Entity"),
-                );
-                apply_entity_patch(&self.world, &mut data, args)?;
-                let id = self.world.spawn_from_data(data.clone());
+                let id = spawn_entity_from_value(&mut self.world, args, "Entity")?;
                 let created = self.world.get_entity_data(id);
                 Ok((json!({ "id": id, "entity": created }), None))
             }
@@ -466,17 +506,12 @@ impl EngineRuntime {
                     .ok_or_else(|| String::from("Missing array argument 'entities'"))?;
                 let mut created = Vec::with_capacity(items.len());
                 for item in items {
-                    let mut data = EntityData::new_empty(
-                        0,
-                        item.get("name").and_then(|v| v.as_str()).unwrap_or("Entity"),
-                    );
-                    apply_entity_patch(&self.world, &mut data, item)?;
-                    let id = self.world.spawn_from_data(data.clone());
+                    let id = spawn_entity_from_value(&mut self.world, item, "Entity")?;
                     let name = self
                         .world
                         .get_entity_data(id)
                         .map(|d| d.name)
-                        .unwrap_or(data.name);
+                        .unwrap_or_else(|| String::from("Entity"));
                     created.push(json!({ "id": id, "name": name }));
                 }
                 let count = created.len();
@@ -497,7 +532,9 @@ impl EngineRuntime {
                 self.world
                     .update_entity_data(data.clone())
                     .map_err(|e| e.to_string())?;
-                Ok((json!({ "entity": data }), None))
+                spatial::apply_post_spawn_spatial_opts(&mut self.world, id, args);
+                let updated = self.world.get_entity_data(id);
+                Ok((json!({ "entity": updated }), None))
             }
             "update_entities" => {
                 let items = args
@@ -521,6 +558,7 @@ impl EngineRuntime {
                     self.world
                         .update_entity_data(data)
                         .map_err(|e| e.to_string())?;
+                    spatial::apply_post_spawn_spatial_opts(&mut self.world, id, item);
                     updated.push(json!({ "id": id, "name": name }));
                 }
                 let count = updated.len();
@@ -533,51 +571,12 @@ impl EngineRuntime {
                     .get_entity_data(id)
                     .ok_or_else(|| format!("Entity {id} not found"))?;
                 let tm = data.tilemap.get_or_insert_with(TileMap2D::default);
-                if let Some(arr) = args.get("tiles").and_then(|v| v.as_array()) {
-                    for entry in arr {
-                        if let Some(items) = entry.as_array() {
-                            if items.len() >= 3 {
-                                if let (Some(c), Some(r), Some(tid)) = (
-                                    items[0].as_i64(),
-                                    items[1].as_i64(),
-                                    items[2].as_u64(),
-                                ) {
-                                    tm.tiles.insert((c as i32, r as i32), tid as u32);
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(arr) = args.get("clear").and_then(|v| v.as_array()) {
-                    for entry in arr {
-                        if let Some(items) = entry.as_array() {
-                            if items.len() >= 2 {
-                                if let (Some(c), Some(r)) = (items[0].as_i64(), items[1].as_i64()) {
-                                    tm.tiles.remove(&(c as i32, r as i32));
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(rect) = args.get("fill_rect").and_then(|v| v.as_object()) {
-                    let x0 = rect.get("x0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let y0 = rect.get("y0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let x1 = rect.get("x1").and_then(|v| v.as_i64()).unwrap_or(x0 as i64) as i32;
-                    let y1 = rect.get("y1").and_then(|v| v.as_i64()).unwrap_or(y0 as i64) as i32;
-                    let tile = rect.get("tile").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let (lx, hx) = (x0.min(x1), x0.max(x1));
-                    let (ly, hy) = (y0.min(y1), y0.max(y1));
-                    for c in lx..=hx {
-                        for r in ly..=hy {
-                            tm.tiles.insert((c, r), tile);
-                        }
-                    }
-                }
+                let autotiled = apply_tilemap_ops(tm, args);
                 let count = tm.tiles.len();
                 self.world
                     .update_entity_data(data)
                     .map_err(|e| e.to_string())?;
-                Ok((json!({ "entity_id": id, "tile_count": count }), None))
+                Ok((json!({ "entity_id": id, "tile_count": count, "autotiled": autotiled }), None))
             }
             "despawn_entity" => {
                 let id = resolve_target_id(&self.world, args)?;
@@ -687,6 +686,7 @@ impl EngineRuntime {
                     None,
                 ))
             }
+            "run_input_sequence" => sim_seq::execute_run_input_sequence(self, args, gpu),
             "set_play_state" => {
                 let play = args
                     .get("playing")
@@ -1157,6 +1157,11 @@ impl EngineRuntime {
                     None,
                 ))
             }
+            "generate_model3d" => {
+                let rel = require_str(args, "path")?;
+                let full = self.resolve_project_path(rel)?;
+                tools3d::execute_generate_model3d(&self.world, args, full, rel, gpu)
+            }
             "generate_art" => {
                 let rel = require_str(args, "path")?;
                 let spec: flopr_art::ArtSpec = serde_json::from_value(args.clone())
@@ -1165,11 +1170,38 @@ impl EngineRuntime {
                     .get("save_spec")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let rendered = flopr_art::render_spec(&spec).map_err(|e| e.to_string())?;
+                let (rendered, variant_renders) = if spec.variants.is_empty() {
+                    (
+                        flopr_art::render_spec(&spec).map_err(|e| e.to_string())?,
+                        Vec::new(),
+                    )
+                } else {
+                    flopr_art::render_spec_with_variants(&spec).map_err(|e| e.to_string())?
+                };
                 let full = self.resolve_project_path(rel)?;
                 rendered.canvas.save_png(&full).map_err(|e| e.to_string())?;
-                if let Some((_, _, renderer)) = gpu {
+                let mut gpu = gpu;
+                if let Some((_, _, renderer)) = gpu.as_mut() {
                     renderer.invalidate_texture(self.world.project_root.as_deref(), rel);
+                }
+                let mut variant_entries = Vec::with_capacity(variant_renders.len());
+                for (suffix, v_art) in &variant_renders {
+                    let v_rel = suffixed_asset_rel(rel, suffix);
+                    let v_full = self.resolve_project_path(&v_rel)?;
+                    v_art.canvas.save_png(&v_full).map_err(|e| e.to_string())?;
+                    if let Some((_, _, renderer)) = gpu.as_mut() {
+                        renderer.invalidate_texture(self.world.project_root.as_deref(), &v_rel);
+                    }
+                    variant_entries.push(json!({
+                        "suffix": suffix,
+                        "path": v_rel,
+                        "saved_path": v_full.display().to_string(),
+                        "width": v_art.canvas.width(),
+                        "height": v_art.canvas.height(),
+                        "frame_size": [v_art.frame_width, v_art.frame_height],
+                        "sheet_grid": v_art.sheet_grid,
+                        "frame_count": v_art.frame_count
+                    }));
                 }
                 let spec_path = if save_spec {
                     let ron_text = spec.to_ron_pretty().map_err(|e| e.to_string())?;
@@ -1194,12 +1226,51 @@ impl EngineRuntime {
                         "frame_size": [rendered.frame_width, rendered.frame_height],
                         "sheet_grid": rendered.sheet_grid,
                         "frame_count": rendered.frame_count,
+                        "variants": variant_entries,
                         "pixel_art": false
                     }),
                     None,
                 ))
             }
+            "validate_project" => {
+                let res = self.validate_project_impl(args)?;
+                Ok((res, None))
+            }
+            "inspect_ui_layout" => {
+                let res = self.inspect_ui_layout_impl(args);
+                Ok((res, None))
+            }
+            "inspect_scene_layout" => spatial::execute_inspect_scene_layout(&mut self.world, args),
+            "scatter_entities" => spatial::execute_scatter_entities(&mut self.world, args),
+            "set_art_direction" => anti_slop::execute_set_art_direction(self, args),
+            "set_story_bible" => design_pipeline::execute_set_story_bible(self, args),
+            "set_pacing_spec" => design_pipeline::execute_set_pacing_spec(self, args),
+            "simulate_pacing" => design_pipeline::execute_simulate_pacing(self, args),
+            "audit_slop" => anti_slop::execute_audit_slop(self, args),
+            "build_ui_screen" => composite::execute_build_ui_screen(self, args),
+            "build_scene_blueprint" => composite::execute_build_scene_blueprint(self, args),
+            "verify_playtest" => playtest::execute_verify_playtest(self, args, gpu),
             "get_engine_api" => {
+                let ui_schema = json!({
+                    "anchor": "top_left|top_center|top_right|center_left|center|center_right|bottom_left|bottom_center|bottom_right",
+                    "offset": "[x, y]",
+                    "size": "[w, h]",
+                    "layer": "i32",
+                    "visible": "bool",
+                    "show_focus_ring": "bool",
+                    "focus_color": "[r, g, b, a]",
+                    "ui_scale": "f32 (default 1.0, tweenable via ui_scale)",
+                    "kind": "panel|label|progress_bar|button|image|hbox|vbox|margin|scroll_container|grid_container|slider|toggle|text_input",
+                    "label_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "font": "string|null", "align": "left|center|right", "wrap": "bool", "visible_chars": "u32|null", "shadow_color": "[r, g, b, a]|null", "shadow_offset": "[x, y]", "outline_color": "[r, g, b, a]|null", "outline_width": "f32" },
+                    "panel_fields": { "color": "[r, g, b, a]", "gradient_bottom_color": "[r, g, b, a]|null", "border_color": "[r, g, b, a]", "border_width": "f32", "corner_radius": "f32", "chamfer": "f32 (octagonal cut corners)", "texture": "string|null", "pixel_art": "bool", "nine_slice": "[l, t, r, b]|null", "shadow_color": "[r, g, b, a]|null", "shadow_offset": "[x, y]" },
+                    "progress_bar_fields": { "value": "f32", "max": "f32", "fill_color": "[r, g, b, a]", "bg_color": "[r, g, b, a]" },
+                    "button_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "hover_color": "[r, g, b, a]", "pressed_color": "[r, g, b, a]|null", "border_color": "[r, g, b, a]", "border_width": "f32", "corner_radius": "f32", "text_color": "[r, g, b, a]", "event": "string", "font": "string|null", "texture": "string|null", "pixel_art": "bool", "nine_slice": "[l, t, r, b]|null" },
+                    "image_fields": { "texture": "string", "color": "[r, g, b, a]", "pixel_art": "bool", "sheet_grid": "[cols, rows]", "frame": "u32", "nine_slice": "[l, t, r, b]|null" },
+                    "container_fields": { "spacing": "f32 (or [sx, sy] for grid_container)", "padding": "f32|[h, v]|[l, t, r, b]", "bg_color": "[r, g, b, a]", "align": "start|center|end|stretch (cross-axis for hbox/vbox)", "justify": "start|center|end|stretch (main-axis for hbox/vbox)", "columns": "u32 (grid_container)" },
+                    "slider_fields": { "value": "f32", "min": "f32", "max": "f32", "step": "f32", "track_color": "[r,g,b,a]", "fill_color": "[r,g,b,a]", "knob_color": "[r,g,b,a]", "event": "string" },
+                    "toggle_fields": { "checked": "bool", "label": "string", "font_size": "f32", "box_color": "[r,g,b,a]", "check_color": "[r,g,b,a]", "text_color": "[r,g,b,a]", "event": "string", "font": "string|null" },
+                    "text_input_fields": { "text": "string", "placeholder": "string", "font_size": "f32", "bg_color": "[r,g,b,a]", "border_color": "[r,g,b,a]", "text_color": "[r,g,b,a]", "event": "string", "font": "string|null", "max_len": "u32" }
+                });
                 let api = json!({
                     "spawn_entity_fields": {
                         "name": "string",
@@ -1210,7 +1281,7 @@ impl EngineRuntime {
                         "position": "[x, y, z]",
                         "rotation_deg": "[rx, ry, rz]",
                         "scale": "[sx, sy, sz]",
-                        "sprite": { "size": "[w, h]", "pivot": "[px, py] ([0.5,0.5]=center, [0.5,0]=bottom-center)", "color": "[r, g, b, a] (sRGB 0..1)", "layer": "i32", "texture": "string|null", "flip_x": "bool", "flip_y": "bool", "pixel_art": "bool", "sheet_grid": "[cols, rows]", "frame": "u32", "blend_mode": "alpha|additive", "parallax_factor": "[px, py]", "uv_scale": "[su, sv]", "uv_offset": "[ou, ov]", "y_sort": "bool", "y_sort_offset": "f32 (local Y foot offset for y_sort)", "nine_slice": "[l, t, r, b]|null", "clip_rect": "[x, y, w, h]|null", "shader": "string|null", "shader_params": "[x, y, z, w]" },
+                        "sprite": { "size": "[w, h]", "pivot": "[px, py] ([0.5,0.5]=center, [0.5,0]=bottom-center)", "color": "[r, g, b, a] (sRGB 0..1)", "layer": "i32", "texture": "string|null", "flip_x": "bool", "flip_y": "bool", "pixel_art": "bool", "sheet_grid": "[cols, rows]", "frame": "u32", "blend_mode": "alpha|additive", "parallax_factor": "[px, py]", "uv_scale": "[su, sv]", "uv_offset": "[ou, ov]", "y_sort": "bool", "y_sort_offset": "f32 (local Y foot offset for y_sort)", "nine_slice": "[l, t, r, b]|null", "clip_rect": "[x, y, w, h]|null", "shader": "string|null (supports 'builtin:flash', 'builtin:outline', 'builtin:palette_swap' or relative .wgsl)", "shader_params": "[x, y, z, w]" },
                         "animation": {
                             "fps": "f32",
                             "start_frame": "u32",
@@ -1220,30 +1291,15 @@ impl EngineRuntime {
                             "current_clip": "string|null",
                             "clips": { "clip_name": { "start_frame": "u32", "end_frame": "u32", "fps": "f32", "looping": "bool" } }
                         },
-                        "tilemap": { "tile_size": "[w, h]", "tileset": "string|null", "sheet_grid": "[cols, rows]", "pixel_art": "bool", "layer": "i32", "solid": "bool", "solid_tiles": "[u32]", "tiles": "[[col, row, id]]" },
-                        "particles": { "emitting": "bool", "one_shot": "bool", "rate": "f32", "max_particles": "u32", "lifetime": "[min, max]", "speed": "[min, max]", "direction_deg": "f32", "spread_deg": "f32", "gravity": "[gx, gy]", "size_start": "f32", "size_end": "f32", "color_start": "[r,g,b,a]", "color_end": "[r,g,b,a]", "layer": "i32", "blend_mode": "alpha|additive", "texture": "string|null", "pixel_art": "bool", "local_space": "bool" },
-                        "ui": {
-                            "anchor": "top_left|top_center|top_right|center_left|center|center_right|bottom_left|bottom_center|bottom_right",
-                            "offset": "[x, y]",
-                            "size": "[w, h]",
-                            "layer": "i32",
-                            "visible": "bool",
-                            "show_focus_ring": "bool",
-                            "focus_color": "[r, g, b, a]",
-                            "kind": "panel|label|progress_bar|button|image|hbox|vbox|margin",
-                            "label_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "font": "string|null", "align": "left|center|right", "wrap": "bool", "visible_chars": "u32|null", "shadow_color": "[r, g, b, a]|null", "shadow_offset": "[x, y]" },
-                            "panel_fields": { "color": "[r, g, b, a]", "border_color": "[r, g, b, a]", "border_width": "f32", "corner_radius": "f32", "texture": "string|null", "pixel_art": "bool", "nine_slice": "[l, t, r, b]|null", "shadow_color": "[r, g, b, a]|null", "shadow_offset": "[x, y]" },
-                            "progress_bar_fields": { "value": "f32", "max": "f32", "fill_color": "[r, g, b, a]", "bg_color": "[r, g, b, a]" },
-                            "button_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "hover_color": "[r, g, b, a]", "pressed_color": "[r, g, b, a]|null", "border_color": "[r, g, b, a]", "border_width": "f32", "corner_radius": "f32", "text_color": "[r, g, b, a]", "event": "string", "font": "string|null", "texture": "string|null", "pixel_art": "bool", "nine_slice": "[l, t, r, b]|null" },
-                            "image_fields": { "texture": "string", "color": "[r, g, b, a]", "pixel_art": "bool", "sheet_grid": "[cols, rows]", "frame": "u32", "nine_slice": "[l, t, r, b]|null" },
-                            "container_fields": { "spacing": "f32", "padding": "f32|[h, v]|[l, t, r, b]", "bg_color": "[r, g, b, a]" }
-                        },
+                        "tilemap": { "tile_size": "[w, h]", "tileset": "string|null", "sheet_grid": "[cols, rows]", "pixel_art": "bool", "layer": "i32", "solid": "bool", "solid_tiles": "[u32]", "tiles": "[[col, row, id]]", "set_tiles_extras": "fill_rects: [{x0,y0,x1,y1,tile}], autotile: { nine_slice?: [tl,top,tr,l,c,r,bl,bot,br], mapping?: [16 u32], match_tiles?: [u32] }" },
+                        "particles": { "emitting": "bool", "one_shot": "bool", "auto_despawn": "bool", "rate": "f32", "max_particles": "u32", "lifetime": "[min, max]", "speed": "[min, max]", "direction_deg": "f32", "spread_deg": "f32", "gravity": "[gx, gy]", "size_start": "f32", "size_end": "f32", "color_start": "[r,g,b,a]", "color_end": "[r,g,b,a]", "layer": "i32", "blend_mode": "alpha|additive", "texture": "string|null", "pixel_art": "bool", "local_space": "bool" },
+                        "ui": ui_schema,
                         "mesh": { "kind": "cube|plane|pyramid", "color": "[r, g, b, a]", "unlit": "bool" },
                         "velocity": { "linear": "[vx, vy, vz]", "angular_deg": "[ax, ay, az]" },
-                        "collider2d": { "shape": "box|circle", "radius": "f32", "half_extents": "[hw, hh]", "offset": "[ox, oy]", "is_static": "bool", "is_trigger": "bool", "is_one_way": "bool", "ccd": "bool", "restitution": "f32", "layer": "u32", "mask": "u32" },
+                        "collider2d": { "shape": "box|circle", "radius": "f32", "half_extents": "[hw, hh]", "offset": "[ox, oy]", "is_static": "bool", "is_kinematic": "bool", "is_trigger": "bool", "is_one_way": "bool", "ccd": "bool", "restitution": "f32", "layer": "u32", "mask": "u32" },
                         "rigidbody2d": { "gravity_scale": "f32", "drag": "f32", "max_speed": "f32", "mass": "f32", "friction": "f32" },
                         "camera": { "mode": "ortho2d|perspective3d", "zoom": "f32", "virtual_width": "f32|null", "virtual_height": "f32|null", "aspect_mode": "expand|fit|cover", "fov_deg": "f32", "target": "[x, y, z]", "active": "bool", "clear_color": "[r, g, b, a] (sRGB 0..1)", "follow_target": "string|null", "follow_smooth": "f32", "bounds_min": "[x, y]|null", "bounds_max": "[x, y]|null" },
-                        "light2d": { "color": "[r, g, b]", "intensity": "f32", "radius": "f32", "enabled": "bool" },
+                        "light2d": { "color": "[r, g, b]", "intensity": "f32", "radius": "f32", "enabled": "bool", "cone_angle_deg": "f32 (0=omni, <360=spotlight)", "direction_deg": "f32", "cone_softness": "f32 (0..1)" },
                         "anim_player": { "current_clip": "string", "playing": "bool", "speed": "f32", "clips": "{ clip: { duration, looping, tracks, events } }" },
                         "script_path": "string|null",
                         "script_params": "{ key: number|bool|string|array|map }"
@@ -1275,7 +1331,9 @@ impl EngineRuntime {
                             "keyframes": [{ "t": "0.0..=1.0", "easing": "ease_in_out", "layer_transforms": "{ layer: { translate, rotate_deg, scale, pivot } }", "layer_opacities": "{ layer: 0.0..=1.0 }", "hide_layers": ["layer"], "show_layers": ["layer"] }]
                         },
                         "frame_overrides": ["layer_transforms", "layer_opacities", "hide_layers", "show_layers", "extra_layers"],
-                        "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "width": "u32", "height": "u32", "frame_size": "[fw, fh]", "sheet_grid": "[cols, rows]", "frame_count": "usize", "pixel_art": false }
+                        "scatters": [{ "name": "optional string", "seed": "u64", "count": "1..=512", "region": "[x, y, w, h]", "min_distance": "f32", "scale_range": "[min, max]", "rotation_range_deg": "[min, max]", "clip_to_previous": "bool", "layers": ["ArtLayer"] }],
+                        "variants": [{ "suffix": "_fire", "palette": "optional palette", "color_overrides": "{ layer_or_color_key: replacement_color }", "hide_layers": ["layer"], "show_layers": ["layer"] }],
+                        "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "width": "u32", "height": "u32", "frame_size": "[fw, fh]", "sheet_grid": "[cols, rows]", "frame_count": "usize", "variants": "[{ suffix, path, saved_path, ... }]", "pixel_art": false }
                     },
                     "sfx": {
                         "tool": "generate_sfx",
@@ -1295,15 +1353,53 @@ impl EngineRuntime {
                         "formats": [".wav", ".music.ron"],
                         "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "duration": "f32", "bpm": "f32", "bars": "u32", "seamless_loop": "bool", "sample_rate": "u32", "channels": 2, "peak": "f32", "rms": "f32", "crest_factor": "f32", "waveform": "string" }
                     },
+                    "conventions": {
+                        "moving_platform_2d": "Drive 2D moving platforms either via set_position_2d(...) with velocity: null and collider2d: { is_static: true } (or is_kinematic: true), OR via Velocity without set_position_2d. Never mix set_vx/set_vy and set_position_2d on the same entity.",
+                        "auto_collider3d": "Defaults to is_static: true unless a Dynamic/Kinematic RigidBody3D is present on the entity.",
+                        "run_input_sequence": "Each step uses { frames: int, keys_down?: [string], keys_up?: [string], clear_all?: bool }.",
+                        "write_script": "Requires { path: string, source: string }."
+                    },
+                    "design_and_pacing_tools": {
+                        "set_story_bible": "Lock story_bible.ron first using Verbalized Sampling (>= 5 title_candidates), teleological ending_hook, >= 3 grounded_details, and character voice rules.",
+                        "set_pacing_spec": "Lock pacing_spec.ron before building levels: target_playtime_minutes, multi-phase tension/verb/rule_breaker arc, traversal speed-to-span math, combat TTK, economy Sources/Sinks, and progression_graph BFS.",
+                        "simulate_pacing": "Run headless Monte-Carlo pacing simulation (speedrunner/average/cautious), world-span check, .rhai monolith audit, and multi_scene_chain playtests."
+                    },
+                    "quality_and_layout_tools": {
+                        "set_art_direction": "Write art_direction.ron before generating assets or UI.",
+                        "audit_slop": "Run static + visual anti-slop, design/narrative/pacing contracts, contrast, style-consistency, and spatial/UI quality checks.",
+                        "inspect_scene_layout": "Detect floating/sunken props, collider overlaps, collider mismatches, and 2D y_sort mistakes.",
+                        "scatter_entities": "Deterministic spatial scattering with min_spacing, avoid_overlap, and snap_to_surface.",
+                        "validate_project": "Validate all scripts, asset paths across scenes/prefabs, and collider overlap sanity.",
+                        "inspect_ui_layout": "Inspect screen-space UI rects for out-of-bounds, text overflows, and interactive/panel overlaps."
+                    },
+                    "recommended_workflow": [
+                        "1. Call get_engine_api, set_art_direction, set_story_bible, and set_pacing_spec before writing content.",
+                        "2. Build a 1-scene Vertical Slice first (movement, win/lose, UI, audio, verify_playtest) before scaling.",
+                        "3. For multi-stage/40m games, split levels into scenes/*.ron, keep tables in data/*.ron, and keep .rhai modules under ~500 lines (prefer builtin platformer2d / topdown2d / third_person3d + dialogue / quest_tracker).",
+                        "4. Verify multi-scene progression and balance with simulate_pacing, validate_project, inspect_scene_layout, inspect_ui_layout, audit_slop, and verify_playtest before export_game."
+                    ],
                     "example_script": "fn on_update(dt) {\n  let spd = get_param_or(\"speed\", 220.0);\n  let vx = 0.0;\n  if is_action_down(\"move_right\") { vx += spd; set_flip_x(false); }\n  if is_action_down(\"move_left\") { vx -= spd; set_flip_x(true); }\n  set_vx(vx);\n  if is_action_just_pressed(\"jump\") && is_grounded() { set_vy(460.0); play_sfx(\"assets/audio/jump.wav\", 0.6); }\n}"
                 });
+                let mut api = api;
+                for extra in [
+                    tools3d::engine_api_3d_section(),
+                    gameplay::engine_api_gameplay_section(),
+                    composite::engine_api_composite_section(),
+                    playtest::engine_api_playtest_section(),
+                ] {
+                    if let (Some(base_obj), Value::Object(ext_obj)) = (api.as_object_mut(), extra) {
+                        for (k, v) in ext_obj {
+                            base_obj.insert(k, v);
+                        }
+                    }
+                }
                 Ok((api, None))
             }
             other => Err(format!("Unknown tool: {other}")),
         }
     }
 
-    fn resolve_project_path(&self, rel: &str) -> Result<PathBuf, String> {
+    pub(crate) fn resolve_project_path(&self, rel: &str) -> Result<PathBuf, String> {
         let p = PathBuf::from(rel);
         if p.is_absolute() {
             return Ok(p);
@@ -1314,6 +1410,405 @@ impl EngineRuntime {
             .as_ref()
             .ok_or_else(|| String::from("No project loaded"))?;
         Ok(root.join(p))
+    }
+
+    fn validate_project_impl(&self, args: &Value) -> Result<Value, String> {
+        let mut errors: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut scripts_checked = 0usize;
+        let mut scenes_checked = 0usize;
+        let mut prefabs_checked = 0usize;
+
+        let target_scene = if let Some(rel) = args.get("scene_path").and_then(|v| v.as_str()) {
+            let raw = self
+                .world
+                .read_project_string(rel)
+                .map_err(|e| e.to_string())?;
+            let parsed: SceneData =
+                ron::from_str(&raw).map_err(|e| format!("Failed to parse {rel}: {e}"))?;
+            parsed
+        } else {
+            self.world.to_scene_data()
+        };
+
+        if let Some(cfg) = &self.world.project_config {
+            if let Some(font) = &cfg.default_font {
+                let trimmed = font.trim();
+                if !trimmed.is_empty()
+                    && trimmed != "system"
+                    && !asset_exists_in_world(&self.world, trimmed)
+                {
+                    errors.push(format!("project.ron default_font not found: {trimmed}"));
+                }
+            }
+            if let Some(logo) = &cfg.startup.custom_logo_path {
+                let trimmed = logo.trim();
+                if !trimmed.is_empty() && !asset_exists_in_world(&self.world, trimmed) {
+                    errors.push(format!(
+                        "project.ron startup.custom_logo_path not found: {trimmed}"
+                    ));
+                }
+            }
+            if let Some(icon) = &cfg.android.icon_path {
+                let trimmed = icon.trim();
+                if !trimmed.is_empty() && !asset_exists_in_world(&self.world, trimmed) {
+                    errors.push(format!("project.ron android.icon_path not found: {trimmed}"));
+                }
+            }
+        }
+
+        let mut scene_entity_names: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut seen_names: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut active_cameras = 0usize;
+
+        for ent in &target_scene.entities {
+            scene_entity_names.insert(ent.name.clone());
+            *seen_names.entry(ent.name.clone()).or_insert(0) += 1;
+            if let Some(cam) = &ent.camera
+                && cam.active
+                && ent.active
+            {
+                active_cameras += 1;
+            }
+            validate_entity_assets(ent, &format!("scene:{}", ent.name), &self.world, &mut errors);
+        }
+        if active_cameras == 0 {
+            warnings.push(String::from("Scene has no active Camera entity"));
+        }
+        for (name, count) in &seen_names {
+            if *count > 1 && !name.is_empty() {
+                warnings.push(format!("Duplicate entity name '{name}' ({count} instances)"));
+            }
+        }
+
+        if let Some(root) = &self.world.project_root {
+            let scripts_dir = root.join("scripts");
+            if scripts_dir.is_dir() {
+                let mut rhai_files = Vec::new();
+                collect_files_by_ext(&scripts_dir, "rhai", &mut rhai_files);
+                for file in rhai_files {
+                    scripts_checked += 1;
+                    let rel = file
+                        .strip_prefix(root)
+                        .unwrap_or(&file)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    match fs::read_to_string(&file) {
+                        Ok(src) => {
+                            if let Err(err) = self.scripts.validate_source(&src) {
+                                errors.push(format!("Script compile error in {rel}: {err}"));
+                            }
+                            for fn_name in ["play_sfx", "play_sfx_at", "play_music", "crossfade_music", "play_ambient"] {
+                                for p in extract_rhai_string_calls(&src, fn_name) {
+                                    if !asset_exists_in_world(&self.world, &p) {
+                                        errors.push(format!("{rel}: {fn_name}(\"{p}\") missing asset"));
+                                    }
+                                }
+                            }
+                            for p in extract_rhai_string_calls(&src, "spawn_prefab") {
+                                if !asset_exists_in_world(&self.world, &p) {
+                                    errors.push(format!("{rel}: spawn_prefab(\"{p}\") missing prefab"));
+                                }
+                            }
+                            for fn_name in ["load_scene", "load_scene_additive", "transition_to_scene"] {
+                                for p in extract_rhai_string_calls(&src, fn_name) {
+                                    if !asset_exists_in_world(&self.world, &p) {
+                                        errors.push(format!("{rel}: {fn_name}(\"{p}\") missing scene"));
+                                    }
+                                }
+                            }
+                            if args.get("scene_path").is_none() {
+                                for fn_name in ["find_id", "find_by_name", "set_ui_text", "set_ui_visible", "set_ui_group_visible"] {
+                                    for name in extract_rhai_string_calls(&src, fn_name) {
+                                        if !scene_entity_names.contains(&name) {
+                                            warnings.push(format!(
+                                                "{rel}: {fn_name}(\"{name}\") not found in active scene"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            errors.push(format!("Cannot read script {rel}: {err}"));
+                        }
+                    }
+                }
+            }
+
+            let scenes_dir = root.join("scenes");
+            if scenes_dir.is_dir() {
+                let mut scene_files = Vec::new();
+                collect_files_by_ext(&scenes_dir, "ron", &mut scene_files);
+                for file in scene_files {
+                    scenes_checked += 1;
+                    let rel = file
+                        .strip_prefix(root)
+                        .unwrap_or(&file)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    match fs::read_to_string(&file).and_then(|s| {
+                        ron::from_str::<SceneData>(&s)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                    }) {
+                        Ok(sc) => {
+                            for ent in &sc.entities {
+                                validate_entity_assets(
+                                    ent,
+                                    &format!("{rel}:{}", ent.name),
+                                    &self.world,
+                                    &mut errors,
+                                );
+                            }
+                        }
+                        Err(err) => errors.push(format!("Scene parse error in {rel}: {err}")),
+                    }
+                }
+            }
+
+            let prefabs_dir = root.join("prefabs");
+            if prefabs_dir.is_dir() {
+                let mut prefab_files = Vec::new();
+                collect_files_by_ext(&prefabs_dir, "ron", &mut prefab_files);
+                for file in prefab_files {
+                    prefabs_checked += 1;
+                    let rel = file
+                        .strip_prefix(root)
+                        .unwrap_or(&file)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let Ok(raw) = fs::read_to_string(&file) else {
+                        errors.push(format!("Cannot read prefab {rel}"));
+                        continue;
+                    };
+                    if let Ok(prefab) = ron::from_str::<PrefabData>(&raw) {
+                        validate_entity_assets(
+                            &prefab.root,
+                            &format!("{rel}:{}", prefab.root.name),
+                            &self.world,
+                            &mut errors,
+                        );
+                        for ch in &prefab.children {
+                            validate_entity_assets(
+                                ch,
+                                &format!("{rel}:{}", ch.name),
+                                &self.world,
+                                &mut errors,
+                            );
+                        }
+                    } else if let Ok(ent) = ron::from_str::<EntityData>(&raw) {
+                        validate_entity_assets(
+                            &ent,
+                            &format!("{rel}:{}", ent.name),
+                            &self.world,
+                            &mut errors,
+                        );
+                    } else {
+                        errors.push(format!("Prefab parse error in {rel}"));
+                    }
+                }
+            }
+            let sb_path = root.join("story_bible.ron");
+            if sb_path.is_file() {
+                match fs::read_to_string(&sb_path)
+                    .ok()
+                    .and_then(|s| ron::from_str::<design_pipeline::StoryBibleSpec>(&s).ok())
+                {
+                    Some(sb) => {
+                        let (sb_errs, sb_warns) = design_pipeline::validate_story_bible(&sb);
+                        errors.extend(sb_errs);
+                        warnings.extend(sb_warns);
+                    }
+                    None => errors.push(String::from("story_bible.ron exists but failed to parse")),
+                }
+            }
+            let ps_path = root.join("pacing_spec.ron");
+            if ps_path.is_file() {
+                match fs::read_to_string(&ps_path)
+                    .ok()
+                    .and_then(|s| ron::from_str::<design_pipeline::PacingSpec>(&s).ok())
+                {
+                    Some(ps) => {
+                        let analysis = design_pipeline::analyze_pacing_spec(&ps, Some(root), 80);
+                        errors.extend(analysis.blockers);
+                        warnings.extend(analysis.warnings);
+                    }
+                    None => errors.push(String::from("pacing_spec.ron exists but failed to parse")),
+                }
+            }
+        }
+
+        if args.get("scene_path").is_none() {
+            let overlaps = collect_initial_collider_overlaps(&self.world);
+            for (a, b) in overlaps {
+                warnings.push(format!(
+                    "Initial collider overlap between '{a}' and '{b}'"
+                ));
+            }
+        }
+
+        Ok(json!({
+            "ok": errors.is_empty(),
+            "error_count": errors.len(),
+            "warning_count": warnings.len(),
+            "errors": errors,
+            "warnings": warnings,
+            "stats": {
+                "entities": target_scene.entities.len(),
+                "scripts_checked": scripts_checked,
+                "scenes_checked": scenes_checked,
+                "prefabs_checked": prefabs_checked,
+            }
+        }))
+    }
+
+    pub(crate) fn inspect_ui_layout_impl(&self, args: &Value) -> Value {
+        let w = args
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .map(|v| v.max(1) as u32)
+            .unwrap_or_else(|| self.world.viewport_size[0].max(1));
+        let h = args
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .map(|v| v.max(1) as u32)
+            .unwrap_or_else(|| self.world.viewport_size[1].max(1));
+        let vw = w as f32;
+        let vh = h as f32;
+        let safe_rect = self.world.compute_camera_viewport_rect(vw, vh);
+        let resolved = self.world.resolve_all_ui_rects(vw, vh);
+
+        let mut elements = Vec::new();
+        let mut interactive: Vec<(u64, String, [f32; 4])> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        for (meta, ui) in self.world.ecs.query::<(&EntityMeta, &UiElement)>().iter() {
+            if !ui.visible || !self.world.is_entity_active_in_hierarchy(meta.id) {
+                continue;
+            }
+            let Some(&(rect, scale)) = resolved.get(&meta.id) else {
+                continue;
+            };
+            let out_of_bounds = rect[0] < safe_rect[0] - 2.0
+                || rect[1] < safe_rect[1] - 2.0
+                || rect[0] + rect[2] > safe_rect[0] + safe_rect[2] + 2.0
+                || rect[1] + rect[3] > safe_rect[1] + safe_rect[3] + 2.0;
+            if out_of_bounds {
+                warnings.push(format!(
+                    "UI '{}' rect [{:.1}, {:.1}, {:.1}, {:.1}] extends outside safe_rect [{:.1}, {:.1}, {:.1}, {:.1}]",
+                    meta.name, rect[0], rect[1], rect[2], rect[3],
+                    safe_rect[0], safe_rect[1], safe_rect[2], safe_rect[3]
+                ));
+            }
+            let text_overflow = match &ui.kind {
+                UiKind::Label {
+                    text,
+                    font_size,
+                    wrap,
+                    ..
+                } if !wrap && !text.is_empty() => {
+                    let est_w = text.chars().count() as f32 * (*font_size * scale) * 0.54;
+                    est_w > rect[2] * 1.05
+                }
+                UiKind::Button {
+                    text, font_size, ..
+                } if !text.is_empty() => {
+                    let est_w = text.chars().count() as f32 * (*font_size * scale) * 0.54;
+                    est_w > rect[2] * 1.05
+                }
+                _ => false,
+            };
+            if text_overflow {
+                warnings.push(format!(
+                    "UI '{}' text may overflow width {:.1}",
+                    meta.name, rect[2]
+                ));
+            }
+            let kind_name = match &ui.kind {
+                UiKind::Panel { .. } => "panel",
+                UiKind::Label { .. } => "label",
+                UiKind::ProgressBar { .. } => "progress_bar",
+                UiKind::Button { .. } => "button",
+                UiKind::Image { .. } => "image",
+                UiKind::HBox { .. } => "hbox",
+                UiKind::VBox { .. } => "vbox",
+                UiKind::Margin { .. } => "margin",
+                UiKind::ScrollContainer { .. } => "scroll_container",
+                UiKind::GridContainer { .. } => "grid_container",
+                UiKind::Slider { .. } => "slider",
+                UiKind::Toggle { .. } => "toggle",
+                UiKind::TextInput { .. } => "text_input",
+            };
+            if matches!(
+                ui.kind,
+                UiKind::Button { .. }
+                    | UiKind::Slider { .. }
+                    | UiKind::Toggle { .. }
+                    | UiKind::TextInput { .. }
+            ) {
+                interactive.push((meta.id, meta.name.clone(), rect));
+            }
+            elements.push(json!({
+                "id": meta.id,
+                "name": meta.name,
+                "kind": kind_name,
+                "layer": ui.layer,
+                "anchor": format!("{:?}", ui.anchor),
+                "rect": rect,
+                "scale": scale,
+                "out_of_bounds": out_of_bounds,
+                "text_overflow": text_overflow,
+            }));
+        }
+
+        interactive.sort_by_key(|(id, _, _)| *id);
+        let mut overlaps = Vec::new();
+        for i in 0..interactive.len() {
+            for j in (i + 1)..interactive.len() {
+                let (_, ref na, ra) = interactive[i];
+                let (_, ref nb, rb) = interactive[j];
+                let ix0 = ra[0].max(rb[0]);
+                let iy0 = ra[1].max(rb[1]);
+                let ix1 = (ra[0] + ra[2]).min(rb[0] + rb[2]);
+                let iy1 = (ra[1] + ra[3]).min(rb[1] + rb[3]);
+                if ix1 - ix0 > 2.0 && iy1 - iy0 > 2.0 {
+                    warnings.push(format!(
+                        "Interactive UI overlap between '{na}' and '{nb}'"
+                    ));
+                    overlaps.push(json!({
+                        "a": na,
+                        "b": nb,
+                        "rect": [ix0, iy0, ix1 - ix0, iy1 - iy0],
+                    }));
+                }
+            }
+        }
+
+        let panel_overlaps_raw = anti_slop::collect_ui_panel_overlaps(&self.world, vw, vh);
+        let mut panel_overlaps = Vec::with_capacity(panel_overlaps_raw.len());
+        for (na, nb, rect, kind) in panel_overlaps_raw {
+            warnings.push(format!(
+                "Cross-hierarchy UI overlap ({kind}) between '{na}' and '{nb}'"
+            ));
+            panel_overlaps.push(json!({
+                "a": na,
+                "b": nb,
+                "kind": kind,
+                "rect": rect,
+            }));
+        }
+
+        json!({
+            "viewport": [w, h],
+            "safe_rect": safe_rect,
+            "visible_count": elements.len(),
+            "elements": elements,
+            "overlaps": overlaps,
+            "panel_overlaps": panel_overlaps,
+            "warnings": warnings,
+        })
     }
 }
 
@@ -1363,7 +1858,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
     Ok(count)
 }
 
-fn json_to_script_value(v: &Value) -> ScriptValue {
+pub(crate) fn json_to_script_value(v: &Value) -> ScriptValue {
     if let Some(b) = v.as_bool() {
         ScriptValue::Bool(b)
     } else if let Some(i) = v.as_i64() {
@@ -1467,6 +1962,159 @@ fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing string argument '{key}'"))
 }
 
+pub(crate) fn spawn_entity_from_value(
+    world: &mut EngineWorld,
+    args: &Value,
+    default_name: &str,
+) -> Result<u64, String> {
+    let mut data = EntityData::new_empty(
+        0,
+        args.get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_name),
+    );
+    apply_entity_patch(world, &mut data, args)?;
+    let id = world.spawn_from_data(data);
+    spatial::apply_post_spawn_spatial_opts(world, id, args);
+    Ok(id)
+}
+
+pub(crate) fn apply_scene_settings_patch(world: &mut EngineWorld, args: &Value) {
+    if let Some(l2d) = args.get("light2d_ambient") {
+        world.light2d_ambient = if l2d.is_null() {
+            None
+        } else {
+            parse_color(l2d)
+        };
+    }
+    if let Some(pp) = args.get("post_process") {
+        if pp.is_null() {
+            world.post_process = flopr_core::PostProcessSettings::default();
+        } else {
+            if let Some(v) = pp.get("bloom_intensity").and_then(|v| v.as_f64()) {
+                world.post_process.bloom_intensity = v.max(0.0) as f32;
+            }
+            if let Some(v) = pp.get("bloom_threshold").and_then(|v| v.as_f64()) {
+                world.post_process.bloom_threshold = v.max(0.0) as f32;
+            }
+            if let Some(v) = pp.get("vignette").and_then(|v| v.as_f64()) {
+                world.post_process.vignette = v.max(0.0) as f32;
+            }
+            if let Some(v) = pp.get("chromatic_aberration").and_then(|v| v.as_f64()) {
+                world.post_process.chromatic_aberration = v as f32;
+            }
+            if let Some(tint) = pp.get("tint").and_then(parse_color) {
+                world.post_process.tint = tint;
+            }
+        }
+    }
+    if let Some(amb) = args.get("ambient_color").and_then(parse_vec3) {
+        world.ambient_color = amb;
+    }
+    if let Some(ld) = args.get("light_dir").and_then(parse_vec3) {
+        world.light_dir = ld;
+    }
+    tools3d::apply_scene_settings_3d(world, args);
+}
+
+pub(crate) fn apply_tilemap_ops(tm: &mut TileMap2D, args: &Value) -> usize {
+    if let Some(arr) = args.get("tiles").and_then(|v| v.as_array()) {
+        for entry in arr {
+            if let Some(items) = entry.as_array()
+                && items.len() >= 3
+                && let (Some(c), Some(r), Some(tid)) = (
+                    items[0].as_i64(),
+                    items[1].as_i64(),
+                    items[2].as_u64(),
+                )
+            {
+                tm.tiles.insert((c as i32, r as i32), tid as u32);
+            }
+        }
+    }
+    if let Some(arr) = args.get("clear").and_then(|v| v.as_array()) {
+        for entry in arr {
+            if let Some(items) = entry.as_array()
+                && items.len() >= 2
+                && let (Some(c), Some(r)) = (items[0].as_i64(), items[1].as_i64())
+            {
+                tm.tiles.remove(&(c as i32, r as i32));
+            }
+        }
+    }
+    if let Some(rect) = args.get("fill_rect").and_then(|v| v.as_object()) {
+        apply_fill_rect_obj(tm, rect);
+    }
+    if let Some(rects) = args.get("fill_rects").and_then(|v| v.as_array()) {
+        for rect_val in rects {
+            if let Some(rect) = rect_val.as_object() {
+                apply_fill_rect_obj(tm, rect);
+            }
+        }
+    }
+    let mut autotiled = 0usize;
+    if let Some(at) = args.get("autotile").and_then(|v| v.as_object()) {
+        let match_tiles: Vec<u32> = at
+            .get("match_tiles")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|u| u as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(ns) = at.get("nine_slice").and_then(|v| v.as_array())
+            && ns.len() >= 9
+        {
+            let mut tiles9 = [0u32; 9];
+            let mut ok = true;
+            for (i, slot) in tiles9.iter_mut().enumerate() {
+                if let Some(u) = ns[i].as_u64() {
+                    *slot = u as u32;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                autotiled = flopr_core::apply_autotile_9slice(tm, tiles9, &match_tiles);
+            }
+        } else if let Some(mp) = at.get("mapping").and_then(|v| v.as_array())
+            && mp.len() >= 16
+        {
+            let mut map16 = [0u32; 16];
+            let mut ok = true;
+            for (i, slot) in map16.iter_mut().enumerate() {
+                if let Some(u) = mp[i].as_u64() {
+                    *slot = u as u32;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                autotiled = flopr_core::apply_autotile_with_count(tm, &map16, &match_tiles);
+            }
+        }
+    }
+    autotiled
+}
+
+fn apply_fill_rect_obj(tm: &mut TileMap2D, rect: &serde_json::Map<String, Value>) {
+    let x0 = rect.get("x0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let y0 = rect.get("y0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let x1 = rect.get("x1").and_then(|v| v.as_i64()).unwrap_or(x0 as i64) as i32;
+    let y1 = rect.get("y1").and_then(|v| v.as_i64()).unwrap_or(y0 as i64) as i32;
+    let tile = rect.get("tile").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let (lx, hx) = (x0.min(x1), x0.max(x1));
+    let (ly, hy) = (y0.min(y1), y0.max(y1));
+    for c in lx..=hx {
+        for r in ly..=hy {
+            tm.tiles.insert((c, r), tile);
+        }
+    }
+}
+
 fn resolve_target_id(world: &EngineWorld, args: &Value) -> Result<u64, String> {
     if let Some(id) = args.get("id").and_then(|v| v.as_u64()) {
         return Ok(id);
@@ -1479,7 +2127,7 @@ fn resolve_target_id(world: &EngineWorld, args: &Value) -> Result<u64, String> {
     Err(String::from("Provide either 'id' or 'name'"))
 }
 
-fn parse_view_mode(raw: Option<&str>) -> ViewMode {
+pub(crate) fn parse_view_mode(raw: Option<&str>) -> ViewMode {
     match raw.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("3d") | Some("mode3d") => ViewMode::Mode3D,
         _ => ViewMode::Mode2D,
@@ -1543,6 +2191,19 @@ fn parse_color(v: &Value) -> Option<[f32; 4]> {
     }
 }
 
+fn parse_vec2_spacing(v: Option<&Value>) -> Option<[f32; 2]> {
+    let val = v?;
+    if let Some(n) = val.as_f64() {
+        return Some([n as f32, n as f32]);
+    }
+    let arr = val.as_array()?;
+    if arr.len() >= 2 {
+        Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32])
+    } else {
+        None
+    }
+}
+
 fn parse_padding(v: Option<&Value>) -> Option<[f32; 4]> {
     let val = v?;
     if let Some(n) = val.as_f64() {
@@ -1587,7 +2248,7 @@ fn parse_ui_anchor(s: &str) -> UiAnchor {
     }
 }
 
-fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) -> Result<(), String> {
+pub(crate) fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) -> Result<(), String> {
     if let Some(name) = args
         .get("new_name")
         .or_else(|| args.get("name"))
@@ -1803,6 +2464,9 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             if let Some(v) = p_val.get("local_space").and_then(|v| v.as_bool()) {
                 em.local_space = v;
             }
+            if let Some(v) = p_val.get("auto_despawn").and_then(|v| v.as_bool()) {
+                em.auto_despawn = v;
+            }
             data.particles = Some(em);
         }
     }
@@ -1952,6 +2616,9 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             if let Some(fc) = ui_val.get("focus_color") {
                 ui.focus_color = if fc.is_null() { None } else { parse_color(fc) };
             }
+            if let Some(us) = ui_val.get("ui_scale").and_then(|v| v.as_f64()) {
+                ui.ui_scale = us as f32;
+            }
             let kind_name = ui_val.get("kind").and_then(|v| v.as_str());
             if let Some(kn) = kind_name {
                 ui.kind = match kn.to_ascii_lowercase().as_str() {
@@ -1987,6 +2654,11 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .get("shadow_offset")
                             .and_then(parse_vec2)
                             .unwrap_or([0.0, 2.0]),
+                        gradient_bottom_color: ui_val.get("gradient_bottom_color").and_then(parse_color),
+                        chamfer: ui_val
+                            .get("chamfer")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0) as f32,
                     },
                     "progress_bar" | "progressbar" => UiKind::ProgressBar {
                         value: ui_val.get("value").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32,
@@ -2088,6 +2760,16 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .or_else(|| ui_val.get("color"))
                             .and_then(parse_color)
                             .unwrap_or([0.0, 0.0, 0.0, 0.0]),
+                        align: ui_val
+                            .get("align")
+                            .and_then(|v| v.as_str())
+                            .and_then(flopr_core::UiAlign::from_str_loose)
+                            .unwrap_or_default(),
+                        justify: ui_val
+                            .get("justify")
+                            .and_then(|v| v.as_str())
+                            .and_then(flopr_core::UiAlign::from_str_loose)
+                            .unwrap_or_default(),
                     },
                     "vbox" => UiKind::VBox {
                         spacing: ui_val.get("spacing").and_then(|v| v.as_f64()).unwrap_or(8.0) as f32,
@@ -2097,6 +2779,16 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .or_else(|| ui_val.get("color"))
                             .and_then(parse_color)
                             .unwrap_or([0.0, 0.0, 0.0, 0.0]),
+                        align: ui_val
+                            .get("align")
+                            .and_then(|v| v.as_str())
+                            .and_then(flopr_core::UiAlign::from_str_loose)
+                            .unwrap_or_default(),
+                        justify: ui_val
+                            .get("justify")
+                            .and_then(|v| v.as_str())
+                            .and_then(flopr_core::UiAlign::from_str_loose)
+                            .unwrap_or_default(),
                     },
                     "margin" => UiKind::Margin {
                         padding: parse_padding(ui_val.get("padding")).unwrap_or([12.0; 4]),
@@ -2127,7 +2819,8 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .get("columns")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(2) as u32,
-                        spacing: [8.0, 8.0],
+                        spacing: parse_vec2_spacing(ui_val.get("spacing"))
+                            .unwrap_or([8.0, 8.0]),
                         padding: parse_padding(ui_val.get("padding")).unwrap_or([8.0; 4]),
                         bg_color: ui_val
                             .get("bg_color")
@@ -2273,6 +2966,11 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .get("shadow_offset")
                             .and_then(parse_vec2)
                             .unwrap_or([0.0, 0.0]),
+                        outline_color: ui_val.get("outline_color").and_then(parse_color),
+                        outline_width: ui_val
+                            .get("outline_width")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0) as f32,
                     },
                 };
             } else {
@@ -2287,6 +2985,8 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         visible_chars,
                         shadow_color,
                         shadow_offset,
+                        outline_color,
+                        outline_width,
                     } => {
                         if let Some(t) = ui_val.get("text").and_then(|v| v.as_str()) {
                             *text = t.to_string();
@@ -2322,6 +3022,12 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         if let Some(so) = ui_val.get("shadow_offset").and_then(parse_vec2) {
                             *shadow_offset = so;
                         }
+                        if let Some(oc) = ui_val.get("outline_color") {
+                            *outline_color = if oc.is_null() { None } else { parse_color(oc) };
+                        }
+                        if let Some(ow) = ui_val.get("outline_width").and_then(|v| v.as_f64()) {
+                            *outline_width = (ow as f32).max(0.0);
+                        }
                     }
                     UiKind::ProgressBar {
                         value,
@@ -2352,6 +3058,8 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         nine_slice,
                         shadow_color,
                         shadow_offset,
+                        gradient_bottom_color,
+                        chamfer,
                     } => {
                         if let Some(c) = ui_val.get("color").and_then(parse_color) {
                             *color = c;
@@ -2386,6 +3094,13 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         }
                         if let Some(so) = ui_val.get("shadow_offset").and_then(parse_vec2) {
                             *shadow_offset = so;
+                        }
+                        if let Some(gc) = ui_val.get("gradient_bottom_color") {
+                            *gradient_bottom_color =
+                                if gc.is_null() { None } else { parse_color(gc) };
+                        }
+                        if let Some(ch) = ui_val.get("chamfer").and_then(|v| v.as_f64()) {
+                            *chamfer = ch as f32;
                         }
                     }
                     UiKind::Button {
@@ -2492,11 +3207,15 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                         spacing,
                         padding,
                         bg_color,
+                        align,
+                        justify,
                     }
                     | UiKind::VBox {
                         spacing,
                         padding,
                         bg_color,
+                        align,
+                        justify,
                     } => {
                         if let Some(s) = ui_val.get("spacing").and_then(|v| v.as_f64()) {
                             *spacing = s as f32;
@@ -2510,6 +3229,20 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                             .and_then(parse_color)
                         {
                             *bg_color = c;
+                        }
+                        if let Some(a) = ui_val
+                            .get("align")
+                            .and_then(|v| v.as_str())
+                            .and_then(flopr_core::UiAlign::from_str_loose)
+                        {
+                            *align = a;
+                        }
+                        if let Some(j) = ui_val
+                            .get("justify")
+                            .and_then(|v| v.as_str())
+                            .and_then(flopr_core::UiAlign::from_str_loose)
+                        {
+                            *justify = j;
                         }
                     }
                     UiKind::Margin { padding, bg_color } => {
@@ -2553,12 +3286,15 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
                     }
                     UiKind::GridContainer {
                         columns,
+                        spacing,
                         padding,
                         bg_color,
-                        ..
                     } => {
                         if let Some(col) = ui_val.get("columns").and_then(|v| v.as_u64()) {
                             *columns = col.max(1) as u32;
+                        }
+                        if let Some(sp) = parse_vec2_spacing(ui_val.get("spacing")) {
+                            *spacing = sp;
                         }
                         if let Some(p) = parse_padding(ui_val.get("padding")) {
                             *padding = p;
@@ -2740,6 +3476,9 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             if let Some(is_static) = c_val.get("is_static").and_then(|v| v.as_bool()) {
                 col.is_static = is_static;
             }
+            if let Some(is_kinematic) = c_val.get("is_kinematic").and_then(|v| v.as_bool()) {
+                col.is_kinematic = is_kinematic;
+            }
             if let Some(is_trigger) = c_val.get("is_trigger").and_then(|v| v.as_bool()) {
                 col.is_trigger = is_trigger;
             }
@@ -2876,6 +3615,15 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             if let Some(en) = l_val.get("enabled").and_then(|v| v.as_bool()) {
                 l.enabled = en;
             }
+            if let Some(ca) = l_val.get("cone_angle_deg").and_then(|v| v.as_f64()) {
+                l.cone_angle_deg = (ca as f32).clamp(0.0, 360.0);
+            }
+            if let Some(dir) = l_val.get("direction_deg").and_then(|v| v.as_f64()) {
+                l.direction_deg = dir as f32;
+            }
+            if let Some(soft) = l_val.get("cone_softness").and_then(|v| v.as_f64()) {
+                l.cone_softness = (soft as f32).clamp(0.0, 1.0);
+            }
             data.light2d = Some(l);
         }
     }
@@ -2937,6 +3685,8 @@ fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, args: &Value) 
             data.script = Some(sc);
         }
     }
+    tools3d::apply_entity_patch_3d(data, args)?;
+    gameplay::apply_entity_patch_gameplay(data, args)?;
     Ok(())
 }
 
@@ -3054,12 +3804,16 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "query_entities",
-            "description": "Query ECS entities and all their components.",
+            "description": "Query ECS entities (strips null component fields by default; use summary:true for ultra-compact list).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name_contains": { "type": "string" },
-                    "tag": { "type": "string" }
+                    "tag": { "type": "string" },
+                    "summary": { "type": "boolean" },
+                    "include_nulls": { "type": "boolean" },
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" }
                 }
             }
         }),
@@ -3081,9 +3835,17 @@ pub fn mcp_tool_definitions() -> Value {
                     "particles": { "type": "object" },
                     "ui": { "type": "object" },
                     "mesh": { "type": "object" },
+                    "terrain3d": { "type": "object" },
+                    "material3d": { "type": "object" },
                     "velocity": { "type": "object" },
                     "collider2d": { "type": "object" },
                     "rigidbody2d": { "type": "object" },
+                    "platformer2d": { "type": "object" },
+                    "topdown2d": { "type": "object" },
+                    "third_person3d": { "type": "object" },
+                    "interactable": { "type": "object" },
+                    "dialogue": { "type": "object" },
+                    "quest_tracker": { "type": "object" },
                     "camera": { "type": "object" },
                     "script_path": { "type": "string" },
                     "script_params": { "type": "object" }
@@ -3122,9 +3884,17 @@ pub fn mcp_tool_definitions() -> Value {
                     "particles": { "type": ["object", "null"] },
                     "ui": { "type": ["object", "null"] },
                     "mesh": { "type": ["object", "null"] },
+                    "terrain3d": { "type": ["object", "null"] },
+                    "material3d": { "type": ["object", "null"] },
                     "velocity": { "type": ["object", "null"] },
                     "collider2d": { "type": ["object", "null"] },
                     "rigidbody2d": { "type": ["object", "null"] },
+                    "platformer2d": { "type": ["object", "null"] },
+                    "topdown2d": { "type": ["object", "null"] },
+                    "third_person3d": { "type": ["object", "null"] },
+                    "interactable": { "type": ["object", "null"] },
+                    "dialogue": { "type": ["object", "null"] },
+                    "quest_tracker": { "type": ["object", "null"] },
                     "camera": { "type": ["object", "null"] },
                     "script_path": { "type": ["string", "null"] },
                     "script_params": { "type": "object" }
@@ -3144,7 +3914,7 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "set_tiles",
-            "description": "Batch paint, clear, or fill_rect tiles on a TileMap2D entity.",
+            "description": "Batch paint, clear, fill_rect(s), or apply 2D autotile (nine_slice or 16-mask) on a TileMap2D entity.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3152,7 +3922,16 @@ pub fn mcp_tool_definitions() -> Value {
                     "name": { "type": "string" },
                     "tiles": { "type": "array" },
                     "clear": { "type": "array" },
-                    "fill_rect": { "type": "object" }
+                    "fill_rect": { "type": "object" },
+                    "fill_rects": { "type": "array", "items": { "type": "object" } },
+                    "autotile": {
+                        "type": "object",
+                        "properties": {
+                            "nine_slice": { "type": "array", "items": { "type": "integer" } },
+                            "mapping": { "type": "array", "items": { "type": "integer" } },
+                            "match_tiles": { "type": "array", "items": { "type": "integer" } }
+                        }
+                    }
                 }
             }
         }),
@@ -3217,6 +3996,7 @@ pub fn mcp_tool_definitions() -> Value {
                 }
             }
         }),
+        sim_seq::tool_definition_run_input_sequence(),
         json!({
             "name": "set_play_state",
             "description": "Start or stop Play mode (stop restores pre-play scene snapshot).",
@@ -3307,6 +4087,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "required": ["path"]
             }
         }),
+        tools3d::tool_definition_generate_model3d(),
         json!({
             "name": "generate_art",
             "description": "Procedurally render stylized non-pixel HD 2D art or spritesheets to PNG using 2D SDFs, smooth-union CSG, auto-normals, cel/soft-bevel/metallic shading, surface textures, tinted outlines, and SSAA.",
@@ -3321,13 +4102,15 @@ pub fn mcp_tool_definitions() -> Value {
                     "light_dir": { "type": "array", "items": { "type": "number" } },
                     "palette": { "type": "string", "enum": ["fantasy", "pastel", "hollow", "cyberpunk", "cozy", "cel_anime"] },
                     "layers": { "type": "array" },
+                    "scatters": { "type": "array" },
+                    "variants": { "type": "array" },
                     "frames": { "type": "array" },
                     "animation": { "type": "object" },
                     "columns": { "type": "integer" },
                     "post_grain": { "type": "number" },
                     "save_spec": { "type": "boolean" }
                 },
-                "required": ["path", "layers"]
+                "required": ["path"]
             }
         }),
         json!({
@@ -3447,7 +4230,352 @@ pub fn mcp_tool_definitions() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "validate_project",
+            "description": "Validate scripts, asset references across scenes/prefabs, and initial scene collider sanity without running simulation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scene_path": { "type": "string", "description": "Optional relative scene RON path to validate instead of the active scene" }
+                }
+            }
+        }),
+        json!({
+            "name": "inspect_ui_layout",
+            "description": "Inspect resolved screen-space rectangles for all visible UI elements, checking safe-area bounds, potential text overflow, interactive widget overlaps, and cross-hierarchy panel overlaps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "description": "Target viewport width in pixels" },
+                    "height": { "type": "integer", "description": "Target viewport height in pixels" }
+                }
+            }
+        }),
+        spatial::tool_definition_scatter_entities(),
+        spatial::tool_definition_inspect_scene_layout(),
+        anti_slop::tool_definition_set_art_direction(),
+        design_pipeline::tool_definition_set_story_bible(),
+        design_pipeline::tool_definition_set_pacing_spec(),
+        design_pipeline::tool_definition_simulate_pacing(),
+        anti_slop::tool_definition_audit_slop(),
+        composite::tool_definition_build_ui_screen(),
+        composite::tool_definition_build_scene_blueprint(),
+        playtest::tool_definition_verify_playtest(),
     ])
+}
+
+fn suffixed_asset_rel(rel: &str, suffix: &str) -> String {
+    let p = Path::new(rel);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("art");
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let file = format!("{stem}{suffix}.{ext}");
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            format!("{}/{file}", parent.to_string_lossy().replace('\\', "/"))
+        }
+        _ => file,
+    }
+}
+
+fn collect_files_by_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_files_by_ext(&path, ext, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
+}
+
+fn asset_exists_in_world(world: &EngineWorld, rel: &str) -> bool {
+    let norm = normalize_rel_path(rel);
+    if norm.is_empty() {
+        return true;
+    }
+    if let Some(pack) = &world.asset_pack
+        && pack.read_bytes(&norm).is_some()
+    {
+        return true;
+    }
+    if let Some(root) = &world.project_root {
+        return root.join(&norm).exists();
+    }
+    false
+}
+
+fn validate_entity_assets(
+    ent: &EntityData,
+    owner: &str,
+    world: &EngineWorld,
+    errors: &mut Vec<String>,
+) {
+    if let Some(sp) = &ent.sprite {
+        if let Some(tex) = &sp.texture {
+            let t = tex.trim();
+            if !t.is_empty() && !asset_exists_in_world(world, t) {
+                errors.push(format!("{owner}: missing sprite texture '{t}'"));
+            }
+        }
+        if let Some(sh) = &sp.shader {
+            let s = sh.trim();
+            if !s.is_empty() && !s.starts_with("builtin:") && !asset_exists_in_world(world, s) {
+                errors.push(format!("{owner}: missing sprite shader '{s}'"));
+            }
+        }
+    }
+    if let Some(tm) = &ent.tilemap
+        && let Some(ts) = &tm.tileset
+    {
+        let t = ts.trim();
+        if !t.is_empty() && !asset_exists_in_world(world, t) {
+            errors.push(format!("{owner}: missing tilemap tileset '{t}'"));
+        }
+    }
+    if let Some(em) = &ent.particles
+        && let Some(tex) = &em.texture
+    {
+        let t = tex.trim();
+        if !t.is_empty() && !asset_exists_in_world(world, t) {
+            errors.push(format!("{owner}: missing particle texture '{t}'"));
+        }
+    }
+    if let Some(ui) = &ent.ui {
+        match &ui.kind {
+            UiKind::Panel { texture, .. } | UiKind::Button { texture, .. } => {
+                if let Some(tex) = texture {
+                    let t = tex.trim();
+                    if !t.is_empty() && !asset_exists_in_world(world, t) {
+                        errors.push(format!("{owner}: missing UI texture '{t}'"));
+                    }
+                }
+            }
+            UiKind::Image { texture, .. } => {
+                let t = texture.trim();
+                if !t.is_empty() && !asset_exists_in_world(world, t) {
+                    errors.push(format!("{owner}: missing UI image texture '{t}'"));
+                }
+            }
+            _ => {}
+        }
+        match &ui.kind {
+            UiKind::Label { font, .. }
+            | UiKind::Button { font, .. }
+            | UiKind::Toggle { font, .. }
+            | UiKind::TextInput { font, .. } => {
+                if let Some(f) = font {
+                    let t = f.trim();
+                    if !t.is_empty() && t != "system" && !asset_exists_in_world(world, t) {
+                        errors.push(format!("{owner}: missing UI font '{t}'"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for sc in ent.all_scripts() {
+        let p = sc.path.trim();
+        if !p.is_empty() && !asset_exists_in_world(world, p) {
+            errors.push(format!("{owner}: missing script '{p}'"));
+        }
+    }
+}
+
+fn extract_rhai_string_calls(src: &str, fn_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = src.as_bytes();
+    let needle = fn_name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if prev_ok && j < bytes.len() && bytes[j] == b'(' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    let mut lit = String::new();
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'"' {
+                            if !lit.is_empty() {
+                                out.push(lit);
+                            }
+                            break;
+                        }
+                        if let Some(ch) = src[j..].chars().next() {
+                            lit.push(ch);
+                            j += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn collect_initial_collider_overlaps(world: &EngineWorld) -> Vec<(String, String)> {
+    struct BodyInfo {
+        id: u64,
+        name: String,
+        center: [f32; 2],
+        he: [f32; 2],
+        circle_r: Option<f32>,
+        cos: f32,
+        sin: f32,
+        is_rot: bool,
+        is_static: bool,
+        layer: u32,
+        mask: u32,
+    }
+    let mut bodies = Vec::new();
+    for (meta, col) in world.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
+        if col.is_trigger || !world.is_entity_active_in_hierarchy(meta.id) {
+            continue;
+        }
+        let wt = world.world_transform(meta.id);
+        let rot_rad = wt.rotation_deg[2].to_radians();
+        let (sin, cos) = rot_rad.sin_cos();
+        let is_rot = matches!(col.shape, ColliderShape2D::Box) && rot_rad.abs() > 1e-4;
+        let ox = col.offset[0] * wt.scale[0];
+        let oy = col.offset[1] * wt.scale[1];
+        let world_off = if rot_rad.abs() > 1e-4 {
+            [ox * cos - oy * sin, ox * sin + oy * cos]
+        } else {
+            [ox, oy]
+        };
+        let circle_r = match col.shape {
+            ColliderShape2D::Box => None,
+            ColliderShape2D::Circle { radius } => {
+                Some((radius * wt.scale[0].abs().max(wt.scale[1].abs())).max(0.5))
+            }
+        };
+        bodies.push(BodyInfo {
+            id: meta.id,
+            name: meta.name.clone(),
+            center: [wt.position[0] + world_off[0], wt.position[1] + world_off[1]],
+            he: [
+                col.half_extents[0] * wt.scale[0].abs(),
+                col.half_extents[1] * wt.scale[1].abs(),
+            ],
+            circle_r,
+            cos,
+            sin,
+            is_rot,
+            is_static: col.is_static,
+            layer: col.layer,
+            mask: col.mask,
+        });
+    }
+    bodies.sort_by_key(|b| b.id);
+    let mut overlaps = Vec::new();
+    for i in 0..bodies.len() {
+        for j in (i + 1)..bodies.len() {
+            let a = &bodies[i];
+            let b = &bodies[j];
+            if a.is_static && b.is_static {
+                continue;
+            }
+            if (a.layer & b.mask) == 0 || (b.layer & a.mask) == 0 {
+                continue;
+            }
+            let hit = match (a.circle_r, b.circle_r) {
+                (Some(ra), Some(rb)) => collide_circle_circle_2d(a.center, ra, b.center, rb),
+                (Some(ra), None) => {
+                    if b.is_rot {
+                        collide_circle_obb_2d(a.center, ra, b.center, b.he, b.cos, b.sin)
+                    } else {
+                        collide_circle_aabb_2d(a.center, ra, b.center, b.he)
+                    }
+                }
+                (None, Some(rb)) => {
+                    let h = if a.is_rot {
+                        collide_circle_obb_2d(b.center, rb, a.center, a.he, a.cos, a.sin)
+                    } else {
+                        collide_circle_aabb_2d(b.center, rb, a.center, a.he)
+                    };
+                    h.map(|(n, d)| ([-n[0], -n[1]], d))
+                }
+                (None, None) => {
+                    if !a.is_rot && !b.is_rot {
+                        collide_aabb_aabb_2d(a.center, a.he, b.center, b.he)
+                    } else {
+                        collide_obb_obb_2d(
+                            a.center, a.he, a.cos, a.sin, b.center, b.he, b.cos, b.sin,
+                        )
+                    }
+                }
+            };
+            if let Some((_, depth)) = hit
+                && depth > 0.5
+            {
+                overlaps.push((a.name.clone(), b.name.clone()));
+            }
+        }
+    }
+    overlaps
+}
+
+fn entity_summary_json(e: &EntityData) -> Value {
+    let mut components: Vec<&'static str> = Vec::new();
+    if e.sprite.is_some() { components.push("sprite"); }
+    if e.animation.is_some() { components.push("animation"); }
+    if e.tilemap.is_some() { components.push("tilemap"); }
+    if e.particles.is_some() { components.push("particles"); }
+    if e.ui.is_some() { components.push("ui"); }
+    if e.mesh.is_some() { components.push("mesh"); }
+    if e.terrain3d.is_some() { components.push("terrain3d"); }
+    if e.material3d.is_some() { components.push("material3d"); }
+    if e.light3d.is_some() { components.push("light3d"); }
+    if e.billboard3d.is_some() { components.push("billboard3d"); }
+    if e.particles3d.is_some() { components.push("particles3d"); }
+    if e.animator3d.is_some() { components.push("animator3d"); }
+    if e.collider3d.is_some() { components.push("collider3d"); }
+    if e.rigidbody3d.is_some() { components.push("rigidbody3d"); }
+    if e.character3d.is_some() { components.push("character3d"); }
+    if e.platformer2d.is_some() { components.push("platformer2d"); }
+    if e.topdown2d.is_some() { components.push("topdown2d"); }
+    if e.third_person3d.is_some() { components.push("third_person3d"); }
+    if e.interactable.is_some() { components.push("interactable"); }
+    if e.dialogue.is_some() { components.push("dialogue"); }
+    if e.quest_tracker.is_some() { components.push("quest_tracker"); }
+    if e.velocity.is_some() { components.push("velocity"); }
+    if e.collider2d.is_some() { components.push("collider2d"); }
+    if e.rigidbody2d.is_some() { components.push("rigidbody2d"); }
+    if e.camera.is_some() { components.push("camera"); }
+    if e.light2d.is_some() { components.push("light2d"); }
+    if e.anim_player.is_some() { components.push("anim_player"); }
+    if e.script.is_some() { components.push("script"); }
+    json!({
+        "id": e.id,
+        "name": e.name,
+        "tag": e.tag,
+        "active": e.active,
+        "parent": e.parent,
+        "position": e.transform.position,
+        "rotation_deg": e.transform.rotation_deg,
+        "scale": e.transform.scale,
+        "components": components,
+    })
 }
 
 pub fn encode_base64(bytes: &[u8]) -> String {
@@ -3502,10 +4630,84 @@ mod tests {
 
         let query = rt.execute_tool("query_entities", &json!({ "name_contains": "Hero" }), None);
         assert!(query.ok);
+        assert_eq!(query.result["count"], 1);
+        assert_eq!(query.result["total_count"], 1);
+        let obj = query.result["entities"][0].as_object().unwrap();
+        assert!(!obj.contains_key("tilemap"));
         let x = query.result["entities"][0]["transform"]["position"][0]
             .as_f64()
             .unwrap();
         assert!((x - 70.0).abs() < 0.01);
+
+        let summary = rt.execute_tool("query_entities", &json!({ "summary": true, "limit": 1 }), None);
+        assert!(summary.ok);
+        assert_eq!(summary.result["entities"][0]["name"], "Hero");
+        assert!(summary.result["entities"][0]["components"].is_array());
+
+        let seq = rt.execute_tool(
+            "run_input_sequence",
+            &json!({
+                "steps": [
+                    { "keys_down": ["d"], "frames": 10 },
+                    { "keys_up": ["d"], "frames": 5 }
+                ]
+            }),
+            None,
+        );
+        assert!(seq.ok, "run_input_sequence failed: {:?}", seq.error);
+        assert_eq!(seq.result["steps_executed"], 2);
+        assert_eq!(seq.result["total_frames"], 15);
+    }
+
+    #[test]
+    fn inspect_ui_layout_reports_cross_hierarchy_panel_overlaps() {
+        let mut rt = EngineRuntime::new_headless();
+        assert!(
+            rt.execute_tool(
+                "spawn_entities",
+                &json!({
+                    "entities": [
+                        {
+                            "name": "HudPanel",
+                            "ui": {
+                                "anchor": "top_left",
+                                "offset": [20.0, 20.0],
+                                "size": [260.0, 120.0],
+                                "kind": "panel",
+                                "color": [0.9, 0.9, 0.9, 1.0]
+                            }
+                        },
+                        {
+                            "name": "HudTitle",
+                            "parent": "HudPanel",
+                            "ui": {
+                                "anchor": "top_left",
+                                "offset": [10.0, 10.0],
+                                "size": [180.0, 32.0],
+                                "kind": "label",
+                                "text": "Quest"
+                            }
+                        },
+                        {
+                            "name": "ModalPanel",
+                            "ui": {
+                                "anchor": "top_left",
+                                "offset": [100.0, 40.0],
+                                "size": [400.0, 300.0],
+                                "kind": "panel",
+                                "color": [0.2, 0.2, 0.2, 0.9]
+                            }
+                        }
+                    ]
+                }),
+                None,
+            )
+            .ok
+        );
+        let res = rt.execute_tool("inspect_ui_layout", &json!({ "width": 1280, "height": 720 }), None);
+        assert!(res.ok);
+        let po = res.result["panel_overlaps"].as_array().unwrap();
+        assert_eq!(po.len(), 2);
     }
 
     #[test]
@@ -3615,16 +4817,18 @@ mod tests {
     }
 
     #[test]
-    fn demo_sandbox_playtest_grounded_jump_and_gem_pickup() {
+    fn demo_2d_lantern_playtest_grounded_jump_and_cell_pickup() {
         let project_dir =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo_sandbox");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo_2d_lantern");
         let mut rt = EngineRuntime::new_headless();
         rt.open_project(&project_dir).unwrap();
+        let loaded = rt.execute_tool("load_scene", &json!({ "path": "scenes/main.ron" }), None);
+        assert!(loaded.ok);
         rt.start_play();
 
         rt.execute_tool(
             "step_simulation",
-            &json!({ "frames": 45, "dt": 1.0 / 60.0 }),
+            &json!({ "frames": 30, "dt": 1.0 / 60.0 }),
             None,
         );
         let pid = rt.world.find_id_by_name("Player").unwrap();
@@ -3632,13 +4836,18 @@ mod tests {
 
         rt.execute_tool("simulate_input", &json!({ "key": "d", "down": true }), None);
         rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 80, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool(
             "simulate_input",
             &json!({ "key": "space", "down": true }),
             None,
         );
         rt.execute_tool(
             "step_simulation",
-            &json!({ "frames": 2, "dt": 1.0 / 60.0 }),
+            &json!({ "frames": 15, "dt": 1.0 / 60.0 }),
             None,
         );
         rt.execute_tool(
@@ -3648,34 +4857,205 @@ mod tests {
         );
         rt.execute_tool(
             "step_simulation",
-            &json!({ "frames": 75, "dt": 1.0 / 60.0 }),
+            &json!({ "frames": 25, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool("simulate_input", &json!({ "key": "d", "down": false }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 10, "dt": 1.0 / 60.0 }),
             None,
         );
 
         let globals = rt.execute_tool("get_globals", &json!({}), None);
-        assert_eq!(globals.result["globals"]["score"], 1);
-        assert!(rt.world.find_id_by_name("BeaconGem").is_none());
+        assert_eq!(globals.result["globals"]["cells_collected"], 1);
+        assert!(rt.world.find_id_by_name("PowerCell1").is_none());
 
-        let lbl_id = rt.world.find_id_by_name("ScoreLabel").unwrap();
+        let lbl_id = rt.world.find_id_by_name("CellsLabel").unwrap();
         let lbl = rt.world.get_entity_data(lbl_id).unwrap();
         assert!(matches!(
             lbl.ui.unwrap().kind,
-            UiKind::Label { text, .. } if text == "SCORE: 1"
+            UiKind::Label { text, .. } if text == "CELLS  1 / 5"
         ));
 
         rt.stop_play();
-        assert!(rt.world.find_id_by_name("BeaconGem").is_some());
+        assert!(rt.world.find_id_by_name("PowerCell1").is_some());
         let lbl_restored = rt.world.get_entity_data(lbl_id).unwrap();
         assert!(matches!(
             lbl_restored.ui.unwrap().kind,
-            UiKind::Label { text, .. } if text == "SCORE: 0"
+            UiKind::Label { text, .. } if text == "CELLS  0 / 5"
         ));
+    }
+
+    #[test]
+    fn demo_2d_lantern_moving_lift_and_reset_work() {
+        let project_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo_2d_lantern");
+        let mut rt = EngineRuntime::new_headless();
+        rt.open_project(&project_dir).unwrap();
+        assert!(rt.execute_tool("validate_project", &json!({}), None).ok);
+        assert!(
+            rt.execute_tool("load_scene", &json!({ "path": "scenes/main.ron" }), None)
+                .ok
+        );
+        rt.start_play();
+
+        let lift_id = rt.world.find_id_by_name("MovingLift").unwrap();
+        let mut prev_x = rt.world.get_entity_data(lift_id).unwrap().transform.position[0];
+        let mut sign_flips = 0;
+        let mut prev_dir = 0i32;
+        for _ in 0..40 {
+            rt.execute_tool(
+                "step_simulation",
+                &json!({ "frames": 1, "dt": 1.0 / 60.0 }),
+                None,
+            );
+            let cur_x = rt.world.get_entity_data(lift_id).unwrap().transform.position[0];
+            let dx = cur_x - prev_x;
+            let dir = if dx > 1e-4 {
+                1
+            } else if dx < -1e-4 {
+                -1
+            } else {
+                0
+            };
+            if prev_dir != 0 && dir != 0 && dir != prev_dir {
+                sign_flips += 1;
+            }
+            if dir != 0 {
+                prev_dir = dir;
+            }
+            prev_x = cur_x;
+        }
+        assert_eq!(sign_flips, 0, "MovingLift oscillated back and forth every frame");
+
+        rt.execute_tool("simulate_input", &json!({ "key": "d", "down": true }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 25, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool("simulate_input", &json!({ "key": "d", "down": false }), None);
+        let pid = rt.world.find_id_by_name("Player").unwrap();
+        let moved_x = rt.world.get_entity_data(pid).unwrap().transform.position[0];
+        assert!(moved_x > -200.0);
+
+        rt.execute_tool("simulate_input", &json!({ "key": "r", "down": true }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 2, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool("simulate_input", &json!({ "key": "r", "down": false }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 30, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        let pid_after = rt.world.find_id_by_name("Player").unwrap();
+        let reset_x = rt.world.get_entity_data(pid_after).unwrap().transform.position[0];
+        assert!(reset_x < -210.0, "expected Player reset, got x={reset_x}");
+
+        rt.execute_tool("simulate_input", &json!({ "key": "d", "down": true }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 20, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool("simulate_input", &json!({ "key": "d", "down": false }), None);
+        let after_move_x = rt.world.get_entity_data(pid_after).unwrap().transform.position[0];
+        assert!(after_move_x > reset_x + 20.0, "controls stopped working after reset");
+        rt.stop_play();
+    }
+
+    #[test]
+    fn demo_3d_outpost_playtest_grounded_jump_hud_and_reset() {
+        let project_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo_3d_outpost");
+        let mut rt = EngineRuntime::new_headless();
+        rt.open_project(&project_dir).unwrap();
+        assert!(rt.execute_tool("validate_project", &json!({}), None).ok);
+        assert!(
+            rt.execute_tool("load_scene", &json!({ "path": "scenes/main.ron" }), None)
+                .ok
+        );
+        rt.start_play();
+
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 5, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        let hud_id = rt.world.find_id_by_name("RelayHudPanel").unwrap();
+        assert!(!rt.world.get_entity_data(hud_id).unwrap().ui.unwrap().visible);
+
+        rt.execute_tool("simulate_input", &json!({ "key": "w", "down": true }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 4, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool("simulate_input", &json!({ "key": "w", "down": false }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 15, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        assert!(rt.world.get_entity_data(hud_id).unwrap().ui.unwrap().visible);
+
+        let scout_id = rt.world.find_id_by_name("Scout").unwrap();
+        assert!(rt.world.is_entity_grounded_3d(scout_id));
+
+        rt.execute_tool("simulate_input", &json!({ "key": "space", "down": true }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 2, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool("simulate_input", &json!({ "key": "space", "down": false }), None);
+        for _ in 0..80 {
+            rt.execute_tool(
+                "step_simulation",
+                &json!({ "frames": 1, "dt": 1.0 / 60.0 }),
+                None,
+            );
+            let y = rt.world.get_entity_data(scout_id).unwrap().transform.position[1];
+            assert!(y >= 0.5, "Scout fell through floor: y={y}");
+        }
+        assert!(rt.world.is_entity_grounded_3d(scout_id));
+
+        rt.execute_tool("simulate_input", &json!({ "key": "w", "down": true }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 25, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool("simulate_input", &json!({ "key": "w", "down": false }), None);
+        let z_moved = rt.world.get_entity_data(scout_id).unwrap().transform.position[2];
+        assert!(z_moved < 5.0, "Scout did not move forward: z={z_moved}");
+
+        rt.execute_tool("simulate_input", &json!({ "key": "r", "down": true }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 2, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        rt.execute_tool("simulate_input", &json!({ "key": "r", "down": false }), None);
+        rt.execute_tool(
+            "step_simulation",
+            &json!({ "frames": 35, "dt": 1.0 / 60.0 }),
+            None,
+        );
+        let scout_after = rt.world.find_id_by_name("Scout").unwrap();
+        let z_reset = rt.world.get_entity_data(scout_after).unwrap().transform.position[2];
+        assert!(z_reset > 5.3, "expected Scout reset to z~5.5, got {z_reset}");
+        rt.stop_play();
     }
 
     #[test]
     fn export_game_packs_fpk_bundle() {
         let project_dir =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo_sandbox");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/demo_2d_lantern");
         let export_dir = std::env::temp_dir().join("flopr_mcp_fpk_export");
         let _ = fs::remove_dir_all(&export_dir);
 
@@ -3696,7 +5076,7 @@ mod tests {
 
         let mut packed_world = EngineWorld::new();
         packed_world.open_pack(&fpk_path).unwrap();
-        assert!(packed_world.find_id_by_name("Player").is_some());
+        assert!(packed_world.find_id_by_name("TitleFrame").is_some());
 
         let _ = fs::remove_dir_all(&export_dir);
     }
@@ -4368,6 +5748,222 @@ mod tests {
 
         let lbl = rt2.world.get_entity_data(sp.result["entities"][4]["id"].as_u64().unwrap()).unwrap().ui.unwrap();
         assert!(matches!(lbl.kind, UiKind::Label { shadow_color, shadow_offset, .. } if shadow_color.is_some() && shadow_offset == [1.0, 2.0]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_project_inspect_ui_and_art_variants() {
+        let dir = std::env::temp_dir().join("flopr_mcp_validate_ui_art_test");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut rt = EngineRuntime::new_headless();
+        let created = rt.execute_tool(
+            "create_project",
+            &json!({ "path": dir.display().to_string(), "name": "DiagTest", "view_mode": "2d" }),
+            None,
+        );
+        assert!(created.ok);
+
+        let clean = rt.execute_tool("validate_project", &json!({}), None);
+        assert!(clean.ok);
+        assert_eq!(clean.result["ok"], true);
+
+        fs::write(dir.join("scripts/bad.rhai"), "fn on_start( {").unwrap();
+        let sp_res = rt.execute_tool(
+            "spawn_entities",
+            &json!({
+                "entities": [
+                    {
+                        "name": "Broken",
+                        "sprite": { "texture": "assets/textures/nope.png", "size": [16.0, 16.0] },
+                        "script_path": "scripts/missing.rhai"
+                    },
+                    {
+                        "name": "UiRoot",
+                        "ui": { "kind": "panel", "anchor": "top_left", "offset": [10.0, 10.0], "size": [200.0, 100.0] }
+                    },
+                    {
+                        "name": "BtnA",
+                        "ui": { "kind": "button", "anchor": "top_left", "offset": [20.0, 20.0], "size": [100.0, 40.0], "text": "A", "event": "a" }
+                    },
+                    {
+                        "name": "BtnB",
+                        "ui": { "kind": "button", "anchor": "top_left", "offset": [40.0, 30.0], "size": [100.0, 40.0], "text": "B", "event": "b" }
+                    },
+                    {
+                        "name": "BtnOffscreen",
+                        "ui": { "kind": "button", "anchor": "top_left", "offset": [2000.0, 1200.0], "size": [80.0, 30.0], "text": "C", "event": "c" }
+                    }
+                ]
+            }),
+            None,
+        );
+        assert!(sp_res.ok, "spawn_entities failed: {:?}", sp_res.error);
+
+        let invalid = rt.execute_tool("validate_project", &json!({}), None);
+        assert!(invalid.ok);
+        assert_eq!(invalid.result["ok"], false);
+        assert!(invalid.result["errors"].as_array().unwrap().len() >= 3);
+
+        let ui_diag = rt.execute_tool(
+            "inspect_ui_layout",
+            &json!({ "width": 1280, "height": 720 }),
+            None,
+        );
+        assert!(ui_diag.ok);
+        assert!(!ui_diag.result["overlaps"].as_array().unwrap().is_empty());
+        assert!(
+            ui_diag.result["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["out_of_bounds"] == true)
+        );
+
+        let art_res = rt.execute_tool(
+            "generate_art",
+            &json!({
+                "path": "assets/textures/gem.png",
+                "width": 96,
+                "height": 96,
+                "ssaa": 1,
+                "palette": "fantasy",
+                "layers": [
+                    {
+                        "name": "core",
+                        "shape": { "shape": "circle", "cx": 48.0, "cy": 48.0, "r": 24.0 },
+                        "fill": { "type": "solid", "color": "cobalt" }
+                    }
+                ],
+                "scatters": [
+                    {
+                        "seed": 7,
+                        "count": 4,
+                        "region": [12.0, 12.0, 72.0, 72.0],
+                        "min_distance": 12.0,
+                        "layers": [
+                            {
+                                "shape": { "shape": "circle", "cx": 0.0, "cy": 0.0, "r": 3.0 },
+                                "fill": { "type": "solid", "color": "gold" }
+                            }
+                        ]
+                    }
+                ],
+                "variants": [
+                    {
+                        "suffix": "_fire",
+                        "color_overrides": { "core": "crimson" }
+                    }
+                ]
+            }),
+            None,
+        );
+        assert!(art_res.ok, "generate_art failed: {:?}", art_res.error);
+        assert!(dir.join("assets/textures/gem.png").is_file());
+        assert!(dir.join("assets/textures/gem_fire.png").is_file());
+        assert_eq!(art_res.result["variants"].as_array().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_spawn_terrain3d_and_procedural_material_and_set_tiles_autotile() {
+        let dir = std::env::temp_dir().join("flopr_mcp_phase2_terrain_ui_tiles_test");
+        let _ = fs::remove_dir_all(&dir);
+        let mut rt = EngineRuntime::new_headless();
+        assert!(
+            rt.execute_tool(
+                "create_project",
+                &json!({ "path": dir.display().to_string(), "name": "Phase2Test" }),
+                None,
+            )
+            .ok
+        );
+
+        let sp = rt.execute_tool(
+            "spawn_entities",
+            &json!({
+                "entities": [
+                    {
+                        "name": "Valley",
+                        "terrain3d": {
+                            "preset": "alpine_valley",
+                            "width": 60.0,
+                            "depth": 60.0,
+                            "height_scale": 10.0,
+                            "resolution_x": 16,
+                            "resolution_z": 16,
+                            "flatten_zones": [{ "center": [0.0, 0.0], "radius": 8.0, "height": 0.0, "blend": 4.0 }]
+                        },
+                        "material3d": {
+                            "pattern": "grass",
+                            "pattern_scale": 2.0,
+                            "pattern_strength": 0.6
+                        }
+                    },
+                    {
+                        "name": "Tiles",
+                        "tilemap": { "tile_size": [16.0, 16.0], "solid": true }
+                    },
+                    {
+                        "name": "Toolbar",
+                        "ui": {
+                            "kind": "hbox",
+                            "size": [300.0, 60.0],
+                            "spacing": 6.0,
+                            "padding": 4.0,
+                            "align": "center",
+                            "justify": "center"
+                        }
+                    },
+                    {
+                        "name": "InvGrid",
+                        "ui": {
+                            "kind": "grid_container",
+                            "size": [200.0, 200.0],
+                            "columns": 3,
+                            "spacing": [12.0, 6.0]
+                        }
+                    }
+                ]
+            }),
+            None,
+        );
+        assert!(sp.ok, "spawn_entities failed: {:?}", sp.error);
+
+        let ter_id = rt.world.find_id_by_name("Valley").unwrap();
+        let ter_data = rt.world.get_entity_data(ter_id).unwrap();
+        assert_eq!(
+            ter_data.terrain3d.as_ref().unwrap().preset,
+            flopr_core::TerrainPreset3D::AlpineValley
+        );
+        assert_eq!(
+            ter_data.material3d.as_ref().unwrap().pattern,
+            flopr_core::MaterialPattern3D::Grass
+        );
+
+        let st = rt.execute_tool(
+            "set_tiles",
+            &json!({
+                "name": "Tiles",
+                "fill_rects": [{ "x0": 0, "y0": 0, "x1": 2, "y1": 2, "tile": 99 }],
+                "autotile": {
+                    "nine_slice": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+                    "match_tiles": [99]
+                }
+            }),
+            None,
+        );
+        assert!(st.ok, "set_tiles failed: {:?}", st.error);
+        assert_eq!(st.result["tile_count"], 9);
+        assert_eq!(st.result["autotiled"], 9);
+
+        let tiles_id = rt.world.find_id_by_name("Tiles").unwrap();
+        let tm = rt.world.get_entity_data(tiles_id).unwrap().tilemap.unwrap();
+        assert_eq!(tm.tiles[&(1, 1)], 5);
+        assert_eq!(tm.tiles[&(0, 2)], 1);
+        assert_eq!(tm.tiles[&(2, 0)], 9);
 
         let _ = fs::remove_dir_all(&dir);
     }

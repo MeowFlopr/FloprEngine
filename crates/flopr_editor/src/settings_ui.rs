@@ -1,5 +1,13 @@
-use crate::config::{EditorSettings, open_in_file_manager, pick_folder_dialog};
-use egui::{Color32, RichText, Vec2};
+use crate::config::{
+    AccentPreset, EditorSettings, UiThemeStyle, open_in_file_manager, pick_folder_dialog,
+};
+use crate::icon::Icon;
+use crate::locale::{Language, tr};
+use crate::theme::{
+    self, accent_preview_color, draw_pill_switch, draw_tonal_button, heading, lerp_color,
+    paint_glass_sheen, spring_scalar, with_alpha,
+};
+use egui::{Color32, CornerRadius, Rect, RichText, Stroke, StrokeKind, Vec2};
 use flopr_core::{ProjectConfig, StartupLogoMode, ViewMode};
 use flopr_mcp::EngineRuntime;
 use std::path::PathBuf;
@@ -68,94 +76,361 @@ impl Default for ExportModalState {
     }
 }
 
+fn settings_section_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::palette();
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(
+            1.0,
+            if p.is_glass() {
+                p.glass_rim
+            } else {
+                with_alpha(p.border, 115)
+            },
+        ))
+        .corner_radius(if p.is_glass() { 18 } else { 16 })
+        .inner_margin(15)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(heading(title, 15.5));
+            ui.add_space(8.0);
+            add_contents(ui);
+        });
+}
+
+fn draw_theme_style_card(
+    ui: &mut egui::Ui,
+    style: UiThemeStyle,
+    selected: bool,
+    accent: Color32,
+    size: Vec2,
+) -> bool {
+    let p = theme::palette();
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hover_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("theme_card_h"),
+        if response.hovered() { 1.0 } else { 0.0 },
+        380.0,
+        24.0,
+    )
+    .clamp(0.0, 1.0);
+    let sel_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("theme_card_s"),
+        if selected { 1.0 } else { 0.0 },
+        360.0,
+        24.0,
+    )
+    .clamp(0.0, 1.0);
+
+    if ui.is_rect_visible(rect) {
+        let fill = lerp_color(p.header, p.selected, sel_t);
+        let stroke = lerp_color(
+            if p.is_glass() { p.glass_rim } else { p.border },
+            accent,
+            sel_t.max(hover_t * 0.5),
+        );
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(14),
+            fill,
+            Stroke::new(if selected { 1.6 } else { 1.0 }, stroke),
+            StrokeKind::Inside,
+        );
+
+        let preview = Rect::from_min_size(
+            rect.min + Vec2::new(10.0, 10.0),
+            Vec2::new(rect.width() - 20.0, 48.0),
+        );
+        match style {
+            UiThemeStyle::Material3Expressive => {
+                ui.painter()
+                    .rect_filled(preview, CornerRadius::same(10), Color32::from_rgb(18, 20, 24));
+                let rail = Rect::from_min_size(preview.min + Vec2::new(4.0, 4.0), Vec2::new(28.0, 40.0));
+                ui.painter()
+                    .rect_filled(rail, CornerRadius::same(7), Color32::from_rgb(31, 35, 42));
+                let pill = Rect::from_min_size(rail.min + Vec2::new(4.0, 6.0), Vec2::new(20.0, 8.0));
+                ui.painter().rect_filled(pill, CornerRadius::same(4), accent);
+                let main = Rect::from_min_size(
+                    egui::pos2(rail.right() + 5.0, preview.top() + 4.0),
+                    Vec2::new(preview.width() - 41.0, 40.0),
+                );
+                ui.painter()
+                    .rect_filled(main, CornerRadius::same(8), Color32::from_rgb(28, 31, 38));
+                let cta = Rect::from_min_size(
+                    main.max - Vec2::new(34.0, 14.0),
+                    Vec2::new(28.0, 10.0),
+                );
+                ui.painter().rect_filled(cta, CornerRadius::same(5), accent);
+            }
+            UiThemeStyle::LiquidGlass => {
+                crate::glass::paint_preview(ui.painter(), preview, accent);
+            }
+        }
+        paint_glass_sheen(ui.painter(), rect, 14);
+
+        ui.painter().text(
+            egui::pos2(rect.left() + 12.0, preview.bottom() + 15.0),
+            egui::Align2::LEFT_CENTER,
+            tr(style.label()),
+            egui::FontId::new(14.0, egui::FontFamily::Name("editor heading".into())),
+            p.text,
+        );
+        let desc = ui.painter().layout(
+            tr(style.subtitle()).to_owned(),
+            egui::FontId::proportional(11.5),
+            p.muted,
+            (rect.width() - 24.0).max(60.0),
+        );
+        ui.painter()
+            .galley(egui::pos2(rect.left() + 12.0, preview.bottom() + 26.0), desc, p.muted);
+
+        if sel_t > 0.05 {
+            let dot_c = egui::pos2(rect.right() - 16.0, preview.bottom() + 15.0);
+            ui.painter().circle_filled(dot_c, 6.0 * sel_t, accent);
+            ui.painter().circle_filled(dot_c, 2.2 * sel_t, p.on_primary);
+        }
+    }
+
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
 pub fn draw_editor_settings_body(ui: &mut egui::Ui, settings: &mut EditorSettings) -> bool {
     let mut changed = false;
+    let p = theme::palette();
 
-    ui.heading("Interface");
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("UI Scale:");
-        changed |= ui
-            .add(
-                egui::Slider::new(&mut settings.ui_scale, 0.85..=1.5)
-                    .step_by(0.05)
-                    .suffix("x"),
-            )
-            .changed();
-        if ui.button("Reset").clicked() {
-            settings.ui_scale = 1.0;
-            changed = true;
-        }
+    settings_section_card(ui, tr("Language"), |ui| {
+        let lang_items = Language::ALL.map(|l| (l, l.label()));
+        let resp = ui.horizontal(|ui| {
+            changed |= theme::draw_segmented_group(
+                ui,
+                "editor_language_pick",
+                &mut settings.language,
+                &lang_items,
+            );
+        });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("flopr_lang_picker_rect"),
+                resp.response.rect,
+            );
+        });
+    });
+    ui.add_space(10.0);
+
+    settings_section_card(ui, tr("Appearance & Theme"), |ui| {
+        ui.label(RichText::new(tr("Design Style")).small().color(p.muted));
+        ui.add_space(4.0);
+        let gap = 10.0;
+        let card_w = ((ui.available_width() - gap) * 0.5).max(175.0);
+        let accent_col = Color32::from_rgb(
+            settings.resolved_accent()[0],
+            settings.resolved_accent()[1],
+            settings.resolved_accent()[2],
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for style in UiThemeStyle::ALL {
+                if draw_theme_style_card(
+                    ui,
+                    style,
+                    settings.ui_theme == style,
+                    accent_col,
+                    Vec2::new(card_w, 118.0),
+                ) {
+                    settings.ui_theme = style;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        ui.label(RichText::new(tr("Accent Color")).small().color(p.muted));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            for preset in AccentPreset::PRESETS {
+                let is_sel = settings.accent_preset == preset;
+                let swatch_col = accent_preview_color(preset, settings.custom_accent);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+                let hov = spring_scalar(
+                    ui.ctx(),
+                    resp.id.with("sw_h"),
+                    if resp.hovered() { 1.0 } else { 0.0 },
+                    420.0,
+                    26.0,
+                )
+                .clamp(0.0, 1.0);
+                let r = 10.5 + hov * 1.5 + if is_sel { 1.0 } else { 0.0 };
+                ui.painter().circle_filled(rect.center(), r, swatch_col);
+                if is_sel {
+                    ui.painter()
+                        .circle_stroke(rect.center(), r + 2.5, Stroke::new(1.8, Color32::WHITE));
+                }
+                if resp
+                    .on_hover_text(preset.label())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    settings.accent_preset = preset;
+                    changed = true;
+                }
+            }
+
+            ui.separator();
+            let mut srgb = Color32::from_rgb(
+                settings.custom_accent[0],
+                settings.custom_accent[1],
+                settings.custom_accent[2],
+            );
+            ui.label(RichText::new(tr("Custom:")).small().color(p.muted));
+            if ui.color_edit_button_srgba(&mut srgb).changed() {
+                settings.custom_accent = [srgb.r(), srgb.g(), srgb.b()];
+                settings.accent_preset = AccentPreset::Custom;
+                changed = true;
+            }
+            if settings.accent_preset != AccentPreset::Custom {
+                if ui.small_button(tr("Use Custom")).clicked() {
+                    settings.accent_preset = AccentPreset::Custom;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(tr("UI Scale:"));
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut settings.ui_scale, 0.85..=1.5)
+                        .step_by(0.05)
+                        .suffix("x"),
+                )
+                .changed();
+            for preset_scale in [0.9_f32, 1.0, 1.15] {
+                let active = (settings.ui_scale - preset_scale).abs() < 0.01;
+                if ui
+                    .selectable_label(active, format!("{preset_scale:.2}x"))
+                    .clicked()
+                {
+                    settings.ui_scale = preset_scale;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        changed |= draw_pill_switch(
+            ui,
+            &mut settings.playful_motion,
+            "Spring animations & playful micro-effects",
+        )
+        .changed();
     });
 
-    ui.add_space(8.0);
-    ui.heading("Projects");
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Default Folder:");
-        changed |= ui
-            .add(
-                egui::TextEdit::singleline(&mut settings.projects_dir)
-                    .desired_width((ui.available_width() - 90.0).max(120.0)),
-            )
-            .changed();
-        if ui.button("Browse...").clicked() {
-            if let Some(dir) = pick_folder_dialog(Some(&settings.projects_dir)) {
+    ui.add_space(10.0);
+    settings_section_card(ui, tr("Projects"), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(tr("Default Folder:"));
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut settings.projects_dir)
+                        .desired_width((ui.available_width() - 104.0).max(120.0)),
+                )
+                .changed();
+            if draw_tonal_button(ui, Some(Icon::Folder), "Browse", Vec2::new(90.0, 28.0)).clicked()
+                && let Some(dir) = pick_folder_dialog(Some(&settings.projects_dir))
+            {
                 settings.projects_dir = dir.display().to_string();
                 changed = true;
             }
-        }
+        });
     });
 
-    ui.add_space(8.0);
-    ui.heading("Editor Behavior");
-    ui.add_space(4.0);
-    changed |= ui
-        .checkbox(
+    ui.add_space(10.0);
+    settings_section_card(ui, tr("Editor Behavior"), |ui| {
+        changed |= draw_pill_switch(
+            ui,
             &mut settings.startup_animation,
             "Show startup & loading animations",
         )
         .changed();
-    changed |= ui
-        .checkbox(&mut settings.auto_save_on_play, "Auto-save scene before Play")
+        ui.add_space(4.0);
+        changed |= draw_pill_switch(
+            ui,
+            &mut settings.mcp_notifications,
+            "Show AI agent project notifications",
+        )
         .changed();
-    changed |= ui
-        .checkbox(&mut settings.default_show_grid, "Show scene grid by default")
+        ui.add_space(4.0);
+        changed |= draw_pill_switch(
+            ui,
+            &mut settings.auto_save_on_play,
+            "Auto-save scene before Play",
+        )
         .changed();
-    changed |= ui
-        .checkbox(
+        ui.add_space(4.0);
+        changed |= draw_pill_switch(
+            ui,
+            &mut settings.default_show_grid,
+            "Show scene grid by default",
+        )
+        .changed();
+        ui.add_space(4.0);
+        changed |= draw_pill_switch(
+            ui,
             &mut settings.default_show_colliders,
             "Show 2D colliders by default",
         )
         .changed();
-    ui.horizontal(|ui| {
-        changed |= ui
-            .checkbox(&mut settings.default_snap, "Snap to grid by default")
-            .changed();
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut settings.default_snap_size)
-                    .speed(1.0)
-                    .range(1.0..=256.0)
-                    .prefix("Step "),
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            changed |= draw_pill_switch(
+                ui,
+                &mut settings.default_snap,
+                "Snap to grid by default",
             )
             .changed();
+            ui.add_space(8.0);
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut settings.default_snap_size)
+                        .speed(1.0)
+                        .range(1.0..=256.0)
+                        .prefix(tr("Step ")),
+                )
+                .changed();
+        });
     });
 
     ui.add_space(10.0);
-    ui.separator();
     ui.horizontal(|ui| {
-        if ui.button("Open Config Folder").clicked() {
-            let p = EditorSettings::settings_path();
-            if let Some(parent) = p.parent() {
+        if draw_tonal_button(ui, Some(Icon::Folder), "Open Config Folder", Vec2::new(150.0, 32.0))
+            .clicked()
+        {
+            let path = EditorSettings::settings_path();
+            if let Some(parent) = path.parent() {
                 open_in_file_manager(parent);
             }
         }
-        if ui.button("Clear Recent Projects").clicked() {
+        if draw_tonal_button(ui, Some(Icon::Trash), "Clear Recent Projects", Vec2::new(160.0, 32.0))
+            .clicked()
+        {
             settings.recent_projects.clear();
             changed = true;
         }
     });
+
+    #[cfg(windows)]
+    {
+        ui.add_space(10.0);
+        settings_section_card(ui, tr("Flopr Updates"), |ui| {
+            changed |= crate::updates::draw_settings(ui, &mut settings.check_updates);
+        });
+    }
 
     if changed {
         settings.save();
@@ -169,12 +444,15 @@ pub fn draw_editor_settings_window(
     settings: &mut EditorSettings,
 ) {
     let mut is_open = *open;
-    egui::Window::new("Editor Settings")
+    egui::Window::new(tr("Editor Settings"))
+        .id(egui::Id::unique("flopr_editor_settings"))
         .open(&mut is_open)
         .resizable(true)
         .default_width(480.0)
         .show(ctx, |ui| {
-            draw_editor_settings_body(ui, settings);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                draw_editor_settings_body(ui, settings);
+            });
         });
     *open = is_open;
 }
@@ -187,14 +465,15 @@ pub fn draw_project_settings_window(
     state: &mut ProjectSettingsState,
 ) {
     let mut is_open = *open;
-    egui::Window::new("Project Settings")
+    egui::Window::new(tr("Project Settings"))
+        .id(egui::Id::unique("flopr_project_settings"))
         .open(&mut is_open)
         .resizable(true)
         .default_width(540.0)
         .default_height(520.0)
         .show(ctx, |ui| {
             if runtime.world.project_config.is_none() {
-                ui.weak("No project loaded.");
+                ui.weak(tr("No project loaded."));
                 return;
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -204,13 +483,13 @@ pub fn draw_project_settings_window(
                     .clone()
                     .unwrap_or_else(ProjectConfig::default);
 
-                ui.heading("General");
+                ui.heading(tr("General"));
                 ui.horizontal(|ui| {
-                    ui.label("Project Name:");
+                    ui.label(tr("Project Name:"));
                     ui.text_edit_singleline(&mut config.name);
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Start Scene:");
+                    ui.label(tr("Start Scene:"));
                     egui::ComboBox::from_id_salt("start_scene_combo")
                         .selected_text(&config.start_scene)
                         .show_ui(ui, |ui| {
@@ -220,11 +499,11 @@ pub fn draw_project_settings_window(
                         });
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Default View:");
+                    ui.label(tr("Default View:"));
                     ui.selectable_value(&mut config.default_view, ViewMode::Mode2D, "2D");
                     ui.selectable_value(&mut config.default_view, ViewMode::Mode3D, "3D");
                     ui.separator();
-                    ui.label("Fixed DT:");
+                    ui.label(tr("Fixed DT:"));
                     ui.add(
                         egui::DragValue::new(&mut config.fixed_dt)
                             .speed(0.0005)
@@ -239,9 +518,9 @@ pub fn draw_project_settings_window(
                 });
 
                 ui.add_space(8.0);
-                ui.heading("Window & UI");
+                ui.heading(tr("Window & UI"));
                 ui.horizontal(|ui| {
-                    ui.label("Window:");
+                    ui.label(tr("Window:"));
                     ui.add(
                         egui::DragValue::new(&mut config.window_size[0])
                             .range(320..=7680)
@@ -252,11 +531,11 @@ pub fn draw_project_settings_window(
                             .range(240..=4320)
                             .prefix("H:"),
                     );
-                    ui.checkbox(&mut config.fullscreen, "Fullscreen");
+                    ui.checkbox(&mut config.fullscreen, tr("Fullscreen"));
                     ui.checkbox(&mut config.vsync, "VSync");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("UI Reference:");
+                    ui.label(tr("UI Reference:"));
                     ui.add(
                         egui::DragValue::new(&mut config.ui_reference_size[0])
                             .range(0.0..=7680.0)
@@ -267,7 +546,7 @@ pub fn draw_project_settings_window(
                             .range(0.0..=4320.0)
                             .prefix("H:"),
                     );
-                    if ui.button("Native").clicked() {
+                    if ui.button(tr("Native")).clicked() {
                         config.ui_reference_size = [0.0, 0.0];
                     }
                     if ui.button("720p").clicked() {
@@ -278,7 +557,7 @@ pub fn draw_project_settings_window(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Default Font:");
+                    ui.label(tr("Default Font:"));
                     let mut font_str = config.default_font.clone().unwrap_or_default();
                     if ui
                         .add(
@@ -301,11 +580,11 @@ pub fn draw_project_settings_window(
                 ui.add_space(8.0);
                 ui.heading("Android");
                 ui.horizontal(|ui| {
-                    ui.label("Package ID:");
+                    ui.label(tr("Package ID:"));
                     ui.text_edit_singleline(&mut config.android.package_id);
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Version:");
+                    ui.label(tr("Version:"));
                     ui.add(
                         egui::TextEdit::singleline(&mut config.android.version_name)
                             .desired_width(80.0),
@@ -334,7 +613,7 @@ pub fn draw_project_settings_window(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Icon Path:");
+                    ui.label(tr("Icon Path:"));
                     let mut icon_str = config.android.icon_path.clone().unwrap_or_default();
                     if ui
                         .add(
@@ -348,17 +627,17 @@ pub fn draw_project_settings_window(
                 });
 
                 ui.add_space(8.0);
-                ui.heading("Startup & Loading");
+                ui.heading(tr("Startup & Loading"));
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut config.startup.enabled, "Enable Startup Screen");
-                    ui.checkbox(&mut config.startup.skippable, "Skippable");
+                    ui.checkbox(&mut config.startup.enabled, tr("Enable Startup Screen"));
+                    ui.checkbox(&mut config.startup.skippable, tr("Skippable"));
                     ui.checkbox(
                         &mut config.startup.scene_transition_overlay,
                         "Scene Load Overlay",
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Logo:");
+                    ui.label(tr("Logo:"));
                     ui.selectable_value(
                         &mut config.startup.logo_mode,
                         StartupLogoMode::EngineLogo,
@@ -377,7 +656,7 @@ pub fn draw_project_settings_window(
                 });
                 if config.startup.logo_mode == StartupLogoMode::CustomImage {
                     ui.horizontal(|ui| {
-                        ui.label("Logo Path:");
+                        ui.label(tr("Logo Path:"));
                         let mut logo_str =
                             config.startup.custom_logo_path.clone().unwrap_or_default();
                         if ui
@@ -393,15 +672,15 @@ pub fn draw_project_settings_window(
                     });
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut config.startup.show_title, "Show Title");
+                    ui.checkbox(&mut config.startup.show_title, tr("Show Title"));
                     ui.checkbox(&mut config.startup.show_progress_bar, "Progress Bar");
                     ui.label("Bg:");
                     edit_srgb_rgba(ui, &mut config.startup.background_color);
-                    ui.label("Accent:");
+                    ui.label(tr("Accent:"));
                     edit_srgb_rgba(ui, &mut config.startup.accent_color);
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Subtitle:");
+                    ui.label(tr("Subtitle:"));
                     let mut sub_str = config.startup.subtitle.clone().unwrap_or_default();
                     if ui
                         .add(
@@ -414,14 +693,14 @@ pub fn draw_project_settings_window(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Min Hold (s):");
+                    ui.label(tr("Min Hold (s):"));
                     ui.add(
                         egui::DragValue::new(&mut config.startup.min_duration)
                             .speed(0.05)
                             .range(0.0..=10.0),
                     )
                     .on_hover_text("0.0 = no artificial delay");
-                    ui.label("Fade Out (s):");
+                    ui.label(tr("Fade Out (s):"));
                     ui.add(
                         egui::DragValue::new(&mut config.startup.fade_out_secs)
                             .speed(0.02)
@@ -430,9 +709,9 @@ pub fn draw_project_settings_window(
                 });
 
                 ui.add_space(8.0);
-                ui.heading("Physics");
+                ui.heading(tr("Physics"));
                 ui.horizontal(|ui| {
-                    ui.label("Gravity:");
+                    ui.label(tr("Gravity:"));
                     ui.add(
                         egui::DragValue::new(&mut config.gravity[0])
                             .speed(5.0)
@@ -452,7 +731,7 @@ pub fn draw_project_settings_window(
                 });
 
                 ui.add_space(8.0);
-                ui.heading("Input Map");
+                ui.heading(tr("Input Map"));
                 let mut remove_action: Option<String> = None;
                 let action_names: Vec<String> = config.input_map.keys().cloned().collect();
                 for action in action_names {
@@ -491,10 +770,10 @@ pub fn draw_project_settings_window(
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut state.new_action_keys)
-                            .hint_text("keys (e.g. e, space)")
+                            .hint_text(tr("keys (e.g. e, space)"))
                             .desired_width(180.0),
                     );
-                    if ui.button("Add Action").clicked() {
+                    if ui.button(tr("Add Action")).clicked() {
                         let act = state.new_action_name.trim().to_string();
                         if !act.is_empty() {
                             let keys: Vec<String> = state
@@ -519,7 +798,7 @@ pub fn draw_project_settings_window(
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Save project.ron").strong())
+                            egui::Button::new(RichText::new(tr("Save project.ron")).strong())
                                 .fill(Color32::from_rgb(102, 68, 221))
                                 .min_size(Vec2::new(140.0, 28.0)),
                         )
@@ -546,35 +825,35 @@ pub fn draw_export_window(
     state: &mut ExportModalState,
 ) {
     let mut is_open = *open;
-    egui::Window::new("Export Game")
+    egui::Window::new(tr("Export Game"))
         .open(&mut is_open)
         .resizable(true)
         .default_width(500.0)
         .show(ctx, |ui| {
             let Some(root) = runtime.world.project_root.clone() else {
-                ui.weak("No project loaded.");
+                ui.weak(tr("No project loaded."));
                 return;
             };
             if state.output_dir.trim().is_empty() {
                 state.output_dir = root.join("export").display().to_string();
             }
 
-            ui.label("Builds a standalone Desktop executable, Web (WASM) bundle, or Android APK Gradle project.");
+            ui.label(tr("Builds a standalone Desktop executable, Web (WASM) bundle, or Android APK Gradle project."));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label("Output:");
+                ui.label(tr("Output:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut state.output_dir)
                         .desired_width((ui.available_width() - 90.0).max(160.0)),
                 );
-                if ui.button("Browse...").clicked() {
+                if ui.button(tr("Browse...")).clicked() {
                     if let Some(dir) = pick_folder_dialog(Some(&state.output_dir)) {
                         state.output_dir = dir.display().to_string();
                     }
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Target:");
+                ui.label(tr("Target:"));
                 ui.selectable_value(&mut state.target, ExportTarget::Native, "Native Desktop");
                 ui.selectable_value(&mut state.target, ExportTarget::Wasm, "Web (WASM Bundle)");
                 ui.selectable_value(&mut state.target, ExportTarget::Android, "Android (APK)");
@@ -676,7 +955,7 @@ pub fn draw_export_window(
                 }
 
                 if let Some(ref out_path) = state.last_exported_path {
-                    if ui.button("Open Folder").clicked() {
+                    if ui.button(tr("Open Folder")).clicked() {
                         open_in_file_manager(out_path);
                     }
                 }

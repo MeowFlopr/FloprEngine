@@ -28,6 +28,14 @@ pub fn autotile_bitmask(tm: &TileMap2D, col: i32, row: i32, match_tiles: &[u32])
 }
 
 pub fn apply_autotile(tm: &mut TileMap2D, mapping: &[u32; 16], match_tiles: &[u32]) {
+    let _ = apply_autotile_with_count(tm, mapping, match_tiles);
+}
+
+pub fn apply_autotile_with_count(
+    tm: &mut TileMap2D,
+    mapping: &[u32; 16],
+    match_tiles: &[u32],
+) -> usize {
     let mut target_set: Vec<u32> = match_tiles.to_vec();
     for &t in mapping {
         if !target_set.contains(&t) {
@@ -52,9 +60,56 @@ pub fn apply_autotile(tm: &mut TileMap2D, mapping: &[u32; 16], match_tiles: &[u3
             ((c, r), mapping[mask as usize])
         })
         .collect();
+    let mut changed = 0usize;
     for (coord, tid) in updates {
-        tm.tiles.insert(coord, tid);
+        if tm.tiles.insert(coord, tid) != Some(tid) {
+            changed += 1;
+        }
     }
+    changed
+}
+
+pub fn apply_autotile_9slice(tm: &mut TileMap2D, tiles: [u32; 9], match_tiles: &[u32]) -> usize {
+    let [tl, top, tr, left, center, right, bl, bottom, br] = tiles;
+    let mut mapping = [center; 16];
+    for mask in 0u8..16 {
+        let n = (mask & 1) != 0;
+        let e = (mask & 2) != 0;
+        let s = (mask & 4) != 0;
+        let w = (mask & 8) != 0;
+        mapping[mask as usize] = if !n && s {
+            if !w && e {
+                tl
+            } else if w && !e {
+                tr
+            } else {
+                top
+            }
+        } else if n && !s {
+            if !w && e {
+                bl
+            } else if w && !e {
+                br
+            } else {
+                bottom
+            }
+        } else if !n && !s {
+            if !w && e {
+                tl
+            } else if w && !e {
+                tr
+            } else {
+                top
+            }
+        } else if !w && e {
+            left
+        } else if w && !e {
+            right
+        } else {
+            center
+        };
+    }
+    apply_autotile_with_count(tm, &mapping, match_tiles)
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -92,17 +147,20 @@ fn heuristic(a: (i32, i32), b: (i32, i32), allow_diagonal: bool) -> i32 {
     }
 }
 
-pub fn find_path_astar(
-    tm: &TileMap2D,
+pub fn find_path_astar_raw(
+    tiles: &std::collections::BTreeMap<(i32, i32), u32>,
+    solid: bool,
+    solid_tiles: &std::collections::BTreeSet<u32>,
     start: (i32, i32),
     goal: (i32, i32),
     allow_diagonal: bool,
     max_nodes: usize,
 ) -> Option<Vec<(i32, i32)>> {
+    let is_tile_solid = |tid: u32| -> bool {
+        solid && (solid_tiles.is_empty() || solid_tiles.contains(&tid))
+    };
     let is_blocked = |c: i32, r: i32| -> bool {
-        tm.tiles
-            .get(&(c, r))
-            .is_some_and(|&tid| tm.is_tile_solid(tid))
+        tiles.get(&(c, r)).is_some_and(|&tid| is_tile_solid(tid))
     };
     if is_blocked(start.0, start.1) || is_blocked(goal.0, goal.1) {
         return None;
@@ -115,7 +173,7 @@ pub fn find_path_astar(
     let mut max_c = start.0.max(goal.0) + 16;
     let mut min_r = start.1.min(goal.1) - 16;
     let mut max_r = start.1.max(goal.1) + 16;
-    for &(c, r) in tm.tiles.keys() {
+    for &(c, r) in tiles.keys() {
         min_c = min_c.min(c - 2);
         max_c = max_c.max(c + 2);
         min_r = min_r.min(r - 2);
@@ -179,7 +237,11 @@ pub fn find_path_astar(
             if is_blocked(nc, nr) {
                 continue;
             }
-            if dc != 0 && dr != 0 && (is_blocked(curr.pos.0 + dc, curr.pos.1) || is_blocked(curr.pos.0, curr.pos.1 + dr)) {
+            if dc != 0
+                && dr != 0
+                && (is_blocked(curr.pos.0 + dc, curr.pos.1)
+                    || is_blocked(curr.pos.0, curr.pos.1 + dr))
+            {
                 continue;
             }
             let tentative_g = curr.g + step_cost;
@@ -195,6 +257,24 @@ pub fn find_path_astar(
         }
     }
     None
+}
+
+pub fn find_path_astar(
+    tm: &TileMap2D,
+    start: (i32, i32),
+    goal: (i32, i32),
+    allow_diagonal: bool,
+    max_nodes: usize,
+) -> Option<Vec<(i32, i32)>> {
+    find_path_astar_raw(
+        &tm.tiles,
+        tm.solid,
+        &tm.solid_tiles,
+        start,
+        goal,
+        allow_diagonal,
+        max_nodes,
+    )
 }
 
 pub fn tile_world_to_cell(origin: [f32; 2], tile_size: [f32; 2], world_pos: [f32; 2]) -> (i32, i32) {
@@ -214,6 +294,29 @@ pub fn cell_to_tile_world(origin: [f32; 2], tile_size: [f32; 2], cell: (i32, i32
     ]
 }
 
+pub fn find_path_in_tilemap_raw(
+    origin: [f32; 2],
+    tile_size: [f32; 2],
+    solid: bool,
+    solid_tiles: &std::collections::BTreeSet<u32>,
+    tiles: &std::collections::BTreeMap<(i32, i32), u32>,
+    start_world: [f32; 2],
+    goal_world: [f32; 2],
+    allow_diagonal: bool,
+) -> Vec<[f32; 2]> {
+    let start_cell = tile_world_to_cell(origin, tile_size, start_world);
+    let goal_cell = tile_world_to_cell(origin, tile_size, goal_world);
+    let Some(cells) =
+        find_path_astar_raw(tiles, solid, solid_tiles, start_cell, goal_cell, allow_diagonal, 8192)
+    else {
+        return Vec::new();
+    };
+    cells
+        .into_iter()
+        .map(|cell| cell_to_tile_world(origin, tile_size, cell))
+        .collect()
+}
+
 pub fn find_path_in_tilemap_world(
     origin: [f32; 2],
     tm: &TileMap2D,
@@ -221,15 +324,16 @@ pub fn find_path_in_tilemap_world(
     goal_world: [f32; 2],
     allow_diagonal: bool,
 ) -> Vec<[f32; 2]> {
-    let start_cell = tile_world_to_cell(origin, tm.tile_size, start_world);
-    let goal_cell = tile_world_to_cell(origin, tm.tile_size, goal_world);
-    let Some(cells) = find_path_astar(tm, start_cell, goal_cell, allow_diagonal, 8192) else {
-        return Vec::new();
-    };
-    cells
-        .into_iter()
-        .map(|cell| cell_to_tile_world(origin, tm.tile_size, cell))
-        .collect()
+    find_path_in_tilemap_raw(
+        origin,
+        tm.tile_size,
+        tm.solid,
+        &tm.solid_tiles,
+        &tm.tiles,
+        start_world,
+        goal_world,
+        allow_diagonal,
+    )
 }
 
 pub fn find_path_world_by_id(
@@ -418,4 +522,31 @@ pub fn import_ldtk_json(json_str: &str) -> Result<Vec<(String, TileMap2D)>, Stri
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autotile_9slice_assigns_corners_edges_and_interior() {
+        let mut tm = TileMap2D::default();
+        for c in 0..=2 {
+            for r in 0..=2 {
+                tm.tiles.insert((c, r), 99);
+            }
+        }
+        let tiles = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let changed = apply_autotile_9slice(&mut tm, tiles, &[99]);
+        assert_eq!(changed, 9);
+        assert_eq!(tm.tiles[&(0, 2)], 1);
+        assert_eq!(tm.tiles[&(1, 2)], 2);
+        assert_eq!(tm.tiles[&(2, 2)], 3);
+        assert_eq!(tm.tiles[&(0, 1)], 4);
+        assert_eq!(tm.tiles[&(1, 1)], 5);
+        assert_eq!(tm.tiles[&(2, 1)], 6);
+        assert_eq!(tm.tiles[&(0, 0)], 7);
+        assert_eq!(tm.tiles[&(1, 0)], 8);
+        assert_eq!(tm.tiles[&(2, 0)], 9);
+    }
 }

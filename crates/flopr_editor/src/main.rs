@@ -1,12 +1,20 @@
+//! `egui` / `winit` desktop IDE hosting 2D/3D viewports, inspectors, asset editors, undo history, and embedded MCP live sync.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod add_object;
+mod ai_activity;
 mod assets;
 mod config;
 mod console;
+mod editor3d;
+mod glass;
+mod glass_gpu;
 mod hierarchy;
 mod hub;
 mod icon;
 mod inspector;
+mod locale;
 mod profiler;
 mod project_files;
 mod script_editor;
@@ -14,11 +22,17 @@ mod settings_ui;
 mod sfx_editor;
 mod sprite_editor;
 mod templates;
+mod theme;
+mod theme_widgets;
 mod undo;
+#[cfg(windows)]
+mod updates;
 mod viewport;
 
+use crate::locale::{Language, tr};
+use ai_activity::{AiActivityState, AiOfferAction, AiOfferSource, ExternalSyncAction};
 use assets::sanitize_asset_stem;
-use config::{EditorSettings, normalize_path, open_in_file_manager};
+use config::{EditorSettings, UiThemeStyle, normalize_path, open_in_file_manager, path_dedup_key};
 use console::LogFilter;
 use egui::{Color32, RichText, TextureId, Vec2};
 use flopr_core::{Camera, EngineWorld, EntityData, LogLevel, SceneData, ViewMode};
@@ -44,107 +58,16 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-pub(crate) const SHELL: Color32 = Color32::from_rgb(14, 17, 24);
-pub(crate) const PANEL: Color32 = Color32::from_rgb(22, 26, 36);
-pub(crate) const HEADER: Color32 = Color32::from_rgb(28, 33, 45);
-pub(crate) const BORDER: Color32 = Color32::from_rgb(41, 47, 61);
-pub(crate) const TEXT: Color32 = Color32::from_rgb(233, 236, 245);
-pub(crate) const MUTED: Color32 = Color32::from_rgb(157, 166, 187);
-pub(crate) const ACCENT: Color32 = Color32::from_rgb(157, 130, 255);
-pub(crate) const PRIMARY: Color32 = Color32::from_rgb(102, 68, 221);
-pub(crate) const SELECTED: Color32 = Color32::from_rgb(44, 37, 80);
-
-pub(crate) fn heading(text: &str, size: f32) -> RichText {
-    RichText::new(text).font(egui::FontId::new(
-        size,
-        egui::FontFamily::Name("editor heading".into()),
-    ))
-}
+pub(crate) use theme::{
+    ACCENT, BORDER, DANGER, HEADER, MUTED, PRIMARY, SELECTED, SHELL, SUCCESS, TEXT, heading,
+};
 
 fn configure_editor_style(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let mut headings = fonts.families[&egui::FontFamily::Proportional].clone();
-    if let Some(windows) = std::env::var_os("WINDIR") {
-        let dir = PathBuf::from(windows).join("Fonts");
-        if let Ok(data) = fs::read(dir.join("segoeui.ttf")) {
-            fonts.font_data.insert(
-                "Segoe UI".into(),
-                Arc::new(egui::FontData::from_owned(data)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "Segoe UI".into());
-        }
-        if let Ok(data) = fs::read(dir.join("seguisb.ttf")) {
-            fonts.font_data.insert(
-                "Segoe UI Semibold".into(),
-                Arc::new(egui::FontData::from_owned(data)),
-            );
-            headings.insert(0, "Segoe UI Semibold".into());
-        }
-    }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("editor heading".into()), headings);
-    ctx.set_fonts(fonts);
-    let mut style = egui::Style {
-        visuals: egui::Visuals::dark(),
-        ..Default::default()
-    };
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.interact_size = Vec2::new(38.0, 25.0);
-    style.spacing.button_padding = Vec2::new(8.0, 4.0);
-    style.spacing.indent = 12.0;
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
-    let visuals = &mut style.visuals;
-    visuals.panel_fill = SHELL;
-    visuals.window_fill = PANEL;
-    visuals.window_stroke = egui::Stroke::new(1.0, BORDER);
-    visuals.faint_bg_color = HEADER;
-    visuals.extreme_bg_color = SHELL;
-    visuals.text_edit_bg_color = Some(SHELL);
-    visuals.code_bg_color = SHELL;
-    visuals.override_text_color = Some(TEXT);
-    visuals.weak_text_color = Some(MUTED);
-    visuals.selection.bg_fill = SELECTED;
-    visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
-    visuals.collapsing_header_frame = true;
-    visuals.indent_has_left_vline = false;
-    for (widget, fill, outline) in [
-        (&mut visuals.widgets.noninteractive, PANEL, BORDER),
-        (&mut visuals.widgets.inactive, HEADER, BORDER),
-        (
-            &mut visuals.widgets.hovered,
-            Color32::from_rgb(39, 45, 61),
-            MUTED,
-        ),
-        (&mut visuals.widgets.active, SELECTED, ACCENT),
-        (&mut visuals.widgets.open, SELECTED, ACCENT),
-    ] {
-        widget.bg_fill = fill;
-        widget.weak_bg_fill = fill;
-        widget.bg_stroke = egui::Stroke::new(1.0, outline);
-        widget.fg_stroke = egui::Stroke::new(1.0, TEXT);
-        widget.corner_radius = 4.into();
-        widget.expansion = 0.0;
-    }
-    ctx.set_global_style(style);
+    theme::configure_editor_style(ctx);
 }
 
 pub(crate) fn editor_panel() -> egui::Frame {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .corner_radius(6)
-        .outer_margin(3)
-        .inner_margin(9)
+    theme::dock_panel_frame()
 }
 
 pub(crate) fn editor_tab(
@@ -153,27 +76,7 @@ pub(crate) fn editor_tab(
     icon: Option<Icon>,
     label: &str,
 ) -> egui::Response {
-    let text = if active {
-        heading(label, 14.0)
-    } else {
-        RichText::new(label).color(MUTED)
-    };
-    let button = if let Some(icon) = icon {
-        let glyph = icon.tinted(if active { ACCENT } else { MUTED });
-        egui::Button::new((glyph, text))
-    } else {
-        egui::Button::new(text)
-    };
-    let response = ui.add(button.frame_when_inactive(false));
-    if active {
-        let rect = response.rect.shrink2(Vec2::new(3.0, 0.0));
-        ui.painter().hline(
-            rect.x_range(),
-            rect.bottom() - 1.0,
-            egui::Stroke::new(2.0, ACCENT),
-        );
-    }
-    response
+    theme::draw_tactile_tab(ui, active, icon, label)
 }
 
 struct PendingIpc {
@@ -186,6 +89,7 @@ pub(crate) enum BottomTab {
     Console,
     Assets,
     Profiler,
+    AiActivity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -273,6 +177,7 @@ struct GpuState {
     scene_renderer: SceneRenderer,
     viewport_target: OffscreenTarget,
     viewport_tex_id: TextureId,
+    viewport_generation: u64,
 }
 
 pub(crate) struct EntityDrag {
@@ -301,8 +206,14 @@ pub(crate) struct EditorApp {
     ipc_addr: String,
     screen: AppScreen,
     settings: EditorSettings,
+    #[cfg(windows)]
+    updates: updates::Updates,
     hub: HubState,
+    window_revealed: bool,
     startup_intro_elapsed: Option<f32>,
+    intro_revealed_content: bool,
+    displayed_language: Language,
+    lang_transition: Option<theme::LangTransition>,
     pending_project_open: Option<PendingProjectOpen>,
     project_fade_elapsed: Option<f32>,
     scene_dirty: bool,
@@ -355,8 +266,12 @@ pub(crate) struct EditorApp {
     pub(crate) cam_3d_yaw: f32,
     pub(crate) cam_3d_pitch: f32,
     pub(crate) cam_3d_distance: f32,
+    pub(crate) editor_3d: editor3d::Editor3DState,
     pub(crate) bottom_tab: BottomTab,
     pub(crate) profiler: profiler::ProfilerState,
+    pub(crate) ai_activity: AiActivityState,
+    pub(crate) add_object: add_object::AddObjectState,
+    last_theme_sig: Option<(UiThemeStyle, [u8; 3], bool)>,
     #[cfg(not(target_arch = "wasm32"))]
     gilrs: Option<gilrs::Gilrs>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -421,6 +336,9 @@ impl EditorApp {
         let snap_enabled = settings.default_snap;
         let snap_size = settings.default_snap_size;
         let startup_intro_elapsed = settings.startup_animation.then_some(0.0);
+        let displayed_language = settings.language;
+        #[cfg(windows)]
+        let updates = updates::Updates::new(settings.check_updates);
         Self {
             runtime,
             gpu: None,
@@ -428,8 +346,14 @@ impl EditorApp {
             ipc_addr,
             screen,
             settings,
+            #[cfg(windows)]
+            updates,
             hub,
+            window_revealed: false,
             startup_intro_elapsed,
+            intro_revealed_content: false,
+            displayed_language,
+            lang_transition: None,
             pending_project_open: None,
             project_fade_elapsed: None,
             scene_dirty: false,
@@ -482,8 +406,12 @@ impl EditorApp {
             cam_3d_yaw: 0.65,
             cam_3d_pitch: 0.45,
             cam_3d_distance: 10.0,
+            editor_3d: editor3d::Editor3DState::default(),
             bottom_tab: BottomTab::Console,
             profiler: profiler::ProfilerState::default(),
+            ai_activity: AiActivityState::default(),
+            add_object: add_object::AddObjectState::default(),
+            last_theme_sig: None,
             #[cfg(not(target_arch = "wasm32"))]
             gilrs: gilrs::Gilrs::new().ok(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -516,6 +444,7 @@ impl EditorApp {
             || self.show_save_as_modal
             || self.sprite_editor.open
             || self.sfx_editor.open
+            || self.add_object.open
     }
 
     fn request_open_project(&mut self, path: PathBuf) -> Result<(), String> {
@@ -561,6 +490,7 @@ impl EditorApp {
             .unwrap_or_else(|| String::from("FloprGame"));
         self.settings.record_recent(name, &path);
         self.hub.refresh(&self.settings);
+        self.ai_activity.mark_project_opened(&path);
         self.undo_history.clear();
         self.egui_textures.clear();
         self.scene_dirty = false;
@@ -579,6 +509,114 @@ impl EditorApp {
         self.cam_2d_zoom = 1.0;
         self.screen = AppScreen::Editor;
         Ok(())
+    }
+
+    fn enter_loaded_mcp_project(&mut self) {
+        let Some(root) = self.runtime.world.project_root.clone() else {
+            return;
+        };
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.scene_renderer
+                .warmup_world_textures(&gpu.device, &gpu.queue, &self.runtime.world);
+        }
+        let name = self
+            .runtime
+            .world
+            .project_config
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| String::from("FloprGame"));
+        self.settings.record_recent(name, &root);
+        self.hub.refresh(&self.settings);
+        self.ai_activity.mark_project_opened(&root);
+        self.undo_history.clear();
+        self.egui_textures.clear();
+        self.scene_dirty = false;
+        self.hierarchy_collapsed.clear();
+        self.hierarchy_drag_id = None;
+        self.assets_selected_dir.clear();
+        self.assets_collapsed_dirs.clear();
+        self.script_editor = script_editor::ScriptEditorState::default();
+        self.export_state = ExportModalState::default();
+        self.project_settings_state = ProjectSettingsState::default();
+        let first_id = self.runtime.world.list_entities().first().map(|e| e.id);
+        self.select_single(first_id);
+        self.viewport_tab = ViewportTab::Scene;
+        self.scene_tool = SceneTool::Move;
+        self.cam_2d_center = [0.0, 0.0];
+        self.cam_2d_zoom = 1.0;
+        self.screen = AppScreen::Editor;
+        if self.settings.startup_animation {
+            self.project_fade_elapsed = Some(0.0);
+        }
+    }
+
+    fn reload_active_scene_from_disk(&mut self) {
+        let target = self.runtime.world.active_scene_path.clone().or_else(|| {
+            let root = self.runtime.world.project_root.as_ref()?;
+            let cfg = self.runtime.world.project_config.as_ref()?;
+            Some(root.join(&cfg.start_scene))
+        });
+        let Some(scene_path) = target else {
+            return;
+        };
+        if self.runtime.world.load_scene_file(&scene_path).is_ok() {
+            self.runtime.scripts.reset_runtime();
+            self.runtime
+                .scripts
+                .reload_if_changed(&mut self.runtime.world);
+            self.undo_history.clear();
+            self.scene_dirty = false;
+            self.ai_activity.pending_external_reload = false;
+            if let Some(sel) = self.selected_id
+                && self.runtime.world.get_entity_data(sel).is_none()
+            {
+                let first_id = self.runtime.world.list_entities().first().map(|e| e.id);
+                self.select_single(first_id);
+            }
+        }
+    }
+
+    fn apply_external_mcp_sync(&mut self, actions: Vec<ExternalSyncAction>) {
+        for action in actions {
+            match action {
+                ExternalSyncAction::ReloadProjectConfig => {
+                    if let Some(root) = self.runtime.world.project_root.clone()
+                        && let Ok(cfg) = EngineWorld::peek_project_config_dir(&root)
+                    {
+                        self.runtime.world.gravity = cfg.gravity;
+                        self.runtime.world.input_map = cfg.input_map.clone();
+                        self.runtime.world.fullscreen = cfg.fullscreen;
+                        self.runtime.world.vsync = cfg.vsync;
+                        self.runtime.world.project_config = Some(cfg);
+                    }
+                }
+                ExternalSyncAction::ReloadScripts => {
+                    self.runtime.scripts.invalidate_all();
+                    self.runtime
+                        .scripts
+                        .reload_if_changed(&mut self.runtime.world);
+                }
+                ExternalSyncAction::InvalidateTexture(rel) => {
+                    if let Some(root) = &self.runtime.world.project_root {
+                        self.egui_textures.remove(&root.join(&rel));
+                    }
+                    if !self.pending_texture_invalidations.contains(&rel) {
+                        self.pending_texture_invalidations.push(rel);
+                    }
+                }
+                ExternalSyncAction::ClearAudioCache => {
+                    self.runtime.audio.clear_cache();
+                }
+                ExternalSyncAction::ReloadScene => {
+                    if !self.runtime.world.playing && !self.scene_dirty {
+                        self.reload_active_scene_from_disk();
+                    } else {
+                        self.ai_activity.pending_external_reload = true;
+                    }
+                }
+            }
+        }
     }
 
     fn create_and_open_project(
@@ -740,10 +778,21 @@ impl EditorApp {
     fn init_gpu(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
             .with_title("Flopr")
+            .with_decorations(false)
             .with_min_inner_size(winit::dpi::LogicalSize::new(880.0, 560.0))
             .with_inner_size(winit::dpi::LogicalSize::new(1380.0, 800.0))
-            .with_window_icon(icon::build_window_icon());
+            .with_window_icon(icon::build_window_icon())
+            .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
+        theme::configure_frameless_window_win32(&window);
+        if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+            let m_pos = monitor.position();
+            let m_size = monitor.size();
+            let w_size = window.outer_size();
+            let x = m_pos.x + ((m_size.width as i32 - w_size.width as i32) / 2).max(0);
+            let y = m_pos.y + ((m_size.height as i32 - w_size.height as i32) / 2).max(0);
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
 
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(Arc::clone(&window)).unwrap();
@@ -806,11 +855,14 @@ impl EditorApp {
             self.viewport_size[0],
             self.viewport_size[1],
         );
+        // INVARIANT: Register `unorm_view` (Rgba8Unorm), never `.view` (Rgba8UnormSrgb), so `egui-wgpu`
+        // does not apply a second gamma curve on top of the already sRGB-encoded offscreen target.
         let viewport_tex_id = egui_renderer.register_native_texture(
             &device,
             &viewport_target.unorm_view,
             wgpu::FilterMode::Linear,
         );
+        glass_gpu::register_resources(&mut egui_renderer, &device, surface_format);
 
         self.gpu = Some(GpuState {
             window,
@@ -824,6 +876,7 @@ impl EditorApp {
             scene_renderer,
             viewport_target,
             viewport_tex_id,
+            viewport_generation: 1,
         });
     }
 
@@ -840,6 +893,7 @@ impl EditorApp {
         while let Ok(pending) = self.ipc_rx.try_recv() {
             let is_project_switch =
                 matches!(pending.req.tool.as_str(), "open_project" | "create_project");
+            let started = Instant::now();
             let resp = if let Some(gpu) = self.gpu.as_mut() {
                 self.runtime.execute_tool(
                     &pending.req.tool,
@@ -850,12 +904,37 @@ impl EditorApp {
                 self.runtime
                     .execute_tool(&pending.req.tool, &pending.req.args, None)
             };
-            if pending.req.tool == "generate_pixel_sprite"
-                && resp.ok
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let proj_root = self.runtime.world.project_root.clone();
+            let proj_name = self
+                .runtime
+                .world
+                .project_config
+                .as_ref()
+                .map(|c| c.name.clone());
+            let scene_name = (!self.runtime.world.scene_name.is_empty())
+                .then(|| self.runtime.world.scene_name.clone());
+            self.ai_activity.record_live_tool(
+                &pending.req.tool,
+                &pending.req.args,
+                &resp,
+                elapsed_ms,
+                proj_root.as_deref(),
+                proj_name.as_deref(),
+                scene_name.as_deref(),
+            );
+            if matches!(
+                pending.req.tool.as_str(),
+                "generate_pixel_sprite" | "generate_art"
+            ) && resp.ok
                 && let Some(rel) = pending.req.args.get("path").and_then(|v| v.as_str())
                 && let Some(root) = &self.runtime.world.project_root
             {
                 self.egui_textures.remove(&root.join(rel));
+                let rel_owned = rel.to_string();
+                if !self.pending_texture_invalidations.contains(&rel_owned) {
+                    self.pending_texture_invalidations.push(rel_owned);
+                }
             }
             if is_project_switch && resp.ok {
                 if let Some(root) = self.runtime.world.project_root.clone() {
@@ -866,8 +945,6 @@ impl EditorApp {
                         .as_ref()
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| String::from("FloprGame"));
-                    self.settings.record_recent(name, &root);
-                    self.hub.refresh(&self.settings);
                     self.undo_history.clear();
                     self.egui_textures.clear();
                     self.scene_dirty = false;
@@ -876,7 +953,21 @@ impl EditorApp {
                     self.assets_selected_dir.clear();
                     self.assets_collapsed_dirs.clear();
                     self.script_editor = script_editor::ScriptEditorState::default();
-                    self.screen = AppScreen::Editor;
+                    self.export_state = ExportModalState::default();
+                    self.project_settings_state = ProjectSettingsState::default();
+                    if self.screen == AppScreen::Editor {
+                        let first_id = self.runtime.world.list_entities().first().map(|e| e.id);
+                        self.select_single(first_id);
+                        let key = path_dedup_key(&root);
+                        let known = self
+                            .settings
+                            .discover_projects()
+                            .iter()
+                            .any(|p| path_dedup_key(&p.path) == key);
+                        if !known {
+                            self.ai_activity.queue_add_recent_toast(root, name);
+                        }
+                    }
                 }
             }
             let _ = pending.reply.send(resp);
@@ -888,17 +979,37 @@ impl EditorApp {
 
     fn render_frame(&mut self) {
         self.process_ipc();
+        let sync_actions = self.ai_activity.poll_external_sessions(
+            self.runtime.world.project_root.as_deref(),
+            self.screen == AppScreen::Editor,
+            false,
+        );
+        if !sync_actions.is_empty() {
+            self.apply_external_mcp_sync(sync_actions);
+        }
 
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().clamp(0.0001, 0.1);
-        self.last_frame = now;
-        self.last_dt = dt;
-        let inst_fps = 1.0 / dt;
-        self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
+        let dt = if !self.window_revealed {
+            0.0
+        } else {
+            let now = Instant::now();
+            let d = (now - self.last_frame).as_secs_f32().clamp(0.0001, 0.1);
+            self.last_frame = now;
+            self.last_dt = d;
+            let inst_fps = 1.0 / d;
+            self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
+            d
+        };
 
         if let Some(t) = self.startup_intro_elapsed.as_mut() {
             *t += dt;
-            if *t >= 0.58 {
+            if *t >= 0.54
+                && !self.intro_revealed_content
+                && let Some(gpu) = &self.gpu
+            {
+                self.intro_revealed_content = true;
+                theme::reset_motion(&gpu.egui_ctx, egui::Id::unique("hub_tab_enter"), 0.0);
+            }
+            if *t >= 0.95 {
                 self.startup_intro_elapsed = None;
             }
         }
@@ -906,6 +1017,42 @@ impl EditorApp {
             *t += dt;
             if *t >= 0.18 {
                 self.project_fade_elapsed = None;
+            }
+        }
+
+        let target_lang = self.settings.language;
+        if let Some(mut tr) = self.lang_transition {
+            if tr.target != target_lang {
+                if !tr.swapped && target_lang == self.displayed_language {
+                    self.lang_transition = None;
+                } else {
+                    tr.target = target_lang;
+                    if tr.swapped {
+                        tr.elapsed = 0.0;
+                        tr.swapped = false;
+                    }
+                    self.lang_transition = Some(tr);
+                }
+            }
+        } else if target_lang != self.displayed_language {
+            if self.settings.playful_motion {
+                self.lang_transition = Some(theme::LangTransition {
+                    target: target_lang,
+                    elapsed: 0.0,
+                    swapped: false,
+                });
+            } else {
+                self.displayed_language = target_lang;
+            }
+        }
+        if let Some(tr) = self.lang_transition.as_mut() {
+            tr.elapsed += dt;
+            if tr.elapsed >= theme::LANG_SWAP_AT && !tr.swapped {
+                self.displayed_language = tr.target;
+                tr.swapped = true;
+            }
+            if tr.elapsed >= theme::LANG_TOTAL_DUR {
+                self.lang_transition = None;
             }
         }
 
@@ -945,15 +1092,16 @@ impl EditorApp {
             }
         }
 
+        locale::set_language(self.displayed_language);
         let desired_title = match self.screen {
-            AppScreen::Hub => String::from("Flopr — Project Hub"),
+            AppScreen::Hub => format!("Flopr — {}", tr("Project Hub")),
             AppScreen::Editor => {
                 let proj = self
                     .runtime
                     .world
                     .project_config
                     .as_ref()
-                    .map_or("No Project", |c| c.name.as_str());
+                    .map_or(tr("No Project"), |c| c.name.as_str());
                 let dirty = if self.scene_dirty { "*" } else { "" };
                 format!(
                     "Flopr — {} / {}{}",
@@ -970,10 +1118,21 @@ impl EditorApp {
             gpu.window.set_title(&desired_title);
             self.last_window_title = desired_title;
         }
+        let theme_sig = (
+            self.settings.ui_theme,
+            self.settings.resolved_accent(),
+            self.settings.playful_motion,
+        );
+        if self.last_theme_sig != Some(theme_sig) {
+            theme::sync_editor_style(&gpu.egui_ctx, &self.settings);
+            self.last_theme_sig = Some(theme_sig);
+        }
         gpu.egui_ctx
             .set_zoom_factor(self.settings.ui_scale.clamp(0.85, 1.5));
 
         if self.screen == AppScreen::Hub
+            && self.startup_intro_elapsed.is_none()
+            && self.window_revealed
             && let Some(path) = self.hub.next_preview()
             && let Some(image) = project_preview(&mut gpu, &path)
         {
@@ -981,9 +1140,15 @@ impl EditorApp {
         }
 
         let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
+        let mut close_clicked = false;
         let mut full_output = gpu.egui_ctx.run_ui(raw_input, |ui| {
-            self.draw_ui(ui, gpu.viewport_tex_id);
+            close_clicked = self.draw_ui(ui, gpu.viewport_tex_id, &gpu.window, &self.last_window_title.clone());
+            #[cfg(windows)]
+            self.updates.draw(ui.ctx());
         });
+        if close_clicked {
+            self.quit_requested = true;
+        }
 
         let vp_w = self.viewport_size[0];
         let vp_h = self.viewport_size[1];
@@ -994,12 +1159,14 @@ impl EditorApp {
             gpu.viewport_target =
                 gpu.scene_renderer
                     .create_offscreen_target(&gpu.device, vp_w, vp_h);
+            // Keep `unorm_view` on resize (same egui-wgpu double-gamma invariant as initial registration).
             gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
                 &gpu.device,
                 &gpu.viewport_target.unorm_view,
                 wgpu::FilterMode::Linear,
                 gpu.viewport_tex_id,
             );
+            gpu.viewport_generation = gpu.viewport_generation.wrapping_add(1);
         }
 
         let scene_visible = self.viewport_tab == ViewportTab::Scene;
@@ -1009,16 +1176,31 @@ impl EditorApp {
                     center: self.cam_2d_center,
                     zoom: self.cam_2d_zoom,
                 },
-                ViewMode::Mode3D => EditorCameraOverride::Orbit3D {
-                    target: self.cam_3d_target,
-                    yaw: self.cam_3d_yaw,
-                    pitch: self.cam_3d_pitch,
-                    distance: self.cam_3d_distance,
-                },
+                ViewMode::Mode3D => self.editor_3d.camera_override(
+                    self.cam_3d_target,
+                    self.cam_3d_yaw,
+                    self.cam_3d_pitch,
+                    self.cam_3d_distance,
+                ),
             })
         } else {
             None
         };
+
+        if let Some(tr) = self.lang_transition {
+            let screen_pts = gpu.egui_ctx.content_rect().size();
+            let picker_rect = gpu
+                .egui_ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("flopr_lang_picker_rect")));
+            theme::apply_lang_text_transition(
+                &mut full_output.shapes,
+                screen_pts,
+                tr.elapsed,
+                tr.swapped,
+                picker_rect,
+            );
+            gpu.egui_ctx.request_repaint();
+        }
 
         gpu.egui_winit
             .handle_platform_output(&gpu.window, full_output.platform_output);
@@ -1042,12 +1224,24 @@ impl EditorApp {
                     gpu.egui_renderer.free_texture(&id);
                 }
                 gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                if !self.window_revealed {
+                    gpu.window.set_visible(true);
+                    gpu.window.focus_window();
+                    self.window_revealed = true;
+                    self.last_frame = Instant::now();
+                }
                 self.gpu = Some(gpu);
                 return;
             }
             _ => {
                 for id in full_output.textures_delta.free.drain() {
                     gpu.egui_renderer.free_texture(&id);
+                }
+                if !self.window_revealed {
+                    gpu.window.set_visible(true);
+                    gpu.window.focus_window();
+                    self.window_revealed = true;
+                    self.last_frame = Instant::now();
                 }
                 self.gpu = Some(gpu);
                 return;
@@ -1120,6 +1314,34 @@ impl EditorApp {
             pixels_per_point: full_output.pixels_per_point,
         };
 
+        let active_palette = theme::palette();
+        let screen_pts = gpu.egui_ctx.content_rect().size();
+        let glass_time = gpu.egui_ctx.input(|i| i.time) as f32;
+        let glass_ptr = gpu.egui_ctx.input(|i| i.pointer.hover_pos()).map(|pos| {
+            [
+                (pos.x / screen_pts.x.max(1.0)).clamp(0.0, 1.0),
+                (pos.y / screen_pts.y.max(1.0)).clamp(0.0, 1.0),
+            ]
+        });
+        let has_live_viewport =
+            self.screen == AppScreen::Editor && self.viewport_tab != ViewportTab::Script;
+        glass_gpu::update_frame_textures(
+            &mut gpu.egui_renderer,
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            glass_gpu::FrameUpdateInput {
+                is_glass: active_palette.is_glass(),
+                shell: active_palette.shell,
+                accent: active_palette.accent,
+                time: glass_time,
+                pointer_uv: glass_ptr,
+                viewport_view: has_live_viewport.then_some(&gpu.viewport_target.view),
+                viewport_size: [gpu.viewport_target.width, gpu.viewport_target.height],
+                viewport_generation: gpu.viewport_generation,
+            },
+        );
+
         let extra_cmds = gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -1157,6 +1379,13 @@ impl EditorApp {
         gpu.queue.submit(cmd_buffers);
         gpu.queue.present(frame);
 
+        if !self.window_revealed {
+            gpu.window.set_visible(true);
+            gpu.window.focus_window();
+            self.window_revealed = true;
+            self.last_frame = Instant::now();
+        }
+
         for id in full_output.textures_delta.free.drain() {
             gpu.egui_renderer.free_texture(&id);
         }
@@ -1174,10 +1403,10 @@ impl EditorApp {
         {
             return;
         }
-        let (do_undo, do_redo, do_save, do_dup, do_del, tool_switch) = ui.input(|input| {
+        let (do_undo, do_redo, do_save, do_dup, do_del, do_add, tool_switch) = ui.input(|input| {
             use egui::Key;
-            let (mut undo, mut redo, mut save, mut duplicate, mut delete) =
-                (false, false, false, false, false);
+            let (mut undo, mut redo, mut save, mut duplicate, mut delete, mut add_obj) =
+                (false, false, false, false, false, false);
             let mut tool_switch: Option<SceneTool> = None;
             for event in &input.events {
                 let egui::Event::Key {
@@ -1191,7 +1420,7 @@ impl EditorApp {
                     continue;
                 };
                 let key = match key {
-                    Key::Z | Key::Y | Key::S | Key::D | Key::Delete => *key,
+                    Key::Z | Key::Y | Key::S | Key::D | Key::A | Key::Delete => *key,
                     _ => physical_key.unwrap_or(*key),
                 };
                 let control = modifiers.command || modifiers.ctrl;
@@ -1200,6 +1429,7 @@ impl EditorApp {
                     (Key::Z, true, true) | (Key::Y, true, _) => redo = true,
                     (Key::S, true, _) => save = true,
                     (Key::D, true, _) => duplicate = true,
+                    (Key::A, false, true) => add_obj = true,
                     (Key::Delete, _, _) => delete = true,
                     (Key::Q, false, false) => tool_switch = Some(SceneTool::Select),
                     (Key::W, false, false) => tool_switch = Some(SceneTool::Move),
@@ -1210,8 +1440,11 @@ impl EditorApp {
                     _ => {}
                 }
             }
-            (undo, redo, save, duplicate, delete, tool_switch)
+            (undo, redo, save, duplicate, delete, add_obj, tool_switch)
         });
+        if do_add {
+            self.add_object.open_at(None);
+        }
         if let Some(tool) = tool_switch {
             self.scene_tool = tool;
         }
@@ -1232,8 +1465,23 @@ impl EditorApp {
         }
     }
 
-    fn draw_ui(&mut self, ui: &mut egui::Ui, viewport_tex_id: TextureId) {
-        ui.painter().rect_filled(ui.max_rect(), 0, SHELL);
+    fn draw_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport_tex_id: TextureId,
+        window: &Window,
+        window_title: &str,
+    ) -> bool {
+        let p = theme::palette();
+        if self.screen == AppScreen::Hub || p.is_glass() {
+            let (time, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
+            theme::draw_ambient_backdrop(ui.painter(), ui.max_rect(), time, pointer);
+        } else {
+            ui.painter().rect_filled(ui.max_rect(), 0, p.shell);
+        }
+        theme::handle_frameless_resize(ui.ctx(), window);
+        let close_requested = theme::draw_custom_titlebar(ui, window, window_title, true);
+
         if self.screen == AppScreen::Hub {
             let action = hub::draw_hub(ui, &mut self.hub, &mut self.settings, &self.ipc_addr);
             match action {
@@ -1299,8 +1547,14 @@ impl EditorApp {
                     }
                 }
             }
+            self.draw_ai_offer_overlay(ui);
             self.draw_startup_and_loading_overlays(ui);
-            return;
+            let fg_sp = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                ui.make_persistent_id("flopr_sparkles_layer"),
+            ));
+            theme::paint_sparkles(ui.ctx(), &fg_sp);
+            return close_requested;
         }
 
         self.handle_editor_hotkeys(ui);
@@ -1311,35 +1565,103 @@ impl EditorApp {
         self.draw_inspector(ui);
         self.draw_viewport(ui, viewport_tex_id);
         self.draw_modals(ui.ctx());
+        if let Some(preset_name) = add_object::draw_add_object_popover(ui.ctx(), &mut self.add_object) {
+            self.spawn_preset_by_name(preset_name);
+            let burst_pos = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or_else(|| ui.ctx().content_rect().center());
+            theme::trigger_sparkle_burst(ui.ctx(), burst_pos, 8);
+        }
         if self.hovered_drop_files {
             let rect = ui.max_rect();
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(18, 22, 34, 175));
+            ui.painter().rect_filled(
+                rect,
+                0.0,
+                theme::with_alpha(p.shell, 190),
+            );
             ui.painter().rect_stroke(
                 rect.shrink(16.0),
-                8.0,
-                egui::Stroke::new(2.0, ACCENT),
+                16.0,
+                egui::Stroke::new(2.0, p.accent),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop PNG / WAV / OGG / TTF / OTF to import into project assets/",
+                tr("Drop PNG / WAV / OGG / TTF / OTF to import into project assets/"),
                 egui::FontId::proportional(18.0),
-                TEXT,
+                p.text,
             );
         }
+        self.draw_ai_offer_overlay(ui);
         self.draw_startup_and_loading_overlays(ui);
+        let fg_sp = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.make_persistent_id("flopr_sparkles_layer"),
+        ));
+        theme::paint_sparkles(ui.ctx(), &fg_sp);
+        close_requested
+    }
+
+    fn draw_ai_offer_overlay(&mut self, ui: &mut egui::Ui) {
+        let action = self.ai_activity.draw_offer_notification(
+            ui,
+            self.runtime.world.project_root.as_deref(),
+            self.screen == AppScreen::Editor,
+            self.settings.mcp_notifications,
+        );
+        match action {
+            AiOfferAction::None | AiOfferAction::Dismiss => {}
+            AiOfferAction::AddToRecentOnly { path, name } => {
+                self.settings.record_recent(name, &path);
+                self.hub.refresh(&self.settings);
+                self.ai_activity.dismiss_add_recent_toast();
+            }
+            AiOfferAction::OpenProject { path, source } => {
+                let loaded_same = source == AiOfferSource::LiveIpc
+                    && self.screen == AppScreen::Hub
+                    && self
+                        .runtime
+                        .world
+                        .project_root
+                        .as_ref()
+                        .is_some_and(|r| path_dedup_key(r) == path_dedup_key(&path));
+                if loaded_same {
+                    self.enter_loaded_mcp_project();
+                } else if let Err(err) = self.request_open_project(path) {
+                    if self.screen == AppScreen::Hub {
+                        self.hub.status_error = Some(err);
+                    } else {
+                        self.runtime.world.log(LogLevel::Error, "editor", err);
+                    }
+                }
+            }
+        }
     }
 
     fn draw_startup_and_loading_overlays(&mut self, ui: &mut egui::Ui) {
+        if let Some(tr) = self.lang_transition {
+            let fg_lang = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.make_persistent_id("flopr_lang_shimmer_layer"),
+            ));
+            theme::paint_lang_shimmer(&fg_lang, ui.max_rect(), tr.elapsed);
+        }
         if self.startup_intro_elapsed.is_none()
             && self.pending_project_open.is_none()
             && self.project_fade_elapsed.is_none()
         {
             return;
         }
-        if ui.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty()) {
+        let allow_skip = self.startup_intro_elapsed.is_none_or(|t| t > 0.25);
+        if allow_skip
+            && ui.input(|i| {
+                i.pointer.any_pressed()
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+            })
+        {
             self.startup_intro_elapsed = None;
             self.project_fade_elapsed = None;
         }
@@ -1349,73 +1671,144 @@ impl EditorApp {
             ui.make_persistent_id("flopr_editor_overlay"),
         ));
 
+        let p = theme::palette();
         if let Some(t) = self.startup_intro_elapsed {
-            let fade = if t < 0.36 {
-                1.0
-            } else {
-                (1.0 - (t - 0.36) / 0.22).clamp(0.0, 1.0)
-            };
-            let bg_a = (fade * 244.0).round() as u8;
-            fg.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(12, 15, 22, bg_a));
-            let logo_progress = (t / 0.32).clamp(0.0, 1.0);
-            let logo_size = (rect.width().min(rect.height()) * 0.14).clamp(72.0, 118.0);
-            let logo_rect = egui::Rect::from_center_size(
-                rect.center() - Vec2::new(0.0, 22.0),
-                Vec2::splat(logo_size),
+            let dissolve_t = ((t - 0.56) / 0.39).clamp(0.0, 1.0);
+            let dissolve_e = theme::ease_in_out(dissolve_t);
+            let veil = 1.0 - dissolve_e;
+
+            let bg_a = (veil * 238.0).round() as u8;
+            fg.rect_filled(rect, 0.0, theme::with_alpha(p.shell, bg_a));
+
+            let lift_y = -dissolve_e * 10.0;
+            let logo_size = (rect.width().min(rect.height()) * 0.14).clamp(74.0, 118.0);
+            let logo_center = rect.center() + Vec2::new(0.0, -24.0 + lift_y);
+
+            let cool = theme::lerp_color(p.accent, Color32::from_rgb(100, 155, 255), 0.65);
+            fg.circle_filled(
+                logo_center + Vec2::new(-logo_size * 0.32, -logo_size * 0.18),
+                logo_size * 1.15,
+                theme::with_alpha(p.accent, (24.0 * veil).round() as u8),
             );
             fg.circle_filled(
-                logo_rect.center(),
-                logo_size * 0.72,
-                Color32::from_rgba_unmultiplied(124, 58, 237, (42.0 * fade) as u8),
+                logo_center + Vec2::new(logo_size * 0.34, logo_size * 0.22),
+                logo_size * 1.05,
+                theme::with_alpha(cool, (18.0 * veil).round() as u8),
             );
-            icon::paint_flopr_logo(&fg, logo_rect, logo_progress);
-            let text_a = (((t - 0.08) / 0.2).clamp(0.0, 1.0) * fade * 255.0).round() as u8;
+
+            let ring_t = (t / 0.62).clamp(0.0, 1.0);
+            let ring_e = 1.0 - (1.0 - ring_t).powi(3);
+            let ring_alpha = ((1.0 - ring_t).powf(1.4) * veil * 78.0).round() as u8;
+            if ring_alpha > 1 {
+                fg.circle_stroke(
+                    logo_center,
+                    logo_size * (0.58 + ring_e * 0.90),
+                    egui::Stroke::new(1.5, theme::with_alpha(p.accent, ring_alpha)),
+                );
+            }
+            fg.circle_filled(
+                logo_center,
+                logo_size * (0.68 + 0.16 * veil),
+                theme::with_alpha(p.accent, (36.0 * veil).round() as u8),
+            );
+
+            let asm_u = ((t - 0.04) / 0.42).clamp(0.0, 1.0);
+            let logo_progress = 1.0 - (1.0 - asm_u).powi(3);
+            let overshoot = if asm_u < 1.0 {
+                (asm_u * std::f32::consts::PI).sin() * 0.035
+            } else {
+                0.0
+            };
+            let bounce = (0.84 + 0.16 * logo_progress + overshoot) * (1.0 + dissolve_e * 0.035);
+            let spin = -0.14 * (1.0 - logo_progress);
+            let logo_rect = egui::Rect::from_center_size(logo_center, Vec2::splat(logo_size));
+            icon::paint_flopr_logo_styled_alpha(
+                &fg,
+                logo_rect,
+                logo_progress,
+                spin,
+                bounce,
+                p.accent,
+                veil,
+            );
+
+            let text_u = ((t - 0.15) / 0.32).clamp(0.0, 1.0);
+            let text_e = 1.0 - (1.0 - text_u).powi(3);
+            let text_a = (text_e * veil * 255.0).round() as u8;
+            let title_pos = logo_rect.center_bottom() + Vec2::new(0.0, 14.0 + (1.0 - text_e) * 10.0);
             fg.text(
-                logo_rect.center_bottom() + Vec2::new(0.0, 18.0),
+                title_pos,
                 egui::Align2::CENTER_TOP,
                 "Flopr",
-                egui::FontId::new(26.0, egui::FontFamily::Name("editor heading".into())),
-                Color32::from_rgba_unmultiplied(233, 236, 245, text_a),
+                egui::FontId::new(28.0, egui::FontFamily::Name("editor heading".into())),
+                theme::with_alpha(p.text, text_a),
             );
+
+            let rule_u = ((t - 0.19) / 0.34).clamp(0.0, 1.0);
+            let rule_e = 1.0 - (1.0 - rule_u).powi(3);
+            let rule_w = 112.0 * rule_e;
+            if rule_w > 2.0 {
+                let rule_y = title_pos.y + 38.0;
+                fg.line_segment(
+                    [
+                        egui::pos2(rect.center().x - rule_w * 0.5, rule_y),
+                        egui::pos2(rect.center().x + rule_w * 0.5, rule_y),
+                    ],
+                    egui::Stroke::new(2.0, theme::with_alpha(p.accent, (veil * rule_e * 175.0).round() as u8)),
+                );
+            }
+
+            let sub_u = ((t - 0.23) / 0.29).clamp(0.0, 1.0);
+            let sub_e = 1.0 - (1.0 - sub_u).powi(3);
+            let sub_a = (sub_e * veil * 235.0).round() as u8;
+            fg.text(
+                title_pos + Vec2::new(0.0, 46.0 + (1.0 - sub_e) * 6.0),
+                egui::Align2::CENTER_TOP,
+                tr("2D / 3D Engine"),
+                egui::FontId::proportional(13.0),
+                theme::with_alpha(p.muted, sub_a),
+            );
+
             ui.ctx().request_repaint();
             return;
         }
 
         if let Some(pending) = self.pending_project_open.as_mut() {
             pending.painted_frames = pending.painted_frames.saturating_add(1);
-            fg.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(12, 15, 22, 232));
-            let card = egui::Rect::from_center_size(rect.center(), Vec2::new(320.0, 178.0));
-            fg.rect_filled(card, 12.0, PANEL);
+            fg.rect_filled(rect, 0.0, theme::with_alpha(p.shell, 232));
+            let card = egui::Rect::from_center_size(rect.center(), Vec2::new(330.0, 184.0));
+            fg.rect_filled(card, 18.0, p.panel);
             fg.rect_stroke(
                 card,
-                12.0,
-                egui::Stroke::new(1.0, BORDER),
+                18.0,
+                egui::Stroke::new(1.0, if p.is_glass() { p.glass_rim } else { p.border }),
                 egui::StrokeKind::Inside,
             );
+            theme::paint_glass_sheen(&fg, card, 18);
             let logo_rect =
-                egui::Rect::from_center_size(card.center_top() + Vec2::new(0.0, 48.0), Vec2::splat(58.0));
+                egui::Rect::from_center_size(card.center_top() + Vec2::new(0.0, 50.0), Vec2::splat(58.0));
             icon::paint_flopr_logo(&fg, logo_rect, 1.0);
             fg.text(
-                card.center_top() + Vec2::new(0.0, 92.0),
+                card.center_top() + Vec2::new(0.0, 94.0),
                 egui::Align2::CENTER_TOP,
-                format!("Opening {}", pending.label),
+                format!("{} {}", tr("Opening"), pending.label),
                 egui::FontId::new(16.0, egui::FontFamily::Name("editor heading".into())),
-                TEXT,
+                p.text,
             );
             let bar = egui::Rect::from_center_size(
-                card.center_top() + Vec2::new(0.0, 134.0),
-                Vec2::new(220.0, 5.0),
+                card.center_top() + Vec2::new(0.0, 138.0),
+                Vec2::new(220.0, 6.0),
             );
-            fg.rect_filled(bar, 2.5, HEADER);
+            fg.rect_filled(bar, 3.0, p.header);
             let fill = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * 0.68, bar.height()));
-            fg.rect_filled(fill, 2.5, ACCENT);
+            fg.rect_filled(fill, 3.0, p.accent);
             ui.ctx().request_repaint();
         } else if let Some(t) = self.project_fade_elapsed {
-            let fade = (1.0 - t / 0.18).clamp(0.0, 1.0);
+            let fade = 1.0 - theme::ease_in_out(t / 0.18);
             fg.rect_filled(
                 rect,
                 0.0,
-                Color32::from_rgba_unmultiplied(12, 15, 22, (fade * 210.0) as u8),
+                theme::with_alpha(p.shell, (fade * 210.0) as u8),
             );
             ui.ctx().request_repaint();
         }
@@ -1445,18 +1838,19 @@ impl EditorApp {
         }
         if self.show_new_scene_modal {
             let mut open = self.show_new_scene_modal;
-            egui::Window::new("New Scene")
+            egui::Window::new(tr("New Scene"))
+                .id(egui::Id::unique("flopr_new_scene"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Scene Name:");
+                        ui.label(tr("Scene Name:"));
                         ui.text_edit_singleline(&mut self.new_scene_name);
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new("Create").fill(PRIMARY)).clicked() {
+                        if ui.add(egui::Button::new(tr("Create")).fill(PRIMARY)).clicked() {
                             let name = self.new_scene_name.clone();
                             match self.create_and_load_scene(&name) {
                                 Ok(()) => {
@@ -1467,7 +1861,7 @@ impl EditorApp {
                                 }
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             self.show_new_scene_modal = false;
                         }
                     });
@@ -1478,18 +1872,19 @@ impl EditorApp {
         }
         if self.show_save_as_modal {
             let mut open = self.show_save_as_modal;
-            egui::Window::new("Save Scene As")
+            egui::Window::new(tr("Save Scene As"))
+                .id(egui::Id::unique("flopr_save_scene_as"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Scene Name:");
+                        ui.label(tr("Scene Name:"));
                         ui.text_edit_singleline(&mut self.save_as_scene_name);
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new("Save").fill(PRIMARY)).clicked() {
+                        if ui.add(egui::Button::new(tr("Save")).fill(PRIMARY)).clicked() {
                             if let Some(root) = self.runtime.world.project_root.clone() {
                                 let stem = sanitize_asset_stem(&self.save_as_scene_name);
                                 let target = root.join("scenes").join(format!("{stem}.ron"));
@@ -1515,7 +1910,7 @@ impl EditorApp {
                                 }
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             self.show_save_as_modal = false;
                         }
                     });
@@ -1545,6 +1940,13 @@ impl EditorApp {
         self.accum_dt = 0.0;
         self.runtime.world.input.pressed_keys.clear();
         self.runtime.world.input.mouse_buttons.clear();
+        if let Some(gpu) = self.gpu.as_ref() {
+            gpu.egui_ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         self.select_viewport(if self.runtime.world.playing {
             ViewportTab::Game
         } else {
@@ -1583,39 +1985,48 @@ impl EditorApp {
     }
 
     fn draw_toolbar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("toolbar")
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 7)),
-            )
-            .show(ui, |ui| {
+        let p = theme::palette();
+        let top_frame = if p.is_glass() {
+            egui::Frame::new()
+                .fill(egui::Color32::TRANSPARENT)
+                .stroke(egui::Stroke::NONE)
+                .corner_radius(16)
+                .outer_margin(egui::Margin::symmetric(5, 4))
+                .inner_margin(egui::Margin::symmetric(12, 6))
+        } else {
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(egui::Stroke::new(1.0, theme::with_alpha(p.border, 100)))
+                .corner_radius(14)
+                .outer_margin(egui::Margin::symmetric(4, 3))
+                .inner_margin(egui::Margin::symmetric(12, 6))
+        };
+        let toolbar = egui::Panel::top("toolbar").show_separator_line(false);
+        theme::show_dock_panel(toolbar, top_frame, ui, |ui| {
                 let playing = self.runtime.world.playing;
                 let center_x = ui.max_rect().center().x;
                 let show_wordmark = ui.available_width() >= 1050.0;
                 let scene_path = self.runtime.world.project_config.as_ref().map_or_else(
-                    || String::from("No project"),
+                    || tr("No project").to_owned(),
                     |project| {
                         let scene = &self.runtime.world.scene_name;
                         if scene.is_empty() {
                             project.name.clone()
                         } else {
-                            let dirty = if self.scene_dirty { " •" } else { "" };
+                            let dirty = if self.scene_dirty { " *" } else { "" };
                             format!("{}  /  {scene}{dirty}", project.name)
                         }
                     },
                 );
                 egui::Sides::new()
-                    .height(29.0)
+                    .height(30.0)
                     .shrink_right()
                     .truncate()
                     .show(
                         ui,
                         |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (mark, _) =
-                                ui.allocate_exact_size(Vec2::new(20.0, 20.0), egui::Sense::hover());
-                            icon::paint_flopr_logo(ui.painter(), mark, 1.0);
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            theme::draw_interactive_logo(ui, 22.0, "editor_topbar_logo");
 
                             if show_wordmark {
                                 ui.label(heading("Flopr", 18.0));
@@ -1652,15 +2063,21 @@ impl EditorApp {
                                 self.redo();
                             }
 
-                            ui.add_space((center_x - 71.0 - ui.cursor().min.x).max(6.0));
+                            ui.add_space((center_x - 80.0 - ui.cursor().min.x).max(6.0));
                             self.draw_play_controls(ui, playing);
                         },
                         |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&scene_path).color(MUTED))
-                                    .truncate(),
-                            )
-                            .on_hover_text(&scene_path);
+                            egui::Frame::new()
+                                .fill(p.header)
+                                .corner_radius(12)
+                                .inner_margin(egui::Margin::symmetric(10, 3))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&scene_path).small().color(p.muted))
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&scene_path);
+                                });
                         },
                     );
             });
@@ -1671,15 +2088,15 @@ impl EditorApp {
             let idle = &mut ui.visuals_mut().widgets.inactive;
             idle.weak_bg_fill = Color32::TRANSPARENT;
             idle.bg_stroke = egui::Stroke::NONE;
-            ui.menu_button("File", |ui| {
-                if ui.button("New Scene...").clicked() {
+            ui.menu_button(tr("File"), |ui| {
+                if ui.button(tr("New Scene...")).clicked() {
                     self.show_new_scene_modal = true;
                     ui.close();
                 }
-                ui.menu_button("Open Scene", |ui| {
+                ui.menu_button(tr("Open Scene"), |ui| {
                     let (scenes, _, _, _, _) = self.collect_project_assets();
                     if scenes.is_empty() {
-                        ui.weak("No scenes");
+                        ui.weak(tr("No scenes"));
                     }
                     for s in scenes {
                         if ui.button(&s).clicked() {
@@ -1701,37 +2118,37 @@ impl EditorApp {
                     }
                 });
                 ui.separator();
-                if ui.button("Save Scene (Ctrl+S)").clicked() {
+                if ui.button(tr("Save Scene (Ctrl+S)")).clicked() {
                     self.save_current_scene();
                     ui.close();
                 }
-                if ui.button("Save Scene As...").clicked() {
+                if ui.button(tr("Save Scene As...")).clicked() {
                     self.show_save_as_modal = true;
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Project Hub").clicked() {
+                if ui.button(tr("Project Hub")).clicked() {
                     self.hub.tab = hub::HubTab::Projects;
                     self.hub.refresh(&self.settings);
                     self.screen = AppScreen::Hub;
                     ui.close();
                 }
-                if ui.button("Quit").clicked() {
+                if ui.button(tr("Quit")).clicked() {
                     self.quit_requested = true;
                     ui.close();
                 }
             });
 
-            ui.menu_button("Edit", |ui| {
+            ui.menu_button(tr("Edit"), |ui| {
                 if ui
-                    .add_enabled(self.undo_history.can_undo(), egui::Button::new("Undo"))
+                    .add_enabled(self.undo_history.can_undo(), egui::Button::new(tr("Undo")))
                     .clicked()
                 {
                     self.undo();
                     ui.close();
                 }
                 if ui
-                    .add_enabled(self.undo_history.can_redo(), egui::Button::new("Redo"))
+                    .add_enabled(self.undo_history.can_redo(), egui::Button::new(tr("Redo")))
                     .clicked()
                 {
                     self.redo();
@@ -1741,7 +2158,7 @@ impl EditorApp {
                 if ui
                     .add_enabled(
                         self.selected_id.is_some() || !self.selected_ids.is_empty(),
-                        egui::Button::new("Duplicate (Ctrl+D)"),
+                        egui::Button::new(tr("Duplicate (Ctrl+D)")),
                     )
                     .clicked()
                 {
@@ -1751,7 +2168,7 @@ impl EditorApp {
                 if ui
                     .add_enabled(
                         self.selected_id.is_some() || !self.selected_ids.is_empty(),
-                        egui::Button::new("Delete (Del)"),
+                        egui::Button::new(tr("Delete (Del)")),
                     )
                     .clicked()
                 {
@@ -1760,23 +2177,23 @@ impl EditorApp {
                 }
             });
 
-            ui.menu_button("Project", |ui| {
-                if ui.button("Project Settings...").clicked() {
+            ui.menu_button(tr("Project"), |ui| {
+                if ui.button(tr("Project Settings...")).clicked() {
                     self.show_project_settings = true;
                     ui.close();
                 }
-                if ui.button("Export Game...").clicked() {
+                if ui.button(tr("Export Game...")).clicked() {
                     self.show_export_modal = true;
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Open Project Folder").clicked() {
+                if ui.button(tr("Open Project Folder")).clicked() {
                     if let Some(ref root) = self.runtime.world.project_root {
                         open_in_file_manager(root);
                     }
                     ui.close();
                 }
-                if ui.button("Reload Project").clicked() {
+                if ui.button(tr("Reload Project")).clicked() {
                     if let Some(root) = self.runtime.world.project_root.clone() {
                         let _ = self.request_open_project(root);
                     }
@@ -1784,16 +2201,21 @@ impl EditorApp {
                 }
             });
 
-            ui.menu_button("Tools", |ui| {
-                if ui.button("Editor Settings...").clicked() {
+            ui.menu_button(tr("Tools"), |ui| {
+                if ui.button(tr("Editor Settings...")).clicked() {
                     self.show_editor_settings = true;
                     ui.close();
                 }
-                if ui.button("Sprite Editor").clicked() {
+                #[cfg(windows)]
+                if ui.button(tr("Check for updates now")).clicked() {
+                    updates::request_check(ui.ctx());
+                    ui.close();
+                }
+                if ui.button(tr("Sprite Editor")).clicked() {
                     self.sprite_editor.open = !self.sprite_editor.open;
                     ui.close();
                 }
-                if ui.button("SFX Studio").clicked() {
+                if ui.button(tr("SFX Studio")).clicked() {
                     self.sfx_editor.open = !self.sfx_editor.open;
                     ui.close();
                 }
@@ -1802,71 +2224,89 @@ impl EditorApp {
     }
 
     fn draw_play_controls(&mut self, ui: &mut egui::Ui, playing: bool) {
-        let (icon, label) = match (playing, self.play_paused) {
-            (false, _) => (Icon::Play, "Play"),
-            (true, true) => (Icon::Play, "Resume"),
-            (true, false) => (Icon::Pause, "Pause"),
-        };
-        let play = ui.add_sized(
-            [81.0, 28.0],
-            egui::Button::new((icon.atom(), heading(label, 14.0))).fill(PRIMARY),
-        );
-        if play.clicked() {
-            play.surrender_focus();
-            if playing {
-                self.play_paused = !self.play_paused;
-                self.accum_dt = 0.0;
-                if self.play_paused {
-                    self.runtime.audio.pause_music();
+        let p = theme::palette();
+        theme::show_floating_pill(ui, None, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (icon, label, btn_fill) = match (playing, self.play_paused) {
+                (false, _) => (Icon::Play, "Play", p.primary),
+                (true, true) => (Icon::Play, "Resume", p.primary),
+                (true, false) => (Icon::Pause, "Pause", p.success),
+            };
+            let play = theme::draw_primary_button(
+                ui,
+                Some(icon),
+                label,
+                Vec2::new(84.0, 26.0),
+                btn_fill,
+            );
+            if play.clicked() {
+                play.surrender_focus();
+                theme::trigger_sparkle_burst(ui.ctx(), play.rect.center(), 9);
+                if playing {
+                    self.play_paused = !self.play_paused;
+                    self.accum_dt = 0.0;
+                    if self.play_paused {
+                        self.runtime.audio.pause_music();
+                    } else {
+                        self.runtime.audio.resume_music();
+                    }
                 } else {
-                    self.runtime.audio.resume_music();
+                    if self.settings.auto_save_on_play && self.scene_dirty {
+                        self.save_current_scene();
+                    }
+                    self.runtime.start_play();
+                    self.play_state_changed();
                 }
-            } else {
-                if self.settings.auto_save_on_play && self.scene_dirty {
-                    self.save_current_scene();
-                }
-                self.runtime.start_play();
-                self.play_state_changed();
+                self.select_viewport(ViewportTab::Game);
             }
-            self.select_viewport(ViewportTab::Game);
-        }
 
-        if icon_button(ui, Icon::Stop, "Stop and return to Scene", playing, false).clicked() {
-            self.runtime.stop_play();
-            self.play_state_changed();
-        }
-        let step = icon_button(ui, Icon::Step, "Advance one frame and pause", true, false);
-        if step.clicked() {
-            step.surrender_focus();
-            if !playing {
-                self.runtime.start_play();
+            if icon_button(ui, Icon::Stop, "Stop and return to Scene", playing, false).clicked() {
+                self.runtime.stop_play();
                 self.play_state_changed();
             }
-            self.select_viewport(ViewportTab::Game);
-            self.play_paused = true;
-            self.accum_dt = 0.0;
-            self.runtime.step_one_frame(self.fixed_dt());
-            self.runtime.audio.pause_music();
-        }
+            let step = icon_button(ui, Icon::Step, "Advance one frame and pause", true, false);
+            if step.clicked() {
+                step.surrender_focus();
+                if !playing {
+                    self.runtime.start_play();
+                    self.play_state_changed();
+                }
+                self.select_viewport(ViewportTab::Game);
+                self.play_paused = true;
+                self.accum_dt = 0.0;
+                self.runtime.step_one_frame(self.fixed_dt());
+                self.runtime.audio.pause_music();
+            }
+        });
     }
 
-    fn draw_status(&self, ui: &mut egui::Ui) {
+    fn draw_status(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette();
+        let ai_status = self.ai_activity.current_project_status(
+            self.runtime.world.project_root.as_deref(),
+            &self.ipc_addr,
+        );
+        let mut open_ai_activity = false;
         egui::Panel::bottom("status")
             .exact_size(28.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(SHELL)
-                    .inner_margin(egui::Margin::symmetric(11, 4)),
+                    .fill(if p.is_glass() {
+                        theme::with_alpha(p.shell, 180)
+                    } else {
+                        p.shell
+                    })
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ui, |ui| {
                 egui::Sides::new().height(18.0).show(
                     ui,
                     |ui| {
                         let (mode, color) = match (self.runtime.world.playing, self.play_paused) {
-                            (false, _) => ("Editing", MUTED),
-                            (true, true) => ("Paused", ACCENT),
-                            (true, false) => ("Playing", Color32::from_rgb(113, 214, 164)),
+                            (false, _) => (tr("Editing"), p.muted),
+                            (true, true) => (tr("Paused"), p.accent),
+                            (true, false) => (tr("Playing"), p.success),
                         };
                         ui.label(RichText::new(mode).small().color(color));
                     },
@@ -1874,58 +2314,90 @@ impl EditorApp {
                         ui.label(
                             RichText::new(format!("{:.0} FPS", self.fps_smooth))
                                 .small()
-                                .color(MUTED),
+                                .color(p.muted),
                         );
                         ui.separator();
                         ui.label(
-                            RichText::new(format!("Tick {}", self.runtime.world.tick))
+                            RichText::new(format!("{} {}", tr("Tick"), self.runtime.world.tick))
                                 .small()
-                                .color(MUTED),
+                                .color(p.muted),
                         );
                         ui.separator();
                         if self.runtime.audio.is_available() {
-                            ui.label(
-                                RichText::new("Audio: OK")
-                                    .small()
-                                    .color(Color32::from_rgb(113, 214, 164)),
-                            );
+                            ui.label(RichText::new(tr("Audio: OK")).small().color(p.success));
                         } else {
                             let tip = self
                                 .runtime
                                 .audio
                                 .init_error()
-                                .unwrap_or("Audio output unavailable");
+                                .unwrap_or(tr("Audio output unavailable"));
                             ui.label(
-                                RichText::new("No Audio")
+                                RichText::new(tr("No Audio"))
                                     .small()
                                     .color(Color32::from_rgb(240, 150, 95)),
                             )
                             .on_hover_text(tip);
                         }
                         ui.separator();
-                        ui.label(RichText::new("MCP").small().color(MUTED))
-                            .on_hover_text(&self.ipc_addr);
+                        let label_color = if ai_status.has_error {
+                            p.danger
+                        } else if ai_status.busy {
+                            p.success
+                        } else if ai_status.active {
+                            p.accent
+                        } else {
+                            p.muted
+                        };
+                        if ai_status.busy {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(80));
+                        }
+                        let resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(&ai_status.text).small().color(label_color),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(&ai_status.tooltip)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            open_ai_activity = true;
+                        }
                     },
                 );
             });
+        if open_ai_activity {
+            self.bottom_tab = BottomTab::AiActivity;
+            self.dock_open = true;
+        }
     }
 
     fn draw_bottom_panel(&mut self, ui: &mut egui::Ui) {
+        let target_h = if self.dock_open { 158.0 } else { 48.0 };
+        let anim_h = theme::spring_scalar(
+            ui.ctx(),
+            egui::Id::unique("bottom_dock_anim_h"),
+            target_h,
+            360.0,
+            30.0,
+        )
+        .clamp(46.0, 420.0);
+        let settled_open = self.dock_open && (anim_h - 158.0).abs() < 1.5;
         let dock = egui::Panel::bottom(if self.dock_open {
             "bottom_panel"
         } else {
             "bottom_tabs"
         })
-        .show_separator_line(false)
-        .frame(editor_panel());
-        let dock = if self.dock_open {
+        .show_separator_line(false);
+        let dock = if settled_open {
             dock.resizable(true)
-                .default_size(152.0)
+                .default_size(156.0)
                 .size_range(118.0..=(ui.available_height() * 0.56).max(118.0))
         } else {
-            dock.exact_size(48.0)
+            dock.exact_size(anim_h)
         };
-        dock.show(ui, |ui| {
+        theme::show_dock_panel(dock, editor_panel(), ui, |ui| {
             let open = self.dock_open;
             let issues = self
                 .runtime
@@ -1935,9 +2407,23 @@ impl EditorApp {
                 .filter(|entry| entry.level != LogLevel::Info)
                 .count();
             let console = if !open && issues > 0 {
-                format!("Console ({issues})")
+                format!("{} ({issues})", tr("Console"))
             } else {
-                String::from("Console")
+                tr("Console").to_owned()
+            };
+            let ai_count = self
+                .ai_activity
+                .visible_count(self.runtime.world.project_root.as_deref());
+            let ai_busy = self
+                .ai_activity
+                .active_busy_tool(self.runtime.world.project_root.as_deref())
+                .is_some();
+            let ai_label = if ai_busy {
+                tr("AI Activity (Live)").to_owned()
+            } else if !open && ai_count > 0 {
+                format!("{} ({ai_count})", tr("AI Activity"))
+            } else {
+                tr("AI Activity").to_owned()
             };
             let (selected_tab, toggle) = egui::Sides::new().show(
                 ui,
@@ -1947,6 +2433,7 @@ impl EditorApp {
                         (BottomTab::Console, Icon::Console, console.as_str()),
                         (BottomTab::Assets, Icon::Folder, "Assets"),
                         (BottomTab::Profiler, Icon::Frame, "Profiler"),
+                        (BottomTab::AiActivity, Icon::Agent, ai_label.as_str()),
                     ] {
                         if editor_tab(ui, open && self.bottom_tab == tab, Some(icon), label)
                             .clicked()
@@ -1969,6 +2456,12 @@ impl EditorApp {
                     {
                         self.runtime.world.clear_logs();
                     }
+                    if open
+                        && self.bottom_tab == BottomTab::AiActivity
+                        && icon_button(ui, Icon::Trash, "Clear AI activity", true, false).clicked()
+                    {
+                        self.ai_activity.clear_entries();
+                    }
                     toggle
                 },
             );
@@ -1978,7 +2471,7 @@ impl EditorApp {
             } else if toggle {
                 self.dock_open = !self.dock_open;
             }
-            if !self.dock_open {
+            if !self.dock_open || anim_h < 76.0 {
                 return;
             }
             ui.separator();
@@ -1987,6 +2480,15 @@ impl EditorApp {
                 BottomTab::Console => self.draw_console(ui),
                 BottomTab::Assets => self.draw_assets_panel(ui),
                 BottomTab::Profiler => self.profiler.draw(ui, self.runtime.world.playing),
+                BottomTab::AiActivity => {
+                    if self.ai_activity.draw_ai_activity_panel(
+                        ui,
+                        self.runtime.world.project_root.as_deref(),
+                        &self.ipc_addr,
+                    ) {
+                        self.reload_active_scene_from_disk();
+                    }
+                }
             }
         });
     }
@@ -1996,6 +2498,7 @@ impl ApplicationHandler for EditorApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             self.init_gpu(event_loop);
+            self.render_frame();
         }
     }
 
@@ -2005,7 +2508,20 @@ impl ApplicationHandler for EditorApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        let consumed = if let Some(gpu) = self.gpu.as_mut() {
+        let route_key_to_game = matches!(&event, WindowEvent::KeyboardInput { .. })
+            && self.screen == AppScreen::Editor
+            && self.runtime.world.playing
+            && !self.play_paused
+            && self.viewport_tab == ViewportTab::Game
+            && !self.has_modal_open()
+            && !self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.egui_ctx.text_edit_focused());
+
+        let consumed = if route_key_to_game {
+            false
+        } else if let Some(gpu) = self.gpu.as_mut() {
             let resp = gpu.egui_winit.on_window_event(&gpu.window, &event);
             resp.consumed
         } else {
@@ -2023,9 +2539,10 @@ impl ApplicationHandler for EditorApp {
             ..
         } = &event
         {
-            let game_has_input = self.runtime.world.playing
-                && self.viewport_tab == ViewportTab::Game
-                && !consumed;
+            let game_has_input = route_key_to_game
+                || (self.runtime.world.playing
+                    && self.viewport_tab == ViewportTab::Game
+                    && !consumed);
             if game_has_input
                 && *state == ElementState::Pressed
                 && let Some(txt) = text

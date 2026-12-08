@@ -1,7 +1,9 @@
+//! Deferred mutation queues (`EntityMutation`, `UiMutation`) accumulated during Rhai callbacks and flushed post-update.
+
 use crate::snapshot::SceneSnapshot;
 use flopr_core::{
-    AssetPack, AudioCommand, EasingKind, EntityData, InputState, LogLevel, ScriptValue,
-    SpriteAnimClip, TweenProperty, WindowCommand,
+    AssetPack, AudioCommand, DialogueUiBinding, EasingKind, EntityData, InputState, LogLevel,
+    QuestDef, ScriptValue, SpriteAnimClip, TweenProperty, WindowCommand,
 };
 use rhai::Map;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,19 +19,117 @@ pub(crate) enum EntityMutation {
     SetRotZ(u64, f32),
     SetFrame(u64, u32),
     SetFlipX(u64, bool),
+    SetFlipY(u64, bool),
+    SetTexture(u64, Option<String>),
+    SetLayer(u64, i32),
+    SetUv(u64, [f32; 2], [f32; 2]),
+    PlayAnimClip(u64, String),
+    PlayAnimRange(u64, u32, u32, f32, bool),
+    StopAnim(u64),
+    PlayAnimPlayer(u64, String),
+    CrossfadeAnimPlayer(u64, String, f32),
+    StopAnimPlayer(u64),
+    SetAnimPlayerSpeed(u64, f32),
     SetParam(u64, String, ScriptValue),
     SetPersistent(u64, bool),
     SetShaderParams(u64, [f32; 4]),
     SetLight(u64, [f32; 3], f32, f32),
     SetLightEnabled(u64, bool),
+    SetLightCone(u64, f32, f32, f32),
     SetColliderLayer(u64, u32, u32),
     SetColliderTrigger(u64, bool),
+    SetPos3D(u64, [f32; 3]),
+    SetRot3D(u64, [f32; 3]),
+    SetScale3D(u64, [f32; 3]),
+    SetVel3D(u64, [f32; 3]),
+    ApplyImpulse3D(u64, [f32; 3]),
+    MoveCharacter3D(u64, [f32; 3], f32),
+    PlayAnim3D(u64, String, bool, f32),
+    CrossfadeAnim3D(u64, String, f32),
+    StopAnim3D(u64),
+    SetAnimSpeed3D(u64, f32),
+    PlayAnim3DLayer(u64, String, f32, bool, f32, Vec<String>),
+    SetAnim3DLayerWeight(u64, f32),
+    StopAnim3DLayer(u64),
+    SetBoneRotation3D(u64, String, [f32; 3]),
+    SetBoneTranslation3D(u64, String, [f32; 3]),
+    SetBoneOverride3D(u64, String, [f32; 3], bool, f32),
+    ClearBoneOverride3D(u64, String),
+    ClearBoneOverrides3D(u64),
+    SetMaterialColor3D(u64, [f32; 4]),
+    SetMaterialPbr3D(u64, f32, f32),
+    SetMaterialSurface3D(u64, f32, f32, f32, f32),
+    SetLight3DIntensity(u64, f32),
+}
+
+pub(crate) enum CinematicMutation {
+    SetCamera3DPos {
+        pos: [f32; 3],
+    },
+    SetCamera3DTarget {
+        target: [f32; 3],
+    },
+    SetCamera3DFov {
+        fov_deg: f32,
+    },
+    SetCamera3DPose {
+        pos: [f32; 3],
+        target: [f32; 3],
+        fov_deg: Option<f32>,
+    },
+    FadeScreen {
+        target_alpha: f32,
+        duration: f32,
+        color: [f32; 4],
+    },
+    WipeScreen {
+        target: f32,
+        duration: f32,
+        direction: u8,
+        color: [f32; 4],
+    },
+    Letterbox {
+        height: f32,
+        duration: f32,
+        color: [f32; 4],
+    },
+    CutsceneClear,
+    CutscenePush(flopr_core::CutsceneAction),
+    CutscenePlay {
+        skippable: bool,
+    },
+    CutsceneSkip,
+}
+
+pub(crate) enum GameplayMutation {
+    SetControllerEnabled(u64, bool),
+    SetControllerSpeed(u64, f32),
+    SetCameraOrbitYaw(u64, f32),
+    SetInteractableEnabled(u64, bool),
+    ResetInteractable(u64),
+    BindInteractPromptUi(Option<String>),
+    DialogueStart {
+        entity_id: u64,
+        start_node: Option<String>,
+    },
+    DialogueAdvance,
+    DialogueChoose(usize),
+    DialogueClose,
+    DialogueBindUi(DialogueUiBinding),
+    DialogueSetTypewriter(f32),
+    QuestRegister(QuestDef),
+    QuestStart(String),
+    QuestAdvance(String, String, i64),
+    QuestSetProgress(String, String, i64),
+    QuestComplete(String),
+    QuestFail(String),
 }
 
 pub(crate) enum UiMutation {
     SetText(String, String),
     SetProgress(String, f32, f32),
     SetVisible(String, bool),
+    SetGroupVisible(String, bool),
     SetVisibleChars(String, Option<u32>),
     SetAlpha(String, f32),
     SetColor(String, [f32; 4]),
@@ -40,6 +140,7 @@ pub(crate) enum UiMutation {
     SetTextById(u64, String),
     SetProgressById(u64, f32, f32),
     SetVisibleById(u64, bool),
+    SetGroupVisibleById(u64, bool),
     SetVisibleCharsById(u64, Option<u32>),
     SetAlphaById(u64, f32),
     SetColorById(u64, [f32; 4]),
@@ -126,6 +227,7 @@ pub(crate) struct SharedScriptFrame {
     pub anim_player_stop_request: bool,
     pub anim_player_speed_request: Option<f32>,
     pub is_grounded: bool,
+    pub is_grounded_3d: bool,
     pub pos_dirty: bool,
     pub rot_dirty: bool,
     pub scale_dirty: bool,
@@ -183,6 +285,12 @@ pub(crate) struct SharedScriptFrame {
     pub emitted_events: Vec<PendingScriptEvent>,
     pub pending_scene_load: Option<String>,
     pub pending_additive_scenes: Vec<String>,
+    pub pending_scene_unloads: Vec<String>,
+    pub pending_scene_transition: Option<(String, f32, [f32; 4])>,
+    pub is_transitioning: bool,
+    pub is_cutscene_active: bool,
+    pub cinematic_mutations: Vec<CinematicMutation>,
+    pub gameplay_mutations: Vec<GameplayMutation>,
     pub logs: Vec<(LogLevel, String)>,
     pub viewport_size: [u32; 2],
     pub fullscreen: bool,
@@ -254,6 +362,10 @@ pub(crate) struct ScriptFrameOutput {
     pub emitted_events: Vec<PendingScriptEvent>,
     pub pending_scene_load: Option<String>,
     pub pending_additive_scenes: Vec<String>,
+    pub pending_scene_unloads: Vec<String>,
+    pub pending_scene_transition: Option<(String, f32, [f32; 4])>,
+    pub cinematic_mutations: Vec<CinematicMutation>,
+    pub gameplay_mutations: Vec<GameplayMutation>,
     pub logs: Vec<(LogLevel, String)>,
 }
 
@@ -324,6 +436,10 @@ impl SharedScriptFrame {
             emitted_events: std::mem::take(&mut self.emitted_events),
             pending_scene_load: self.pending_scene_load.take(),
             pending_additive_scenes: std::mem::take(&mut self.pending_additive_scenes),
+            pending_scene_unloads: std::mem::take(&mut self.pending_scene_unloads),
+            pending_scene_transition: self.pending_scene_transition.take(),
+            cinematic_mutations: std::mem::take(&mut self.cinematic_mutations),
+            gameplay_mutations: std::mem::take(&mut self.gameplay_mutations),
             logs: std::mem::take(&mut self.logs),
         }
     }

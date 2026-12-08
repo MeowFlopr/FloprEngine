@@ -44,7 +44,7 @@
 ## 5. Testing, Release Build, and Skill Sync
 
 1. Note on Windows: `target\release\flopr_editor.exe` or `dist\Flopr\flopr_mcp.exe` may be locked while an editor/MCP session is running; close `Flopr.exe` (`flopr_editor.exe`) before building release binaries (`scripts/build_release.ps1` automatically moves locked `dist\Flopr\*.exe` aside to `*.old.*`).
-2. Do not add comments or emojis in Rust files (`crates/`).
+2. Keep Rust files (`crates/`) free of emojis and obvious "what" comments; add concise `//!`/`///` docs and `// INVARIANT:`/`// WHY:` comments for cross-crate contracts, coordinate/color spaces, and non-obvious math or ordering.
 3. Run:
    - `cargo test --workspace`
    - `.\scripts\build_release.ps1`

@@ -1,4 +1,5 @@
-use egui::{Atom, Button, Color32, Rect, Response, Shape, Stroke, StrokeKind, Ui, Vec2};
+use crate::theme::{self, lerp_color, spring_scalar, with_alpha};
+use egui::{Atom, Color32, CornerRadius, Rect, Response, Shape, Stroke, StrokeKind, Ui, Vec2};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Icon {
@@ -37,6 +38,8 @@ pub(crate) enum Icon {
     Search,
     Trash,
     More,
+    Agent,
+    Close,
 }
 
 impl Icon {
@@ -326,6 +329,18 @@ impl Icon {
                 path(&[(6., 4.5), (6., 2.7), (10., 2.7), (10., 4.5)]);
                 path(&[(4., 4.5), (4.8, 13.2), (11.2, 13.2), (12., 4.5)]);
             }
+            Self::Agent => {
+                path(&[(8., 1.8), (8., 4.2)]);
+                dot((8., 1.8), 0.9);
+                outline((2.5, 4.2), (13.5, 13.2), 2.2);
+                dot((5.8, 8.2), 1.0);
+                dot((10.2, 8.2), 1.0);
+                path(&[(5.5, 11.1), (10.5, 11.1)]);
+            }
+            Self::Close => {
+                path(&[(4., 4.), (12., 12.)]);
+                path(&[(12., 4.), (4., 12.)]);
+            }
         }
     }
 }
@@ -337,14 +352,102 @@ pub(crate) fn icon_button(
     enabled: bool,
     selected: bool,
 ) -> Response {
-    let response = ui.add_enabled(
-        enabled,
-        Button::selectable(selected, icon.atom()).min_size(Vec2::new(28.0, 27.0)),
-    );
+    let p = theme::palette();
+    let size = Vec2::new(28.0, 27.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hover_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("ib_hover"),
+        if enabled && (response.hovered() || response.has_focus()) {
+            1.0
+        } else {
+            0.0
+        },
+        420.0,
+        26.0,
+    )
+    .clamp(0.0, 1.0);
+    let sel_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("ib_sel"),
+        if selected { 1.0 } else { 0.0 },
+        380.0,
+        24.0,
+    )
+    .clamp(0.0, 1.0);
+    let press_t = spring_scalar(
+        ui.ctx(),
+        response.id.with("ib_press"),
+        if enabled && response.is_pointer_button_down_on() {
+            1.0
+        } else {
+            0.0
+        },
+        560.0,
+        28.0,
+    )
+    .clamp(0.0, 1.0);
+
+    let paint_rect = rect.shrink(press_t * 1.1);
+    if ui.is_rect_visible(paint_rect) {
+        let base_hover = if p.is_glass() { p.elevated } else { p.header };
+        let bg = lerp_color(
+            Color32::TRANSPARENT,
+            lerp_color(base_hover, p.selected, sel_t),
+            hover_t.max(sel_t),
+        );
+        let rim = if p.is_glass() {
+            p.glass_rim
+        } else {
+            with_alpha(p.border, 130)
+        };
+        let stroke_col = lerp_color(
+            Color32::TRANSPARENT,
+            lerp_color(rim, p.accent, sel_t * 0.85),
+            (hover_t * 0.7).max(sel_t),
+        );
+        let r = if p.is_glass() {
+            10
+        } else {
+            (9.0 - press_t * 2.0) as u8
+        };
+        if bg.a() > 2 {
+            ui.painter().rect(
+                paint_rect,
+                CornerRadius::same(r),
+                bg,
+                Stroke::new(1.0, stroke_col),
+                StrokeKind::Inside,
+            );
+        }
+        let fg = if !enabled {
+            p.muted.linear_multiply(0.45)
+        } else {
+            lerp_color(p.muted, p.text, hover_t.max(sel_t * 0.6))
+        };
+        let fg = if enabled && selected {
+            lerp_color(fg, p.accent, sel_t)
+        } else {
+            fg
+        };
+        let icon_rect = Rect::from_center_size(paint_rect.center(), Vec2::splat(16.0));
+        icon.paint(ui, icon_rect, fg);
+    }
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     describe_icon_button(response, label, selected)
 }
 
 pub(crate) fn describe_icon_button(response: Response, label: &str, selected: bool) -> Response {
+    let label = crate::locale::tr(label);
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label);
         info.selected = Some(selected);
@@ -354,14 +457,48 @@ pub(crate) fn describe_icon_button(response: Response, label: &str, selected: bo
 }
 
 pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
+    paint_flopr_logo_styled(
+        painter,
+        rect,
+        progress,
+        0.0,
+        1.0,
+        theme::palette().accent,
+    );
+}
+
+pub fn paint_flopr_logo_styled(
+    painter: &egui::Painter,
+    rect: Rect,
+    progress: f32,
+    spin_rad: f32,
+    bounce: f32,
+    accent: Color32,
+) {
+    paint_flopr_logo_styled_alpha(painter, rect, progress, spin_rad, bounce, accent, 1.0);
+}
+
+pub fn paint_flopr_logo_styled_alpha(
+    painter: &egui::Painter,
+    rect: Rect,
+    progress: f32,
+    spin_rad: f32,
+    bounce: f32,
+    accent: Color32,
+    alpha: f32,
+) {
+    let overall_alpha = alpha.clamp(0.0, 1.0);
+    if overall_alpha <= 0.01 {
+        return;
+    }
     let p = progress.clamp(0.0, 1.0);
     let ease = |start: f32, end: f32| -> f32 {
         let t = ((p - start) / (end - start).max(0.001)).clamp(0.0, 1.0);
         1.0 - (1.0 - t).powi(3)
     };
     let tint = |c: Color32, a: f32| -> Color32 {
-        let alpha = (c.a() as f32 * a.clamp(0.0, 1.0)).round() as u8;
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+        let byte_a = (c.a() as f32 * (a * overall_alpha).clamp(0.0, 1.0)).round() as u8;
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), byte_a)
     };
 
     let t_shell = ease(0.0, 0.35);
@@ -369,21 +506,34 @@ pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
     let t_cube = ease(0.28, 0.72);
     let t_front = ease(0.45, 0.95);
 
-    let base_scale = rect.width().min(rect.height()) * 0.44;
+    let base_scale = rect.width().min(rect.height()) * 0.44 * bounce.clamp(0.7, 1.35);
     let scale = base_scale * (0.86 + 0.14 * t_shell);
     let center = rect.center();
     let origin = center + Vec2::new(0.0, scale);
+    let (sin_a, cos_a) = spin_rad.sin_cos();
     let iso = |u: f32, v: f32, h: f32| -> egui::Pos2 {
         let c = 0.866_025_4 * scale;
         let s = 0.5 * scale;
-        egui::pos2(
-            origin.x + (u - v) * c,
-            origin.y - (u + v) * s - h * scale,
-        )
+        let px = origin.x + (u - v) * c;
+        let py = origin.y - (u + v) * s - h * scale;
+        if spin_rad.abs() < 0.0005 {
+            egui::pos2(px, py)
+        } else {
+            let dx = px - center.x;
+            let dy = py - center.y;
+            egui::pos2(center.x + dx * cos_a - dy * sin_a, center.y + dx * sin_a + dy * cos_a)
+        }
     };
     let poly = |pts: Vec<egui::Pos2>, fill: Color32, stroke: Stroke| {
         painter.add(Shape::convex_polygon(pts, fill, stroke));
     };
+
+    let shell_fill = lerp_color(Color32::from_rgb(16, 20, 26), accent, 0.08);
+    let wall_col = lerp_color(Color32::from_rgb(20, 32, 42), accent, 0.54);
+    let shelf_col = lerp_color(Color32::from_rgb(64, 156, 224), accent, 0.52);
+    let roof_col = lerp_color(accent, Color32::WHITE, 0.24);
+    let front_fill_col = lerp_color(Color32::WHITE, accent, 0.10);
+    let arm_fill_col = lerp_color(Color32::WHITE, accent, 0.26);
 
     if t_shell > 0.01 {
         let hex = vec![
@@ -396,10 +546,10 @@ pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
         ];
         poly(
             hex,
-            tint(Color32::from_rgb(17, 21, 40), t_shell),
+            tint(shell_fill, t_shell),
             Stroke::new(
                 (scale * 0.055).max(1.0),
-                tint(Color32::from_rgb(99, 102, 241), 0.78 * t_shell),
+                tint(accent, 0.82 * t_shell),
             ),
         );
     }
@@ -409,7 +559,7 @@ pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
         painter.circle_filled(
             glow_center,
             scale * 0.34 * t_cavity,
-            tint(Color32::from_rgba_unmultiplied(124, 58, 237, 80), t_cavity),
+            tint(with_alpha(accent, 78), t_cavity),
         );
         let shelf = vec![
             iso(0.84, 0.92, 0.56),
@@ -417,11 +567,7 @@ pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
             iso(0.34, 0.04, 0.56),
             iso(0.34, 0.92, 0.56),
         ];
-        poly(
-            shelf,
-            tint(Color32::from_rgb(79, 172, 245), t_cavity),
-            Stroke::NONE,
-        );
+        poly(shelf, tint(shelf_col, t_cavity), Stroke::NONE);
     }
 
     if t_cube > 0.01 {
@@ -431,11 +577,7 @@ pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
             iso(0.04, 0.04, 0.04),
             iso(0.04, 0.92, 0.04),
         ];
-        poly(
-            left_wall,
-            tint(Color32::from_rgb(64, 58, 198), t_cube),
-            Stroke::NONE,
-        );
+        poly(left_wall, tint(wall_col, t_cube), Stroke::NONE);
 
         let top_roof = vec![
             iso(0.96, 0.92, 0.96),
@@ -443,11 +585,7 @@ pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
             iso(0.04, 0.04, 0.96),
             iso(0.04, 0.92, 0.96),
         ];
-        poly(
-            top_roof,
-            tint(Color32::from_rgb(138, 178, 248), t_cube),
-            Stroke::NONE,
-        );
+        poly(top_roof, tint(roof_col, t_cube), Stroke::NONE);
     }
 
     if t_front > 0.01 {
@@ -471,11 +609,9 @@ pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
             iso(0.84, v, 0.56 + lift),
             iso(0.84, v, 0.34 + lift),
         ];
-        let front_fill = tint(Color32::from_rgb(232, 224, 255), t_front);
-        let arm_fill = tint(Color32::from_rgb(206, 192, 252), t_front);
-        poly(top_arm, arm_fill, Stroke::NONE);
-        poly(mid_arm, arm_fill, Stroke::NONE);
-        poly(stem, front_fill, Stroke::NONE);
+        poly(top_arm, tint(arm_fill_col, t_front), Stroke::NONE);
+        poly(mid_arm, tint(arm_fill_col, t_front), Stroke::NONE);
+        poly(stem, tint(front_fill_col, t_front), Stroke::NONE);
     }
 }
 

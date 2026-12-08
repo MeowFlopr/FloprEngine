@@ -1,3 +1,5 @@
+//! Audio playback worker (`rodio`) supporting spatial panning, ambient channels, music crossfade, and procedural `.sfx.ron`/`.music.ron` assets.
+
 use flopr_core::{AssetPack, AudioCommand};
 #[cfg(not(target_arch = "wasm32"))]
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source, source::ChannelVolume};
@@ -64,6 +66,9 @@ pub struct AudioEngine {
     music_track_volume: f32,
     ambient_track_volumes: HashMap<String, f32>,
     listener_pos: [f32; 2],
+    listener_pos_3d: [f32; 3],
+    listener_forward_3d: [f32; 3],
+    listener_up_3d: [f32; 3],
 }
 
 impl Default for AudioEngine {
@@ -116,6 +121,9 @@ impl AudioEngine {
                         music_track_volume: 1.0,
                         ambient_track_volumes: HashMap::new(),
                         listener_pos: [0.0, 0.0],
+                        listener_pos_3d: [0.0, 0.0, 0.0],
+                        listener_forward_3d: [0.0, 0.0, -1.0],
+                        listener_up_3d: [0.0, 1.0, 0.0],
                     },
                     Ok(Err(err)) => Self::unavailable(err),
                     Err(_) => Self::unavailable(String::from("Audio worker exited during init")),
@@ -141,6 +149,9 @@ impl AudioEngine {
             music_track_volume: 1.0,
             ambient_track_volumes: HashMap::new(),
             listener_pos: [0.0, 0.0],
+            listener_pos_3d: [0.0, 0.0, 0.0],
+            listener_forward_3d: [0.0, 0.0, -1.0],
+            listener_up_3d: [0.0, 1.0, 0.0],
         }
     }
 
@@ -160,6 +171,9 @@ impl AudioEngine {
             music_track_volume: 1.0,
             ambient_track_volumes: HashMap::new(),
             listener_pos: [0.0, 0.0],
+            listener_pos_3d: [0.0, 0.0, 0.0],
+            listener_forward_3d: [0.0, 0.0, -1.0],
+            listener_up_3d: [0.0, 1.0, 0.0],
         }
     }
 
@@ -357,6 +371,60 @@ impl AudioEngine {
                 AudioCommand::SetListenerPos(pos) => {
                     self.listener_pos = pos;
                 }
+                AudioCommand::PlaySfxSpatial3D {
+                    path,
+                    volume,
+                    pitch,
+                    pos,
+                    max_distance,
+                } => {
+                    let dx = pos[0] - self.listener_pos_3d[0];
+                    let dy = pos[1] - self.listener_pos_3d[1];
+                    let dz = pos[2] - self.listener_pos_3d[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let range = max_distance.max(0.5);
+                    let norm = (1.0 - dist / range).clamp(0.0, 1.0);
+                    let atten = norm * norm;
+                    let f = self.listener_forward_3d;
+                    let u = self.listener_up_3d;
+                    let rx = f[1] * u[2] - f[2] * u[1];
+                    let ry = f[2] * u[0] - f[0] * u[2];
+                    let rz = f[0] * u[1] - f[1] * u[0];
+                    let rlen = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-5);
+                    let right = [rx / rlen, ry / rlen, rz / rlen];
+                    let pan = if dist > 1e-4 {
+                        ((dx * right[0] + dy * right[1] + dz * right[2]) / dist).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if atten > 0.001
+                        && let Err(err) = self.play_sfx_panned(
+                            project_root,
+                            pack,
+                            &path,
+                            volume * atten,
+                            pitch,
+                            pan,
+                        )
+                    {
+                        errors.push(err);
+                    }
+                }
+                AudioCommand::SetListener3D { pos, forward, up } => {
+                    self.listener_pos_3d = pos;
+                    let fl = (forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]).sqrt();
+                    self.listener_forward_3d = if fl > 1e-5 {
+                        [forward[0] / fl, forward[1] / fl, forward[2] / fl]
+                    } else {
+                        [0.0, 0.0, -1.0]
+                    };
+                    let ul = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+                    self.listener_up_3d = if ul > 1e-5 {
+                        [up[0] / ul, up[1] / ul, up[2] / ul]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                }
             }
         }
         errors
@@ -364,6 +432,10 @@ impl AudioEngine {
 
     pub fn listener_pos(&self) -> [f32; 2] {
         self.listener_pos
+    }
+
+    pub fn listener_pos_3d(&self) -> [f32; 3] {
+        self.listener_pos_3d
     }
 
     fn effective_music_gain(&self) -> f32 {
@@ -1021,6 +1093,43 @@ mod tests {
             }],
         );
         assert_eq!(missing.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spatial_3d_audio_commands_update_listener_and_atten() {
+        let dir = std::env::temp_dir().join("flopr_audio_3d_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("beep.wav"), minimal_wav_bytes()).unwrap();
+
+        let mut engine = AudioEngine::new_silent();
+        let errors = engine.process_commands(
+            Some(&dir),
+            vec![
+                AudioCommand::SetListener3D {
+                    pos: [1.0, 2.0, 3.0],
+                    forward: [0.0, 0.0, -1.0],
+                    up: [0.0, 1.0, 0.0],
+                },
+                AudioCommand::PlaySfxSpatial3D {
+                    path: String::from("beep.wav"),
+                    volume: 0.9,
+                    pitch: 1.0,
+                    pos: [4.0, 2.0, 3.0],
+                    max_distance: 20.0,
+                },
+                AudioCommand::PlaySfxSpatial3D {
+                    path: String::from("missing_far.wav"),
+                    volume: 0.9,
+                    pitch: 1.0,
+                    pos: [100.0, 0.0, 0.0],
+                    max_distance: 10.0,
+                },
+            ],
+        );
+        assert!(errors.is_empty());
+        assert_eq!(engine.listener_pos_3d(), [1.0, 2.0, 3.0]);
         let _ = fs::remove_dir_all(&dir);
     }
 

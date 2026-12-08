@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 flate2.workspace = true
+flopr_physics3d = { path = "../flopr_physics3d" }
 glam.workspace = true
 hecs.workspace = true
 ron.workspace = true

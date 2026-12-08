@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::{ACCENT, BORDER, EditorApp, HEADER, MUTED, PRIMARY, SHELL, TEXT, ViewportTab};
 use egui::{
     Color32, RichText, TextFormat,
@@ -59,7 +60,7 @@ impl EditorApp {
     pub(crate) fn draw_script_editor(&mut self, ui: &mut egui::Ui) {
         if self.script_editor.tabs.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.weak("Open a .rhai script from Assets or Inspector to edit it here.");
+                ui.weak(tr("Open a .rhai script from Assets or Inspector to edit it here."));
             });
             return;
         }
@@ -112,7 +113,7 @@ impl EditorApp {
                                     egui::Button::new(RichText::new("x").small().color(MUTED))
                                         .frame_when_inactive(false),
                                 )
-                                .on_hover_text("Close tab")
+                                .on_hover_text(tr("Close tab"))
                                 .clicked()
                             {
                                 close_idx = Some(idx);
@@ -150,12 +151,12 @@ impl EditorApp {
         let mut save_requested = ctrl_s;
         ui.horizontal(|ui| {
             if ui
-                .add(egui::Button::new("Save & Reload (Ctrl+S)").fill(PRIMARY))
+                .add(egui::Button::new(tr("Save & Reload (Ctrl+S)")).fill(PRIMARY))
                 .clicked()
             {
                 save_requested = true;
             }
-            if ui.button("Find (Ctrl+F)").clicked() {
+            if ui.button(tr("Find (Ctrl+F)")).clicked() {
                 self.script_editor.find_open = !self.script_editor.find_open;
                 if self.script_editor.find_open {
                     self.script_editor.focus_find_input = true;
@@ -216,7 +217,7 @@ impl EditorApp {
             }
             let mut jump_to_match = false;
             ui.horizontal(|ui| {
-                ui.label("Find:");
+                ui.label(tr("Find:"));
                 let find_id = ui.make_persistent_id("script_find_input");
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.script_editor.find_query)
@@ -241,7 +242,7 @@ impl EditorApp {
                 }
                 if ui
                     .selectable_label(self.script_editor.find_case_sensitive, "Aa")
-                    .on_hover_text("Case sensitive")
+                    .on_hover_text(tr("Case sensitive"))
                     .clicked()
                 {
                     self.script_editor.find_case_sensitive =
@@ -249,7 +250,7 @@ impl EditorApp {
                     self.script_editor.find_match_idx = 0;
                 }
                 if ui
-                    .add_enabled(!matches.is_empty(), egui::Button::new("Prev"))
+                    .add_enabled(!matches.is_empty(), egui::Button::new(tr("Prev")))
                     .clicked()
                 {
                     self.script_editor.find_match_idx = if self.script_editor.find_match_idx == 0 {
@@ -260,7 +261,7 @@ impl EditorApp {
                     jump_to_match = true;
                 }
                 if ui
-                    .add_enabled(!matches.is_empty(), egui::Button::new("Next"))
+                    .add_enabled(!matches.is_empty(), egui::Button::new(tr("Next")))
                     .clicked()
                 {
                     self.script_editor.find_match_idx =
@@ -739,9 +740,34 @@ fn is_engine_builtin(w: &str) -> bool {
             | "has_timer"
             | "tween"
             | "tween_entity"
+            | "tween_ui"
+            | "tween_ui_by_id"
             | "cancel_tweens"
             | "cancel_tweens_on"
+            | "cancel_ui_tweens"
             | "ease"
+            | "move_and_slide"
+            | "move_and_slide_mask"
+            | "move_entity_and_slide"
+            | "move_entity_and_slide_mask"
+            | "spawn_particle_burst"
+            | "set_entity_flip_y"
+            | "set_entity_texture"
+            | "set_entity_layer"
+            | "set_entity_uv"
+            | "play_anim_on"
+            | "stop_anim_on"
+            | "play_anim_player_on"
+            | "crossfade_anim_player_on"
+            | "stop_anim_player_on"
+            | "set_anim_player_speed_on"
+            | "set_ui_group_visible"
+            | "set_ui_group_visible_by_id"
+            | "unload_scene"
+            | "transition_to_scene"
+            | "is_transitioning"
+            | "set_light_cone"
+            | "set_entity_light_cone"
             | "is_grounded"
             | "get_param"
             | "get_param_or"

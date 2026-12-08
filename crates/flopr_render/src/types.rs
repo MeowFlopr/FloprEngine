@@ -80,6 +80,7 @@ pub(crate) struct CameraUniform {
 pub enum EditorCameraOverride {
     Ortho2D { center: [f32; 2], zoom: f32 },
     Orbit3D { target: [f32; 3], yaw: f32, pitch: f32, distance: f32 },
+    Fly3D { position: [f32; 3], yaw: f32, pitch: f32 },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -99,6 +100,10 @@ impl RenderOptions {
     }
 }
 
+/// Converts an sRGB component `[0.0..1.0]` to linear space.
+///
+/// INVARIANT: Stored component/UI colors in `flopr_core` are sRGB; convert CPU vertex and clear
+/// colors once here before writing to `Rgba8UnormSrgb` targets (never on sRGB-sampled textures).
 pub(crate) fn srgb_to_linear(c: f32) -> f32 {
     let x = c.clamp(0.0, 1.0);
     if x <= 0.04045 {
@@ -117,6 +122,10 @@ pub(crate) fn srgb_rgba_to_linear(c: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Offscreen color target shared between `SceneRenderer` and the editor viewport.
+///
+/// INVARIANT: Render scene passes into `view` (`Rgba8UnormSrgb`), but register `unorm_view`
+/// (`Rgba8Unorm`) with `egui-wgpu` because `egui` applies its own gamma transform.
 pub struct OffscreenTarget {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,

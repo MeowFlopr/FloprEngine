@@ -1,4 +1,9 @@
+//! Rhai scripting host with per-tick immutable `SceneSnapshot` reads and deferred `SharedScriptFrame` mutations.
+
 mod api;
+mod api3d;
+mod api_cinematics;
+mod api_gameplay;
 mod convert;
 mod module_resolver;
 mod snapshot;
@@ -14,7 +19,7 @@ use flopr_core::{
 };
 use module_resolver::{ModuleSourceContext, ProjectModuleResolver};
 use rhai::{AST, Dynamic, Engine, Map, Scope};
-use snapshot::{SceneSnapshot, collect_snapshots};
+use snapshot::{SceneSnapshot, TileMapSnapshotCache, collect_snapshots};
 use state::{EntityMutation, PendingScriptEvent, SharedScriptFrame, UiMutation};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -40,6 +45,7 @@ pub struct ScriptHost {
     pending_script_events: Vec<PendingScriptEvent>,
     shared: Arc<Mutex<SharedScriptFrame>>,
     module_ctx: Arc<Mutex<ModuleSourceContext>>,
+    tilemap_cache: TileMapSnapshotCache,
 }
 
 impl Default for ScriptHost {
@@ -55,9 +61,13 @@ impl ScriptHost {
         let module_ctx = Arc::new(Mutex::new(ModuleSourceContext::default()));
         let mut engine = Engine::new();
         engine.set_max_operations(500_000);
+        engine.set_max_expr_depths(128, 64);
         engine.set_module_resolver(ProjectModuleResolver::new(Arc::clone(&module_ctx)));
 
         register_api(&mut engine, Arc::clone(&shared), Arc::clone(&entity_states));
+        api3d::register_api_3d(&mut engine, Arc::clone(&shared));
+        api_cinematics::register_api_cinematics(&mut engine, Arc::clone(&shared));
+        api_gameplay::register_api_gameplay(&mut engine, Arc::clone(&shared));
 
         Self {
             engine,
@@ -68,6 +78,7 @@ impl ScriptHost {
             pending_script_events: Vec::new(),
             shared,
             module_ctx,
+            tilemap_cache: HashMap::new(),
         }
     }
 
@@ -76,6 +87,7 @@ impl ScriptHost {
         self.started.clear();
         self.entity_states.lock().unwrap().clear();
         self.pending_script_events.clear();
+        self.tilemap_cache.clear();
     }
 
     pub fn retain_existing_entities(&mut self, world: &EngineWorld) {
@@ -91,6 +103,24 @@ impl ScriptHost {
         });
     }
 
+    pub fn retain_preserved_entities(&mut self, world: &EngineWorld) {
+        let keep = &world.last_preserved_entity_ids;
+        self.scopes.retain(|&(id, _), _| keep.contains(&id));
+        self.started.retain(|&(id, _)| keep.contains(&id));
+        self.entity_states
+            .lock()
+            .unwrap()
+            .retain(|&(id, _), _| keep.contains(&id));
+        self.pending_script_events.retain(|ev| match ev.target_id {
+            Some(id) => keep.contains(&id),
+            None => true,
+        });
+    }
+
+    /// Advances scripts and world simulation by `dt` seconds.
+    ///
+    /// INVARIANT: Executes strictly in order `run_update -> step_physics -> dispatch_physics_callbacks`;
+    /// scene loads/unloads/transitions execute last so script/physics state stays coherent per tick.
     pub fn step_world(&mut self, world: &mut EngineWorld, dt: f32) {
         self.run_update(world, dt);
         world.step_physics(dt);
@@ -99,7 +129,7 @@ impl ScriptHost {
         if let Some(next_scene) = world.pending_scene_load.take() {
             match world.load_scene(&next_scene) {
                 Ok(()) => {
-                    self.retain_existing_entities(world);
+                    self.retain_preserved_entities(world);
                     self.reload_if_changed(world);
                 }
                 Err(err) => {
@@ -128,6 +158,34 @@ impl ScriptHost {
             }
         }
 
+        let unloads = std::mem::take(&mut world.pending_scene_unloads);
+        for rel in unloads {
+            let count = world.unload_scene(&rel);
+            if count > 0 {
+                self.retain_existing_entities(world);
+            }
+        }
+
+        if let Some((target, duration, color)) = world.pending_scene_transition.take() {
+            world.start_scene_transition(target, duration, color);
+        }
+
+        if let Some(next_scene) = world.step_scene_transition(dt) {
+            match world.load_scene(&next_scene) {
+                Ok(()) => {
+                    self.retain_preserved_entities(world);
+                    self.reload_if_changed(world);
+                }
+                Err(err) => {
+                    world.log(
+                        LogLevel::Error,
+                        "runtime",
+                        format!("Failed to load transition scene {next_scene}: {err}"),
+                    );
+                }
+            }
+        }
+
         world.input.begin_frame();
     }
 
@@ -138,6 +196,7 @@ impl ScriptHost {
         self.entity_states.lock().unwrap().clear();
         self.pending_script_events.clear();
         self.module_ctx.lock().unwrap().clear_cache();
+        self.tilemap_cache.clear();
     }
 
     fn sync_module_context(&self, world: &EngineWorld) {
@@ -308,7 +367,7 @@ impl ScriptHost {
         events_this_tick.extend(std::mem::take(&mut self.pending_script_events));
 
         let script_slots = collect_active_script_slots(world);
-        let mut snapshot = collect_snapshots(world);
+        let mut snapshot = collect_snapshots(world, &mut self.tilemap_cache);
 
         for (id, slot, script_path, params) in script_slots {
             let Some(meta_info) = read_entity_frame_info(world, id) else {
@@ -395,7 +454,7 @@ impl ScriptHost {
             }
 
             if self.apply_frame_results(world, id, slot, &snapshot, true) {
-                snapshot = collect_snapshots(world);
+                snapshot = collect_snapshots(world, &mut self.tilemap_cache);
             }
         }
     }
@@ -507,6 +566,70 @@ impl ScriptHost {
             self.invoke_physics_cb(world, &mut cache, "on_trigger_exit", a, b, None, true);
             self.invoke_physics_cb(world, &mut cache, "on_trigger_exit", b, a, None, true);
         }
+
+        let cols_3d = world.collision_events_3d.clone();
+        let col_enters_3d = world.collision_enter_events_3d.clone();
+        let col_exits_3d = world.collision_exit_events_3d.clone();
+        let trigs_3d = world.trigger_events_3d.clone();
+        let trig_enters_3d = world.trigger_enter_events_3d.clone();
+        let trig_exits_3d = world.trigger_exit_events_3d.clone();
+
+        for ev in col_enters_3d {
+            self.invoke_physics_cb(
+                world,
+                &mut cache,
+                "on_collision_enter_3d",
+                ev.entity_a,
+                ev.entity_b,
+                Some(([ev.normal[0], ev.normal[1]], ev.depth)),
+                false,
+            );
+            self.invoke_physics_cb(
+                world,
+                &mut cache,
+                "on_collision_enter_3d",
+                ev.entity_b,
+                ev.entity_a,
+                Some(([-ev.normal[0], -ev.normal[1]], ev.depth)),
+                false,
+            );
+        }
+        for ev in cols_3d {
+            self.invoke_physics_cb(
+                world,
+                &mut cache,
+                "on_collision_3d",
+                ev.entity_a,
+                ev.entity_b,
+                Some(([ev.normal[0], ev.normal[1]], ev.depth)),
+                false,
+            );
+            self.invoke_physics_cb(
+                world,
+                &mut cache,
+                "on_collision_3d",
+                ev.entity_b,
+                ev.entity_a,
+                Some(([-ev.normal[0], -ev.normal[1]], ev.depth)),
+                false,
+            );
+        }
+        for (a, b) in col_exits_3d {
+            self.invoke_physics_cb(world, &mut cache, "on_collision_exit_3d", a, b, None, true);
+            self.invoke_physics_cb(world, &mut cache, "on_collision_exit_3d", b, a, None, true);
+        }
+        for ev in trig_enters_3d {
+            self.invoke_physics_cb(world, &mut cache, "on_trigger_enter_3d", ev.entity_a, ev.entity_b, None, false);
+            self.invoke_physics_cb(world, &mut cache, "on_trigger_enter_3d", ev.entity_b, ev.entity_a, None, false);
+        }
+        for ev in trigs_3d {
+            self.invoke_physics_cb(world, &mut cache, "on_trigger_3d", ev.entity_a, ev.entity_b, None, false);
+            self.invoke_physics_cb(world, &mut cache, "on_trigger_3d", ev.entity_b, ev.entity_a, None, false);
+        }
+        for (a, b) in trig_exits_3d {
+            self.invoke_physics_cb(world, &mut cache, "on_trigger_exit_3d", a, b, None, true);
+            self.invoke_physics_cb(world, &mut cache, "on_trigger_exit_3d", b, a, None, true);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -544,7 +667,7 @@ impl ScriptHost {
             }
 
             let snap = Arc::clone(
-                cache.get_or_insert_with(|| collect_snapshots(world)),
+                cache.get_or_insert_with(|| collect_snapshots(world, &mut self.tilemap_cache)),
             );
             let slot_key = (self_id, slot);
             let existing_state = self
@@ -707,6 +830,7 @@ impl ScriptHost {
         frame.anim_player_stop_request = false;
         frame.anim_player_speed_request = None;
         frame.is_grounded = info.is_grounded;
+        frame.is_grounded_3d = info.is_grounded_3d;
         frame.pos_dirty = false;
         frame.rot_dirty = false;
         frame.scale_dirty = false;
@@ -777,6 +901,12 @@ impl ScriptHost {
         frame.emitted_events.clear();
         frame.pending_scene_load = None;
         frame.pending_additive_scenes.clear();
+        frame.pending_scene_unloads.clear();
+        frame.pending_scene_transition = None;
+        frame.is_transitioning = world.scene_transition.is_some();
+        frame.is_cutscene_active = world.cutscene.is_active();
+        frame.cinematic_mutations.clear();
+        frame.gameplay_mutations.clear();
         frame.logs.clear();
     }
 
@@ -858,8 +988,22 @@ impl ScriptHost {
         world
             .pending_additive_scenes
             .extend(out.pending_additive_scenes);
+        world
+            .pending_scene_unloads
+            .extend(out.pending_scene_unloads);
+        if let Some(tr) = out.pending_scene_transition {
+            world.pending_scene_transition = Some(tr);
+        }
+        for cm in out.cinematic_mutations {
+            api_cinematics::apply_cinematic_mutation(world, cm);
+        }
+        let has_gameplay_mutations = !out.gameplay_mutations.is_empty();
+        for gm in out.gameplay_mutations {
+            api_gameplay::apply_gameplay_mutation(world, gm);
+        }
 
         let structural = (allow_despawn && out.despawn_self)
+            || has_gameplay_mutations
             || !out.entity_mutations.is_empty()
             || !out.parent_mutations.is_empty()
             || !out.tile_mutations.is_empty()
@@ -1059,6 +1203,39 @@ impl ScriptHost {
                 EntityMutation::SetFlipX(target_id, flip) => {
                     world.set_entity_flip_x(target_id, flip);
                 }
+                EntityMutation::SetFlipY(target_id, flip) => {
+                    world.set_entity_flip_y(target_id, flip);
+                }
+                EntityMutation::SetTexture(target_id, tex) => {
+                    world.set_entity_texture(target_id, tex);
+                }
+                EntityMutation::SetLayer(target_id, layer) => {
+                    world.set_entity_layer(target_id, layer);
+                }
+                EntityMutation::SetUv(target_id, uv_off, uv_scale) => {
+                    world.set_entity_uv(target_id, uv_off, uv_scale);
+                }
+                EntityMutation::PlayAnimClip(target_id, clip) => {
+                    world.play_entity_anim_clip(target_id, &clip);
+                }
+                EntityMutation::PlayAnimRange(target_id, start, end, fps, looping) => {
+                    world.play_entity_anim_range(target_id, start, end, fps, looping);
+                }
+                EntityMutation::StopAnim(target_id) => {
+                    world.stop_entity_anim(target_id);
+                }
+                EntityMutation::PlayAnimPlayer(target_id, clip) => {
+                    world.play_entity_anim_player(target_id, &clip);
+                }
+                EntityMutation::CrossfadeAnimPlayer(target_id, clip, dur) => {
+                    world.crossfade_entity_anim_player(target_id, &clip, dur);
+                }
+                EntityMutation::StopAnimPlayer(target_id) => {
+                    world.stop_entity_anim_player(target_id);
+                }
+                EntityMutation::SetAnimPlayerSpeed(target_id, speed) => {
+                    world.set_entity_anim_player_speed(target_id, speed);
+                }
                 EntityMutation::SetParam(target_id, key, val) => {
                     world.set_entity_param(target_id, key, val);
                 }
@@ -1074,11 +1251,17 @@ impl ScriptHost {
                 EntityMutation::SetLightEnabled(target_id, enabled) => {
                     world.set_entity_light_enabled(target_id, enabled);
                 }
+                EntityMutation::SetLightCone(target_id, dir, angle, soft) => {
+                    world.set_entity_light_cone(target_id, dir, angle, soft);
+                }
                 EntityMutation::SetColliderLayer(target_id, layer, mask) => {
                     world.set_entity_collider_layer(target_id, layer, mask);
                 }
                 EntityMutation::SetColliderTrigger(target_id, is_trigger) => {
                     world.set_entity_collider_trigger(target_id, is_trigger);
+                }
+                other => {
+                    api3d::apply_entity_mutation_3d(world, other);
                 }
             }
         }
@@ -1158,6 +1341,9 @@ impl ScriptHost {
                 UiMutation::SetVisible(name, vis) => {
                     world.set_ui_visible_by_name(&name, vis);
                 }
+                UiMutation::SetGroupVisible(name, vis) => {
+                    world.set_ui_group_visible_by_name(&name, vis);
+                }
                 UiMutation::SetVisibleChars(name, count) => {
                     world.set_ui_visible_chars_by_name(&name, count);
                 }
@@ -1178,6 +1364,9 @@ impl ScriptHost {
                 }
                 UiMutation::SetVisibleById(id, vis) => {
                     world.set_ui_visible_by_id(id, vis);
+                }
+                UiMutation::SetGroupVisibleById(id, vis) => {
+                    world.set_ui_group_visible_by_id(id, vis);
                 }
                 UiMutation::SetVisibleCharsById(id, count) => {
                     world.set_ui_visible_chars_by_id(id, count);
@@ -1264,6 +1453,7 @@ struct EntityFrameInfo {
     anim_clips: BTreeMap<String, flopr_core::SpriteAnimClip>,
     anim_clip: Option<String>,
     is_grounded: bool,
+    is_grounded_3d: bool,
 }
 
 fn read_entity_name_tag(world: &EngineWorld, id: u64) -> Option<(String, String)> {
@@ -1363,6 +1553,7 @@ fn read_entity_frame_info(world: &EngineWorld, id: u64) -> Option<EntityFrameInf
             })
             .unwrap_or((0, 0, 8.0, true, false, BTreeMap::new(), None));
     let is_grounded = world.is_entity_grounded(id);
+    let is_grounded_3d = world.is_entity_grounded_3d(id);
     let world_tr = world.world_transform(id);
     Some(EntityFrameInfo {
         id: meta.id,
@@ -1387,6 +1578,7 @@ fn read_entity_frame_info(world: &EngineWorld, id: u64) -> Option<EntityFrameInf
         anim_clips,
         anim_clip,
         is_grounded,
+        is_grounded_3d,
     })
 }
 
@@ -1403,8 +1595,8 @@ pub fn load_text_file(path: &Path) -> Result<String, std::io::Error> {
 mod tests {
     use super::*;
     use flopr_core::{
-        AudioCommand, Collider2D, EntityData, RigidBody2D, SpriteAnimClip, TileMap2D, UiAnchor,
-        UiElement, UiKind,
+        AudioCommand, Collider2D, EntityData, RigidBody2D, SceneData, SpriteAnimClip, TileMap2D,
+        UiAnchor, UiElement, UiKind,
     };
 
     #[test]
@@ -2765,6 +2957,8 @@ fn on_update(dt) {
                 nine_slice: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                gradient_bottom_color: None,
+                chamfer: 0.0,
             },
             ..Default::default()
         });
@@ -2793,6 +2987,392 @@ fn on_update(dt) {
         assert_eq!(p_ui.size, [210.0, 90.0]);
         assert!(matches!(p_ui.kind, UiKind::Panel { color, .. } if (color[0] - 0.9).abs() < 1e-4));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_entity_move_and_slide_ui_group_and_particle_burst_work() {
+        let dir = std::env::temp_dir().join("flopr_script_m1_dx_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(
+            dir.join("scripts/driver.rhai"),
+            r#"
+fn on_start() {
+    let puppet = find_id("Puppet");
+    set_entity_flip_y(puppet, true);
+    set_entity_texture(puppet, "assets/textures/alt.png");
+    set_entity_layer(puppet, 7);
+    set_entity_uv(puppet, 0.25, 0.5, 0.5, 0.5);
+    play_anim_on(puppet, "walk");
+
+    set_ui_group_visible("PanelRoot", false);
+    tween_ui("PanelRoot", "offset_x", 120.0, 0.2, "linear");
+
+    let burst = spawn_particle_burst(10.0, 20.0, 6, #{
+        color: [1.0, 0.2, 0.1, 1.0],
+        life_min: 0.08,
+        life_max: 0.08,
+        additive: false
+    });
+    set_global("burst_id", burst);
+
+    let res_wall = move_and_slide(40.0, 20.0);
+    set_global("wall_hit", res_wall["collided"]);
+    set_global("wall_hit_x", res_wall["hit_x"]);
+    set_global("wall_hit_name", res_wall["hit_name"]);
+    set_global("after_x", get_x());
+    set_global("after_y", get_y());
+}
+"#,
+        )
+        .unwrap();
+
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+
+        let mut mover = EntityData::new_empty(0, "Driver");
+        mover.transform.position = [0.0, 0.0, 0.0];
+        mover.collider2d = Some(flopr_core::Collider2D {
+            shape: flopr_core::ColliderShape2D::Box,
+            half_extents: [10.0, 10.0],
+            is_static: false,
+            ..Default::default()
+        });
+        mover.script = Some(Script {
+            path: String::from("scripts/driver.rhai"),
+            params: BTreeMap::new(),
+        });
+        world.spawn_from_data(mover);
+
+        let mut wall = EntityData::new_empty(0, "BrickWall");
+        wall.transform.position = [30.0, 0.0, 0.0];
+        wall.collider2d = Some(flopr_core::Collider2D {
+            shape: flopr_core::ColliderShape2D::Box,
+            half_extents: [10.0, 40.0],
+            is_static: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(wall);
+
+        let mut tm_ent = EntityData::new_empty(0, "WallMap");
+        let mut tm = flopr_core::TileMap2D {
+            tile_size: [16.0, 16.0],
+            solid: true,
+            ..Default::default()
+        };
+        tm.tiles.insert((0, 2), 1);
+        tm_ent.tilemap = Some(tm);
+        world.spawn_from_data(tm_ent);
+
+        let mut puppet = EntityData::new_empty(0, "Puppet");
+        puppet.sprite = Some(Sprite2D::default());
+        let mut clips = BTreeMap::new();
+        clips.insert(
+            String::from("walk"),
+            flopr_core::SpriteAnimClip {
+                start_frame: 2,
+                end_frame: 5,
+                fps: 10.0,
+                looping: true,
+            },
+        );
+        puppet.animation = Some(flopr_core::SpriteAnimation {
+            clips,
+            playing: false,
+            ..Default::default()
+        });
+        let puppet_id = world.spawn_from_data(puppet);
+
+        let mut ui_root = EntityData::new_empty(0, "PanelRoot");
+        ui_root.ui = Some(UiElement {
+            offset: [0.0, 0.0],
+            size: [120.0, 60.0],
+            visible: true,
+            ..Default::default()
+        });
+        let ui_root_id = world.spawn_from_data(ui_root);
+
+        let mut ui_child = EntityData::new_empty(0, "PanelChild");
+        ui_child.parent = Some(ui_root_id);
+        ui_child.ui = Some(UiElement::default());
+        let ui_child_id = world.spawn_from_data(ui_child);
+
+        let mut host = ScriptHost::new();
+        host.step_world(&mut world, 0.05);
+
+        assert_eq!(world.globals.get("wall_hit"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(world.globals.get("wall_hit_x"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(
+            world.globals.get("wall_hit_name"),
+            Some(&ScriptValue::String(String::from("BrickWall")))
+        );
+        let after_x = match world.globals.get("after_x") {
+            Some(ScriptValue::Float(v)) => *v,
+            _ => panic!("missing after_x"),
+        };
+        let after_y = match world.globals.get("after_y") {
+            Some(ScriptValue::Float(v)) => *v,
+            _ => panic!("missing after_y"),
+        };
+        assert!(after_x <= 10.05);
+        assert!(after_y > 15.0);
+
+        let p_data = world.get_entity_data(puppet_id).unwrap();
+        let p_sp = p_data.sprite.unwrap();
+        assert!(p_sp.flip_y);
+        assert_eq!(p_sp.texture.as_deref(), Some("assets/textures/alt.png"));
+        assert_eq!(p_sp.layer, 7);
+        assert_eq!(p_sp.uv_offset, [0.25, 0.5]);
+        assert_eq!(p_sp.uv_scale, [0.5, 0.5]);
+        let p_anim = p_data.animation.unwrap();
+        assert!(p_anim.playing);
+        assert_eq!(p_anim.current_clip.as_deref(), Some("walk"));
+
+        assert!(!world.get_entity_data(ui_root_id).unwrap().ui.unwrap().visible);
+        assert!(!world.get_entity_data(ui_child_id).unwrap().ui.unwrap().visible);
+
+        let burst_id = match world.globals.get("burst_id") {
+            Some(ScriptValue::Int(v)) => *v as u64,
+            _ => panic!("missing burst_id"),
+        };
+        assert!(world.get_entity_data(burst_id).is_some());
+
+        host.step_world(&mut world, 0.2);
+        assert!(
+            (world.get_entity_data(ui_root_id).unwrap().ui.unwrap().offset[0] - 120.0).abs() < 1e-2
+        );
+        assert!(world.get_entity_data(burst_id).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_a_c_unload_transition_and_light_cone_rhai() {
+        let dir = std::env::temp_dir().join("flopr_script_stage_ac_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scenes")).unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+
+        let overlay_scene = flopr_core::SceneData {
+            name: String::from("overlay"),
+            entities: vec![EntityData::new_empty(100, "OverlayPanel")],
+            ..Default::default()
+        };
+        let next_scene = flopr_core::SceneData {
+            name: String::from("next"),
+            entities: vec![EntityData::new_empty(200, "NextMarker")],
+            ..Default::default()
+        };
+        fs::write(
+            dir.join("scenes/overlay.ron"),
+            ron::ser::to_string_pretty(&overlay_scene, Default::default()).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("scenes/next.ron"),
+            ron::ser::to_string_pretty(&next_scene, Default::default()).unwrap(),
+        )
+        .unwrap();
+
+        let ctrl_script = r#"
+fn on_start() {
+    load_scene_additive("scenes/overlay.ron");
+    let lamp = find_id("SpotLamp");
+    if lamp >= 0 {
+        set_entity_light_cone(lamp, 90.0, 45.0, 0.15);
+    }
+    transition_to_scene("scenes/next.ron", 0.4);
+}
+fn on_update(dt) {
+    set_global("tr_active", is_transitioning());
+    if get_global_or("do_unload", false) {
+        set_global("do_unload", false);
+        unload_scene("scenes/overlay.ron");
+    }
+}
+"#;
+        fs::write(dir.join("scripts/ctrl.rhai"), ctrl_script).unwrap();
+
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+
+        let mut lamp = EntityData::new_empty(0, "SpotLamp");
+        lamp.light2d = Some(flopr_core::PointLight2D {
+            enabled: true,
+            ..Default::default()
+        });
+        let lamp_id = world.spawn_from_data(lamp);
+
+        let mut ctrl = EntityData::new_empty(0, "Ctrl");
+        ctrl.script = Some(Script {
+            path: String::from("scripts/ctrl.rhai"),
+            params: Default::default(),
+        });
+        world.spawn_from_data(ctrl);
+
+        let mut host = ScriptHost::new();
+        host.step_world(&mut world, 0.05);
+
+        assert!(world.find_id_by_name("OverlayPanel").is_some());
+        let l = world.get_entity_data(lamp_id).unwrap().light2d.unwrap();
+        assert!((l.cone_angle_deg - 45.0).abs() < 1e-3);
+        assert!((l.direction_deg - 90.0).abs() < 1e-3);
+        assert!((l.cone_softness - 0.15).abs() < 1e-3);
+        assert!(world.scene_transition.is_some());
+
+        world.globals.insert(String::from("do_unload"), ScriptValue::Bool(true));
+        host.step_world(&mut world, 0.05);
+
+        assert_eq!(world.globals.get("tr_active"), Some(&ScriptValue::Bool(true)));
+        assert!(world.find_id_by_name("OverlayPanel").is_none());
+
+        host.step_world(&mut world, 0.12);
+        assert!(world.find_id_by_name("NextMarker").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reloading_same_scene_resets_non_persistent_script_state_and_reruns_on_start() {
+        let dir = std::env::temp_dir().join("flopr_script_reload_reset_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::create_dir_all(dir.join("scenes")).unwrap();
+
+        fs::write(
+            dir.join("scripts/player.rhai"),
+            r#"
+fn on_start() {
+    set_state("won", false);
+    set_global("player_starts", get_global_or("player_starts", 0) + 1);
+}
+fn on_update(dt) {
+    if get_global_or("win_now", false) {
+        set_global("win_now", false);
+        set_state("won", true);
+    }
+    set_global("player_won", get_state_or("won", false));
+    if get_global_or("do_reload", false) {
+        set_global("do_reload", false);
+        load_scene("scenes/main.ron");
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("scripts/mgr.rhai"),
+            r#"
+fn on_start() {
+    set_state("runs", 42);
+    set_global("mgr_starts", get_global_or("mgr_starts", 0) + 1);
+}
+fn on_update(dt) {
+    set_global("mgr_runs", get_state_or("runs", 0));
+}
+"#,
+        )
+        .unwrap();
+
+        let mut player = EntityData::new_empty(17, "Player");
+        player.script = Some(Script {
+            path: String::from("scripts/player.rhai"),
+            params: Default::default(),
+        });
+        let scene = SceneData {
+            name: String::from("Main"),
+            entities: vec![player],
+            ..Default::default()
+        };
+        fs::write(
+            dir.join("scenes/main.ron"),
+            ron::ser::to_string_pretty(&scene, Default::default()).unwrap(),
+        )
+        .unwrap();
+
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+        world.load_scene("scenes/main.ron").unwrap();
+        let mut mgr = EntityData::new_empty(1, "Manager");
+        mgr.persistent = true;
+        mgr.script = Some(Script {
+            path: String::from("scripts/mgr.rhai"),
+            params: Default::default(),
+        });
+        world.spawn_from_data(mgr);
+
+        let mut host = ScriptHost::new();
+        host.step_world(&mut world, 0.016);
+        assert_eq!(world.globals.get("player_starts"), Some(&ScriptValue::Int(1)));
+        assert_eq!(world.globals.get("mgr_starts"), Some(&ScriptValue::Int(1)));
+
+        world.globals.insert(String::from("win_now"), ScriptValue::Bool(true));
+        host.step_world(&mut world, 0.016);
+        assert_eq!(world.globals.get("player_won"), Some(&ScriptValue::Bool(true)));
+
+        world.globals.insert(String::from("do_reload"), ScriptValue::Bool(true));
+        host.step_world(&mut world, 0.016);
+        host.step_world(&mut world, 0.016);
+
+        assert_eq!(world.globals.get("player_starts"), Some(&ScriptValue::Int(2)));
+        assert_eq!(world.globals.get("player_won"), Some(&ScriptValue::Bool(false)));
+        assert_eq!(world.globals.get("mgr_starts"), Some(&ScriptValue::Int(1)));
+        assert_eq!(world.globals.get("mgr_runs"), Some(&ScriptValue::Int(42)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn math_helpers_work_in_rhai() {
+        let dir = std::env::temp_dir().join("flopr_script_math_helpers_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(
+            dir.join("scripts/math.rhai"),
+            r#"
+fn on_start() {
+    set_global("cf", clamp(12.5, 0.0, 5.0));
+    set_global("ci", clamp(-3, 0, 10));
+    set_global("lr", lerp(10.0, 20.0, 0.25));
+    set_global("mt", move_toward(2.0, 10.0, 3.0));
+    set_global("ss", smoothstep(0.0, 10.0, 5.0));
+    set_global("at", atan2(1.0, 0.0));
+    set_global("sg", sign(-7.5));
+    set_global("sgi", sign(42));
+    set_global("al", angle_lerp_deg(350.0, 10.0, 0.5));
+}
+"#,
+        )
+        .unwrap();
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+        let mut ent = EntityData::new_empty(1, "MathProbe");
+        ent.script = Some(Script {
+            path: String::from("scripts/math.rhai"),
+            params: Default::default(),
+        });
+        world.spawn_from_data(ent);
+        let mut host = ScriptHost::new();
+        host.step_world(&mut world, 0.016);
+        assert_eq!(world.globals.get("cf"), Some(&ScriptValue::Float(5.0)));
+        assert_eq!(world.globals.get("ci"), Some(&ScriptValue::Int(0)));
+        assert_eq!(world.globals.get("lr"), Some(&ScriptValue::Float(12.5)));
+        assert_eq!(world.globals.get("mt"), Some(&ScriptValue::Float(5.0)));
+        assert_eq!(world.globals.get("ss"), Some(&ScriptValue::Float(0.5)));
+        let at = match world.globals.get("at") {
+            Some(ScriptValue::Float(v)) => *v,
+            other => panic!("unexpected atan2 result: {other:?}"),
+        };
+        assert!((at - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(world.globals.get("sg"), Some(&ScriptValue::Float(-1.0)));
+        assert_eq!(world.globals.get("sgi"), Some(&ScriptValue::Int(1)));
+        let al = match world.globals.get("al") {
+            Some(ScriptValue::Float(v)) => *v,
+            other => panic!("unexpected angle_lerp_deg result: {other:?}"),
+        };
+        assert!((al - 360.0).abs() < 1e-6);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,11 +1,19 @@
+//! Read-only per-tick world snapshot built before Rhai callbacks so script queries never alias ECS mutations.
+
 use flopr_core::{
-    Collider2D, ColliderShape2D, EngineWorld, EntityMeta, Script, ScriptValue, TileMap2D,
-    UiElement, Velocity, find_path_in_tilemap_world, intersect_ray_aabb_2d,
-    intersect_ray_circle_2d, intersect_ray_obb_2d, overlap_aabb_aabb_2d, overlap_circle_aabb_2d,
-    overlap_circle_circle_2d, overlap_circle_obb_2d, overlap_obb_aabb_2d, raycast_tilemap_dda,
+    Aabb3D, ActiveInteractableInfo, BodyState3D, BodyType3D, Collider2D, Collider3D,
+    ColliderShape2D, DialogueSnapshot, EngineWorld, EntityMeta, PlatformerController2D,
+    QuestTracker, RigidBody2D, RigidBody3D, Script, ScriptValue, ThirdPersonController3D,
+    TileMap2D, TopDownController2D, UiElement, Velocity, collide_aabb_aabb_2d,
+    collide_circle_aabb_2d, collide_circle_circle_2d, collide_circle_obb_2d, collide_obb_obb_2d,
+    find_path_in_tilemap_raw, intersect_ray_aabb_2d, intersect_ray_circle_2d, intersect_ray_obb_2d,
+    overlap_aabb_aabb_2d, overlap_circle_aabb_2d, overlap_circle_circle_2d, overlap_circle_obb_2d,
+    overlap_obb_aabb_2d, raycast_tilemap_dda,
 };
 use rhai::{Array, Dynamic, Map};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -18,6 +26,8 @@ pub(crate) struct EntitySnapshot {
     pub vel: [f32; 3],
     pub col: Option<([f32; 2], [f32; 2], bool, u32, Option<f32>, f32, f32, bool)>,
     pub params: BTreeMap<String, ScriptValue>,
+    pub anim3d_clip: String,
+    pub anim3d_playing: bool,
 }
 
 #[derive(Clone)]
@@ -32,6 +42,17 @@ pub(crate) struct TileMapSnapshot {
     pub tiles: Arc<BTreeMap<(i32, i32), u32>>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ControllerSnapshot {
+    pub enabled: bool,
+    pub grounded: bool,
+    pub facing_right: bool,
+    pub just_jumped: bool,
+    pub just_landed: bool,
+    pub dashing: bool,
+    pub camera_yaw_deg: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct SceneSnapshot {
     pub entities: Vec<EntitySnapshot>,
@@ -41,6 +62,17 @@ pub(crate) struct SceneSnapshot {
     pub ui_values: BTreeMap<String, ScriptValue>,
     pub ui_values_by_id: HashMap<u64, ScriptValue>,
     pub focused_ui: Option<String>,
+    pub bodies_3d: Vec<BodyState3D>,
+    pub controllers: HashMap<u64, ControllerSnapshot>,
+    pub active_interactable: Option<ActiveInteractableInfo>,
+    pub dialogue: DialogueSnapshot,
+    pub quests: QuestTracker,
+    pub cam3d_eye: [f32; 3],
+    pub cam3d_target: [f32; 3],
+    pub cam3d_up: [f32; 3],
+    pub cam3d_fov_deg: f32,
+    pub cam3d_near: f32,
+    pub cam3d_far: f32,
 }
 
 impl SceneSnapshot {
@@ -55,12 +87,28 @@ impl SceneSnapshot {
     }
 }
 
-pub(crate) fn collect_snapshots(world: &EngineWorld) -> Arc<SceneSnapshot> {
+pub(crate) type TileMapSnapshotCache = HashMap<u64, (u64, Arc<BTreeMap<(i32, i32), u32>>)>;
+
+fn hash_tilemap_tiles(tiles: &BTreeMap<(i32, i32), u32>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    tiles.len().hash(&mut hasher);
+    for (coord, tid) in tiles {
+        coord.hash(&mut hasher);
+        tid.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+pub(crate) fn collect_snapshots(
+    world: &EngineWorld,
+    tm_cache: &mut TileMapSnapshotCache,
+) -> Arc<SceneSnapshot> {
     let mut entities = Vec::new();
     let mut tilemaps = Vec::new();
+    let mut seen_tilemaps = BTreeSet::new();
     let mut ui_values = BTreeMap::new();
     let mut ui_values_by_id = HashMap::new();
-    for (meta, vel, col, tm, ui, sc) in world
+    for (meta, vel, col, tm, ui, sc, a3d) in world
         .ecs
         .query::<(
             &EntityMeta,
@@ -69,6 +117,7 @@ pub(crate) fn collect_snapshots(world: &EngineWorld) -> Arc<SceneSnapshot> {
             Option<&TileMap2D>,
             Option<&UiElement>,
             Option<&Script>,
+            Option<&flopr_core::Animator3D>,
         )>()
         .iter()
     {
@@ -107,6 +156,16 @@ pub(crate) fn collect_snapshots(world: &EngineWorld) -> Arc<SceneSnapshot> {
         });
         if let Some(tilemap) = tm {
             if active {
+                seen_tilemaps.insert(meta.id);
+                let hash = hash_tilemap_tiles(&tilemap.tiles);
+                let tiles_arc = match tm_cache.get(&meta.id) {
+                    Some((prev_hash, cached)) if *prev_hash == hash => Arc::clone(cached),
+                    _ => {
+                        let fresh = Arc::new(tilemap.tiles.clone());
+                        tm_cache.insert(meta.id, (hash, Arc::clone(&fresh)));
+                        fresh
+                    }
+                };
                 tilemaps.push(TileMapSnapshot {
                     id: meta.id,
                     name: meta.name.clone(),
@@ -118,7 +177,7 @@ pub(crate) fn collect_snapshots(world: &EngineWorld) -> Arc<SceneSnapshot> {
                     ],
                     solid: tilemap.solid,
                     solid_tiles: tilemap.solid_tiles.clone(),
-                    tiles: Arc::new(tilemap.tiles.clone()),
+                    tiles: tiles_arc,
                 });
             }
         }
@@ -129,6 +188,9 @@ pub(crate) fn collect_snapshots(world: &EngineWorld) -> Arc<SceneSnapshot> {
             ui_values_by_id.insert(meta.id, val);
         }
         let params = sc.map(|s| s.params.clone()).unwrap_or_default();
+        let (anim3d_clip, anim3d_playing) = a3d
+            .map(|a| (a.current_clip.clone(), a.playing))
+            .unwrap_or_default();
         entities.push(EntitySnapshot {
             id: meta.id,
             name: meta.name.clone(),
@@ -138,9 +200,56 @@ pub(crate) fn collect_snapshots(world: &EngineWorld) -> Arc<SceneSnapshot> {
             vel: vel.map(|v| v.linear).unwrap_or([0.0, 0.0, 0.0]),
             col: c,
             params,
+            anim3d_clip,
+            anim3d_playing,
         });
     }
     entities.sort_by_key(|s| s.id);
+    let mut bodies_3d = Vec::new();
+    for (meta, col3, rb3, vel) in world
+        .ecs
+        .query::<(&EntityMeta, &Collider3D, Option<&RigidBody3D>, Option<&Velocity>)>()
+        .iter()
+    {
+        if !world.is_entity_active_in_hierarchy(meta.id) {
+            continue;
+        }
+        let wt = world.world_transform(meta.id);
+        let rot = glam::Quat::from_euler(
+            glam::EulerRot::XYZ,
+            wt.rotation_deg[0].to_radians(),
+            wt.rotation_deg[1].to_radians(),
+            wt.rotation_deg[2].to_radians(),
+        );
+        let pos = glam::Vec3::from_array(wt.position);
+        let scale = glam::Vec3::from_array(wt.scale);
+        let is_dynamic =
+            !col3.is_static && rb3.is_none_or(|rb| rb.body_type == BodyType3D::Dynamic);
+        let is_kinematic = rb3.is_some_and(|rb| rb.body_type == BodyType3D::Kinematic);
+        let rb = rb3.copied().unwrap_or_default();
+        let v = vel.map(|v| glam::Vec3::from_array(v.linear)).unwrap_or(glam::Vec3::ZERO);
+        let mut body = BodyState3D {
+            id: meta.id,
+            pos,
+            rot,
+            scale,
+            vel: v,
+            ang_vel: glam::Vec3::ZERO,
+            collider: *col3,
+            inv_mass: if is_dynamic { 1.0 / rb.mass.max(0.01) } else { 0.0 },
+            gravity_scale: rb.gravity_scale,
+            damping: rb.linear_damping,
+            max_speed: rb.max_speed,
+            lock_rotation: rb.lock_rotation,
+            is_dynamic,
+            is_kinematic,
+            is_grounded: rb.is_grounded,
+            trimesh_idx: None,
+            aabb: Aabb3D::from_center_half(pos, glam::Vec3::splat(0.5)),
+        };
+        body.recompute_aabb(None);
+        bodies_3d.push(body);
+    }
     let mut id_index = HashMap::with_capacity(entities.len());
     let mut name_index = HashMap::with_capacity(entities.len());
     for (idx, ent) in entities.iter().enumerate() {
@@ -148,7 +257,95 @@ pub(crate) fn collect_snapshots(world: &EngineWorld) -> Arc<SceneSnapshot> {
         name_index.entry(ent.name.clone()).or_insert(idx);
     }
     tilemaps.sort_by_key(|t| t.id);
+    tm_cache.retain(|id, _| seen_tilemaps.contains(id));
     let focused_ui = world.focused_ui_name();
+    let (cam3d_eye, cam3d_target, cam3d_up, cam3d_fov_deg, cam3d_near, cam3d_far) =
+        if let Some((tr, cam)) = world.active_camera()
+            && let flopr_core::CameraMode::Perspective3D { fov_deg, target } = cam.mode
+        {
+            let e = tr.position;
+            let t = if cam.use_transform_rotation {
+                let fwd = flopr_core::transform_forward(&tr);
+                [e[0] + fwd[0], e[1] + fwd[1], e[2] + fwd[2]]
+            } else {
+                target
+            };
+            let u = if cam.use_transform_rotation {
+                flopr_core::transform_up(&tr)
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            (e, t, u, fov_deg, cam.near, cam.far)
+        } else {
+            (
+                [6.0, 5.0, 8.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                55.0,
+                0.1,
+                500.0,
+            )
+        };
+    let mut controllers = HashMap::new();
+    for (meta, p2, td2, tp3, rb2) in world
+        .ecs
+        .query::<(
+            &EntityMeta,
+            Option<&PlatformerController2D>,
+            Option<&TopDownController2D>,
+            Option<&ThirdPersonController3D>,
+            Option<&RigidBody2D>,
+        )>()
+        .iter()
+    {
+        if let Some(c) = p2 {
+            controllers.insert(
+                meta.id,
+                ControllerSnapshot {
+                    enabled: c.enabled,
+                    grounded: rb2.is_some_and(|r| r.is_grounded),
+                    facing_right: c.facing_right,
+                    just_jumped: c.just_jumped,
+                    just_landed: c.just_landed,
+                    dashing: false,
+                    camera_yaw_deg: 0.0,
+                },
+            );
+        } else if let Some(c) = td2 {
+            controllers.insert(
+                meta.id,
+                ControllerSnapshot {
+                    enabled: c.enabled,
+                    grounded: true,
+                    facing_right: c.facing_dir[0] >= 0.0,
+                    just_jumped: false,
+                    just_landed: false,
+                    dashing: c.dash_timer > 0.0,
+                    camera_yaw_deg: 0.0,
+                },
+            );
+        } else if let Some(c) = tp3 {
+            controllers.insert(
+                meta.id,
+                ControllerSnapshot {
+                    enabled: c.enabled,
+                    grounded: c.is_grounded,
+                    facing_right: true,
+                    just_jumped: c.just_jumped,
+                    just_landed: c.just_landed,
+                    dashing: false,
+                    camera_yaw_deg: if c.cam_yaw_initialized {
+                        c.current_cam_yaw_deg
+                    } else {
+                        c.camera_yaw_deg
+                    },
+                },
+            );
+        }
+    }
+    let active_interactable = world.active_interactable.clone();
+    let dialogue = world.dialogue_snapshot();
+    let quests = world.quests.clone();
     Arc::new(SceneSnapshot {
         entities,
         id_index,
@@ -157,6 +354,17 @@ pub(crate) fn collect_snapshots(world: &EngineWorld) -> Arc<SceneSnapshot> {
         ui_values,
         ui_values_by_id,
         focused_ui,
+        bodies_3d,
+        controllers,
+        active_interactable,
+        dialogue,
+        quests,
+        cam3d_eye,
+        cam3d_target,
+        cam3d_up,
+        cam3d_fov_deg,
+        cam3d_near,
+        cam3d_far,
     })
 }
 
@@ -403,16 +611,12 @@ fn find_path_in_tm_snap(
     gy: f64,
     allow_diagonal: bool,
 ) -> Array {
-    let tm = TileMap2D {
-        tile_size: tm_snap.tile_size,
-        solid: tm_snap.solid,
-        solid_tiles: tm_snap.solid_tiles.clone(),
-        tiles: (*tm_snap.tiles).clone(),
-        ..Default::default()
-    };
-    let pts = find_path_in_tilemap_world(
+    let pts = find_path_in_tilemap_raw(
         tm_snap.origin,
-        &tm,
+        tm_snap.tile_size,
+        tm_snap.solid,
+        &tm_snap.solid_tiles,
+        &tm_snap.tiles,
         [sx as f32, sy as f32],
         [gx as f32, gy as f32],
         allow_diagonal,
@@ -424,5 +628,242 @@ fn find_path_in_tm_snap(
         m.insert("y".into(), Dynamic::from(p[1] as f64));
         out.push(Dynamic::from_map(m));
     }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn depenetrate_mover_step(
+    snap: &SceneSnapshot,
+    entity_id: u64,
+    px: &mut f32,
+    py: &mut f32,
+    offset: [f32; 2],
+    ext: [f32; 2],
+    circle_r: Option<f32>,
+    cos: f32,
+    sin: f32,
+    is_rotated: bool,
+    mask: u32,
+) -> Option<([f32; 2], u64, String)> {
+    let mut last_hit: Option<([f32; 2], u64, String)> = None;
+    let aabb_he = if let Some(r) = circle_r {
+        [r, r]
+    } else if is_rotated {
+        [
+            ext[0] * cos.abs() + ext[1] * sin.abs(),
+            ext[0] * sin.abs() + ext[1] * cos.abs(),
+        ]
+    } else {
+        ext
+    };
+
+    for _ in 0..4 {
+        let mut moved = false;
+
+        for ent in &snap.entities {
+            if !ent.active || ent.id == entity_id {
+                continue;
+            }
+            let Some((e_off, e_ext, is_trigger, layer, e_circle_r, e_cos, e_sin, e_rot)) = ent.col
+            else {
+                continue;
+            };
+            if is_trigger || (layer & mask) == 0 {
+                continue;
+            }
+            let ca = [*px + offset[0], *py + offset[1]];
+            let cb = [ent.pos[0] + e_off[0], ent.pos[1] + e_off[1]];
+            let hit = match (circle_r, e_circle_r) {
+                (Some(ra), Some(rb)) => collide_circle_circle_2d(ca, ra, cb, rb),
+                (Some(ra), None) => {
+                    if e_rot {
+                        collide_circle_obb_2d(ca, ra, cb, e_ext, e_cos, e_sin)
+                    } else {
+                        collide_circle_aabb_2d(ca, ra, cb, e_ext)
+                    }
+                }
+                (None, Some(rb)) => {
+                    let h = if is_rotated {
+                        collide_circle_obb_2d(cb, rb, ca, ext, cos, sin)
+                    } else {
+                        collide_circle_aabb_2d(cb, rb, ca, ext)
+                    };
+                    h.map(|(n, d)| ([-n[0], -n[1]], d))
+                }
+                (None, None) => {
+                    if !is_rotated && !e_rot {
+                        collide_aabb_aabb_2d(ca, ext, cb, e_ext)
+                    } else {
+                        collide_obb_obb_2d(ca, ext, cos, sin, cb, e_ext, e_cos, e_sin)
+                    }
+                }
+            };
+            if let Some((normal, depth)) = hit
+                && depth > 1e-4
+            {
+                *px += normal[0] * depth;
+                *py += normal[1] * depth;
+                last_hit = Some((normal, ent.id, ent.name.clone()));
+                moved = true;
+            }
+        }
+
+        for tm in &snap.tilemaps {
+            if !tm.solid || tm.id == entity_id || tm.tiles.is_empty() {
+                continue;
+            }
+            let tw = tm.tile_size[0];
+            let th = tm.tile_size[1];
+            if tw <= 0.01 || th <= 0.01 {
+                continue;
+            }
+            let hw = tw * 0.5;
+            let hh = th * 0.5;
+            let is_solid_cell = |col: i32, row: i32| -> bool {
+                tm.tiles
+                    .get(&(col, row))
+                    .is_some_and(|&tid| tm.solid && (tm.solid_tiles.is_empty() || tm.solid_tiles.contains(&tid)))
+            };
+            let ca = [*px + offset[0], *py + offset[1]];
+            let min_col = ((ca[0] - aabb_he[0] - tm.origin[0]) / tw).floor() as i32 - 1;
+            let max_col = ((ca[0] + aabb_he[0] - tm.origin[0]) / tw).floor() as i32 + 1;
+            let min_row = ((ca[1] - aabb_he[1] - tm.origin[1]) / th).floor() as i32 - 1;
+            let max_row = ((ca[1] + aabb_he[1] - tm.origin[1]) / th).floor() as i32 + 1;
+
+            let mut candidates: Vec<(f32, i32, i32, [f32; 2])> = Vec::new();
+            for col in min_col..=max_col {
+                for row in min_row..=max_row {
+                    if !is_solid_cell(col, row) {
+                        continue;
+                    }
+                    let tx = tm.origin[0] + (col as f32 + 0.5) * tw;
+                    let ty = tm.origin[1] + (row as f32 + 0.5) * th;
+                    let dx = ca[0] - tx;
+                    let dy = ca[1] - ty;
+                    if dx.abs() < aabb_he[0] + hw && dy.abs() < aabb_he[1] + hh {
+                        candidates.push((dx * dx + dy * dy, col, row, [tx, ty]));
+                    }
+                }
+            }
+            candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            for (_, col, row, [tx, ty]) in candidates {
+                let cb = [*px + offset[0], *py + offset[1]];
+                let hit = if let Some(r) = circle_r {
+                    collide_circle_aabb_2d(cb, r, [tx, ty], [hw, hh])
+                } else if is_rotated {
+                    collide_obb_obb_2d(cb, ext, cos, sin, [tx, ty], [hw, hh], 1.0, 0.0)
+                } else {
+                    collide_aabb_aabb_2d(cb, ext, [tx, ty], [hw, hh])
+                };
+                let Some((normal, depth)) = hit else {
+                    continue;
+                };
+                if depth <= 1e-4 {
+                    continue;
+                }
+                if normal[0].abs() > 0.9
+                    && ((normal[0] > 0.0 && is_solid_cell(col + 1, row))
+                        || (normal[0] < 0.0 && is_solid_cell(col - 1, row)))
+                {
+                    continue;
+                }
+                if normal[1].abs() > 0.9
+                    && ((normal[1] > 0.0 && is_solid_cell(col, row + 1))
+                        || (normal[1] < 0.0 && is_solid_cell(col, row - 1)))
+                {
+                    continue;
+                }
+                *px += normal[0] * depth;
+                *py += normal[1] * depth;
+                last_hit = Some((normal, tm.id, tm.name.clone()));
+                moved = true;
+            }
+        }
+
+        if !moved {
+            break;
+        }
+    }
+    last_hit
+}
+
+pub(crate) fn script_move_and_slide(
+    snap: &SceneSnapshot,
+    entity_id: u64,
+    start_x: f32,
+    start_y: f32,
+    dx: f32,
+    dy: f32,
+    mask: u32,
+) -> Map {
+    let mut px = start_x;
+    let mut py = start_y;
+    let mut hit_x = false;
+    let mut hit_y = false;
+    let mut last_normal = [0.0f32, 0.0f32];
+    let mut last_hit_id: i64 = -1;
+    let mut last_hit_name = String::new();
+
+    if let Some(mover) = snap.get_by_id(entity_id)
+        && let Some((offset, ext, _, _, circle_r, cos, sin, is_rotated)) = mover.col
+    {
+        let min_ext = circle_r.unwrap_or(ext[0].min(ext[1])).max(1.0);
+        let disp = dx.hypot(dy);
+        let steps = ((disp / (min_ext * 0.45)).ceil() as u32).clamp(1, 16);
+        let step_dx = dx / steps as f32;
+        let step_dy = dy / steps as f32;
+        for _ in 0..steps {
+            if step_dx.abs() > 1e-6 {
+                px += step_dx;
+                if let Some((n, hid, hname)) = depenetrate_mover_step(
+                    snap, entity_id, &mut px, &mut py, offset, ext, circle_r, cos, sin, is_rotated, mask,
+                ) {
+                    hit_x = true;
+                    last_normal = n;
+                    last_hit_id = hid as i64;
+                    last_hit_name = hname;
+                }
+            }
+            if step_dy.abs() > 1e-6 {
+                py += step_dy;
+                if let Some((n, hid, hname)) = depenetrate_mover_step(
+                    snap, entity_id, &mut px, &mut py, offset, ext, circle_r, cos, sin, is_rotated, mask,
+                ) {
+                    hit_y = true;
+                    last_normal = n;
+                    last_hit_id = hid as i64;
+                    last_hit_name = hname;
+                }
+            }
+            if step_dx.abs() <= 1e-6 && step_dy.abs() <= 1e-6 {
+                if let Some((n, hid, hname)) = depenetrate_mover_step(
+                    snap, entity_id, &mut px, &mut py, offset, ext, circle_r, cos, sin, is_rotated, mask,
+                ) {
+                    hit_x = true;
+                    hit_y = true;
+                    last_normal = n;
+                    last_hit_id = hid as i64;
+                    last_hit_name = hname;
+                }
+            }
+        }
+    } else {
+        px += dx;
+        py += dy;
+    }
+
+    let mut out = Map::new();
+    out.insert("x".into(), Dynamic::from(px as f64));
+    out.insert("y".into(), Dynamic::from(py as f64));
+    out.insert("dx".into(), Dynamic::from((px - start_x) as f64));
+    out.insert("dy".into(), Dynamic::from((py - start_y) as f64));
+    out.insert("collided".into(), Dynamic::from(hit_x || hit_y));
+    out.insert("hit_x".into(), Dynamic::from(hit_x));
+    out.insert("hit_y".into(), Dynamic::from(hit_y));
+    out.insert("nx".into(), Dynamic::from(last_normal[0] as f64));
+    out.insert("ny".into(), Dynamic::from(last_normal[1] as f64));
+    out.insert("hit_id".into(), Dynamic::from(last_hit_id));
+    out.insert("hit_name".into(), Dynamic::from(last_hit_name));
     out
 }

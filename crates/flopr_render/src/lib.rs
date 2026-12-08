@@ -1,8 +1,13 @@
+//! `wgpu` renderer for isolated 2D (batch + lightmap + postprocess) and 3D (MSAA PBR/toon + CSM + bloom) passes.
+//!
+//! All scene/swapchain render targets use `Rgba8UnormSrgb`; CPU vertex and clear colors must convert sRGB -> linear once before GPU upload.
+
 mod batch2d;
 mod font;
 mod mesh3d;
 mod pipeline;
 mod postprocess;
+mod render3d;
 mod texture;
 mod tilemap_mesh;
 mod types;
@@ -41,7 +46,6 @@ use ui_pass::{build_loading_overlay_geometry, build_ui_geometry};
 use wgpu::util::DeviceExt;
 
 pub struct SceneRenderer {
-    pipeline: wgpu::RenderPipeline,
     pipeline_2d: wgpu::RenderPipeline,
     pipeline_2d_additive: wgpu::RenderPipeline,
     pipeline_layout: wgpu::PipelineLayout,
@@ -57,6 +61,7 @@ pub struct SceneRenderer {
     tilemap_cache: TileMapChunkCache,
     last_scene_generation: u64,
     postprocess: PostProcessPass,
+    renderer_3d: render3d::Renderer3D,
     depth_texture: Option<wgpu::Texture>,
     depth_view: Option<wgpu::TextureView>,
     depth_size: (u32, u32),
@@ -135,17 +140,6 @@ impl SceneRenderer {
 
         let additive_blend = additive_blend_state();
 
-        let pipeline = create_render_pipeline(
-            device,
-            &shader,
-            &pipeline_layout,
-            target_format,
-            Some(true),
-            Some(wgpu::CompareFunction::LessEqual),
-            wgpu::BlendState::ALPHA_BLENDING,
-            "flopr_main_pipeline",
-        );
-
         let pipeline_2d = create_render_pipeline(
             device,
             &shader,
@@ -169,9 +163,10 @@ impl SceneRenderer {
         );
 
         let postprocess = PostProcessPass::new(device, target_format, &bind_group_layout);
+        let renderer_3d =
+            render3d::Renderer3D::new(device, queue, target_format, &textures.bind_group_layout);
 
         Self {
-            pipeline,
             pipeline_2d,
             pipeline_2d_additive,
             pipeline_layout,
@@ -187,6 +182,7 @@ impl SceneRenderer {
             tilemap_cache: TileMapChunkCache::default(),
             last_scene_generation: 0,
             postprocess,
+            renderer_3d,
             depth_texture: None,
             depth_view: None,
             depth_size: (0, 0),
@@ -215,6 +211,8 @@ impl SceneRenderer {
 
     pub fn invalidate_texture(&mut self, project_root: Option<&std::path::Path>, rel_path: &str) {
         self.textures.invalidate(project_root, rel_path);
+        self.renderer_3d.materials.invalidate(rel_path);
+        self.renderer_3d.meshes.invalidate(rel_path);
     }
 
     pub fn invalidate_shader(&mut self, rel_path: &str) {
@@ -223,6 +221,11 @@ impl SceneRenderer {
 
     pub fn clear_scene_caches(&mut self) {
         self.tilemap_cache.clear();
+        self.renderer_3d.clear_caches();
+    }
+
+    pub fn last_3d_batch_stats(&self) -> (u32, u32) {
+        self.renderer_3d.last_3d_batch_stats()
     }
 
     pub fn clear_all_caches(&mut self) {
@@ -230,6 +233,7 @@ impl SceneRenderer {
         self.textures.clear_dynamic();
         self.shaders.clear();
         self.ttf_fonts.clear();
+        self.renderer_3d.clear_caches();
     }
 
     pub fn create_offscreen_target(
@@ -328,11 +332,29 @@ impl SceneRenderer {
 
         let (view_proj, clear_color, is_3d, cam_center, frustum, vp) =
             compute_camera(world, w, h, options.camera_override);
-        let is_letterboxed = !is_3d
-            && (vp[0] > 0.5
-                || vp[1] > 0.5
-                || (vp[2] - w as f32).abs() > 0.5
-                || (vp[3] - h as f32).abs() > 0.5);
+        let project_root = world.project_root.as_deref();
+        let pack = world.asset_pack.as_deref();
+        let depth_view = self.depth_view.as_ref().unwrap();
+
+        // INVARIANT: 2D and 3D render spaces are strictly isolated; `Mode3D` bypasses all 2D passes.
+        if is_3d {
+            self.renderer_3d.render(
+                device,
+                queue,
+                encoder,
+                target_view,
+                depth_view,
+                w,
+                h,
+                world,
+                &options,
+                &mut self.textures,
+            );
+        } else {
+        let is_letterboxed = vp[0] > 0.5
+            || vp[1] > 0.5
+            || (vp[2] - w as f32).abs() > 0.5
+            || (vp[3] - h as f32).abs() > 0.5;
         let uniform = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             light_dir: [
@@ -361,9 +383,8 @@ impl SceneRenderer {
             frustum,
             is_letterboxed.then_some(clear_color),
             &mut self.tilemap_cache,
+            &mut self.textures,
         );
-        let project_root = world.project_root.as_deref();
-        let pack = world.asset_pack.as_deref();
         for batch in &batches {
             if batch.texture.is_some() {
                 self.textures.ensure_loaded_ex(
@@ -376,9 +397,7 @@ impl SceneRenderer {
                     batch.repeat,
                 );
             }
-            if !is_3d
-                && let Some(shader_path) = &batch.shader
-            {
+            if let Some(shader_path) = &batch.shader {
                 self.shaders.ensure_loaded(
                     device,
                     &self.pipeline_layout,
@@ -392,14 +411,16 @@ impl SceneRenderer {
         self.scene_buffers
             .upload(device, queue, &vertices, &indices, "scene");
 
-        let use_lightmap = !is_3d && world.light2d_ambient.is_some();
-        let use_post_or_light = !is_3d && (use_lightmap || world.post_process.is_active());
+        let use_lightmap = world.light2d_ambient.is_some();
+        let use_post_or_light = use_lightmap || world.post_process.is_active();
         let scene_target_view: &wgpu::TextureView = if use_post_or_light {
             self.postprocess.ensure_targets(device, w, h)
         } else {
             target_view
         };
 
+        // INVARIANT: Under `CameraAspectMode::Fit`, clear the full target to pure black so letterbox bars
+        // stay untouched while `letterbox_clear` in `build_scene_geometry` fills only the `vp` frustum.
         let clear_wgpu = if is_letterboxed {
             wgpu::Color::BLACK
         } else {
@@ -412,7 +433,6 @@ impl SceneRenderer {
             }
         };
 
-        let depth_view = self.depth_view.as_ref().unwrap();
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("flopr_scene_pass"),
@@ -464,11 +484,7 @@ impl SceneRenderer {
                     );
                     rpass.set_scissor_rect(vx, vy, vw, vh);
                 }
-                rpass.set_pipeline(if is_3d {
-                    &self.pipeline
-                } else {
-                    &self.pipeline_2d
-                });
+                rpass.set_pipeline(&self.pipeline_2d);
                 rpass.set_bind_group(0, &self.camera_bind_group, &[]);
                 rpass.set_vertex_buffer(0, vb.slice(..));
                 rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -487,29 +503,27 @@ impl SceneRenderer {
                         rpass.set_scissor_rect(vx, vy, vw, vh);
                         scissor_restricted = false;
                     }
-                    if !is_3d {
-                        let custom = batch
-                            .shader
-                            .as_deref()
-                            .and_then(|p| self.shaders.get(p, batch.blend_mode));
-                        let desired_key = (
-                            if custom.is_some() {
-                                batch.shader.clone()
-                            } else {
-                                None
-                            },
-                            batch.blend_mode,
-                        );
-                        if active_pipeline_key.as_ref() != Some(&desired_key) {
-                            active_pipeline_key = Some(desired_key);
-                            if let Some(p) = custom {
-                                rpass.set_pipeline(p);
-                            } else {
-                                rpass.set_pipeline(match batch.blend_mode {
-                                    BlendMode2D::Alpha => &self.pipeline_2d,
-                                    BlendMode2D::Additive => &self.pipeline_2d_additive,
-                                });
-                            }
+                    let custom = batch
+                        .shader
+                        .as_deref()
+                        .and_then(|p| self.shaders.get(p, batch.blend_mode));
+                    let desired_key = (
+                        if custom.is_some() {
+                            batch.shader.clone()
+                        } else {
+                            None
+                        },
+                        batch.blend_mode,
+                    );
+                    if active_pipeline_key.as_ref() != Some(&desired_key) {
+                        active_pipeline_key = Some(desired_key);
+                        if let Some(p) = custom {
+                            rpass.set_pipeline(p);
+                        } else {
+                            rpass.set_pipeline(match batch.blend_mode {
+                                BlendMode2D::Alpha => &self.pipeline_2d,
+                                BlendMode2D::Additive => &self.pipeline_2d_additive,
+                            });
                         }
                     }
                     let tex_bg = self.textures.get_bind_group_ex(
@@ -542,13 +556,19 @@ impl SceneRenderer {
                 world.post_process,
             );
         }
+        }
 
         if options.show_ui {
             for gf in self.ttf_fonts.values_mut() {
                 gf.atlas.begin_frame();
             }
-            let (ui_verts, ui_inds, ui_batches) =
-                build_ui_geometry(world, w as f32, h as f32, &mut self.ttf_fonts);
+            let (ui_verts, ui_inds, ui_batches) = build_ui_geometry(
+                world,
+                w as f32,
+                h as f32,
+                &mut self.ttf_fonts,
+                &mut self.textures,
+            );
             if !ui_batches.is_empty() {
                 for batch in &ui_batches {
                     match &batch.tex {
@@ -1136,6 +1156,9 @@ impl SceneRenderer {
     }
 }
 
+/// Computes 2D orthographic half-extents `(half_w, half_h)` for the active camera viewport `vp`.
+///
+/// INVARIANT: Must match `flopr_core::physics::EngineWorld::screen_to_world_2d` identically.
 fn ortho2d_half_extents(
     world: &EngineWorld,
     cam: &Camera,
@@ -1164,6 +1187,7 @@ fn ortho2d_half_extents(
     }
 }
 
+/// Projects a 2D world-space `clip_rect` into target pixel scissor bounds clamped inside `vp`.
 fn world_rect_to_scissor(
     view_proj: Mat4,
     rect: [f32; 4],
@@ -1251,6 +1275,22 @@ fn compute_camera(
                 let proj = perspective(55.0_f32.to_radians(), aspect, 0.1, 500.0);
                 (proj * view, default_clear, true, [0.0, 0.0], None, full_vp)
             }
+            EditorCameraOverride::Fly3D {
+                position,
+                yaw,
+                pitch,
+            } => {
+                let eye = Vec3::from_array(position);
+                let fwd = Vec3::new(
+                    -pitch.cos() * yaw.sin(),
+                    -pitch.sin(),
+                    -pitch.cos() * yaw.cos(),
+                )
+                .normalize_or_zero();
+                let view = look_at_mat4(eye, eye + fwd, Vec3::Y);
+                let proj = perspective(60.0_f32.to_radians(), aspect, 0.1, 500.0);
+                (proj * view, default_clear, true, [0.0, 0.0], None, full_vp)
+            }
         };
     }
 
@@ -1316,25 +1356,25 @@ fn compute_camera(
 enum DrawItem2D {
     Sprite {
         id: u64,
+        entity: flopr_core::hecs::Entity,
         layer: i32,
         y_sort: Option<f32>,
         z: f32,
         model: Mat4,
-        sprite: Sprite2D,
     },
     TileMap {
         id: u64,
+        entity: flopr_core::hecs::Entity,
         layer: i32,
         z: f32,
         model: Mat4,
-        tilemap: TileMap2D,
     },
     Particles {
         id: u64,
+        entity: flopr_core::hecs::Entity,
         layer: i32,
         z: f32,
         origin: [f32; 2],
-        emitter: ParticleEmitter2D,
     },
 }
 
@@ -1415,6 +1455,7 @@ fn build_scene_geometry(
     frustum: Option<Frustum2D>,
     letterbox_clear: Option<[f32; 4]>,
     tilemap_cache: &mut TileMapChunkCache,
+    textures: &mut TextureCache,
 ) -> (Vec<Vertex>, Vec<u32>, Vec<DrawBatch>) {
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
@@ -1463,6 +1504,9 @@ fn build_scene_geometry(
         if !world.is_entity_active_in_hierarchy(meta.id) {
             continue;
         }
+        let Some(&entity) = world.id_to_entity.get(&meta.id) else {
+            continue;
+        };
         let model = world.world_matrix(meta.id);
         let wt = world.world_transform(meta.id);
         if let Some(m) = mesh {
@@ -1480,6 +1524,7 @@ fn build_scene_geometry(
             };
             items_2d.push(DrawItem2D::Sprite {
                 id: meta.id,
+                entity,
                 layer: sp.layer,
                 y_sort: if sp.y_sort {
                     Some(wt.position[1] + sp.y_sort_offset * wt.scale[1])
@@ -1488,16 +1533,15 @@ fn build_scene_geometry(
                 },
                 z: wt.position[2],
                 model: parallax,
-                sprite: sp.clone(),
             });
         }
         if let Some(tm) = tilemap {
             items_2d.push(DrawItem2D::TileMap {
                 id: meta.id,
+                entity,
                 layer: tm.layer,
                 z: wt.position[2],
                 model,
-                tilemap: tm.clone(),
             });
         }
         if let Some(em) = particles
@@ -1505,10 +1549,10 @@ fn build_scene_geometry(
         {
             items_2d.push(DrawItem2D::Particles {
                 id: meta.id,
+                entity,
                 layer: em.layer,
                 z: wt.position[2],
                 origin: [wt.position[0], wt.position[1]],
-                emitter: em.clone(),
             });
         }
         if let Some(c) = col {
@@ -1520,9 +1564,9 @@ fn build_scene_geometry(
     for (id, model, mesh) in meshes {
         let lit = if mesh.unlit { 0.0 } else { 1.0 };
         match mesh.kind {
-            MeshKind::Cube => push_cube(&mut vertices, &mut indices, model, mesh.color, lit),
             MeshKind::Plane => push_plane(&mut vertices, &mut indices, model, mesh.color, lit),
             MeshKind::Pyramid => push_pyramid(&mut vertices, &mut indices, model, mesh.color, lit),
+            _ => push_cube(&mut vertices, &mut indices, model, mesh.color, lit),
         }
         if options.is_selected(id) {
             selected_mesh_models.push(model);
@@ -1566,12 +1610,33 @@ fn build_scene_geometry(
     for item in &items_2d {
         match item {
             DrawItem2D::Sprite {
-                id, model, sprite, ..
+                id, entity, model, ..
             } => {
-                let start = indices.len() as u32;
-                push_sprite_quad(&mut vertices, &mut indices, *model, sprite, frustum);
-                let count = indices.len() as u32 - start;
+                let Ok(sprite) = world.ecs.get::<&Sprite2D>(*entity) else {
+                    continue;
+                };
                 let tex_key = sprite.texture.clone().filter(|t| !t.trim().is_empty());
+                let tex_size = if sprite.nine_slice.is_some() {
+                    tex_key.as_deref().and_then(|tp| {
+                        textures.texture_dimensions(
+                            world.project_root.as_deref(),
+                            world.asset_pack.as_deref(),
+                            tp,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let start = indices.len() as u32;
+                push_sprite_quad(
+                    &mut vertices,
+                    &mut indices,
+                    *model,
+                    &sprite,
+                    frustum,
+                    tex_size,
+                );
+                let count = indices.len() as u32 - start;
                 let repeat = (sprite.uv_scale[0] - 1.0).abs() > 1e-4
                     || (sprite.uv_scale[1] - 1.0).abs() > 1e-4
                     || sprite.uv_offset[0].abs() > 1e-4
@@ -1593,15 +1658,18 @@ fn build_scene_geometry(
                 }
             }
             DrawItem2D::TileMap {
-                id, model, tilemap, ..
+                id, entity, model, ..
             } => {
+                let Ok(tilemap) = world.ecs.get::<&TileMap2D>(*entity) else {
+                    continue;
+                };
                 let start = indices.len() as u32;
                 tilemap_cache.push_tilemap_visible(
                     *id,
                     &mut vertices,
                     &mut indices,
                     *model,
-                    tilemap,
+                    &tilemap,
                     frustum,
                 );
                 let count = indices.len() as u32 - start;
@@ -1637,10 +1705,13 @@ fn build_scene_geometry(
                 }
             }
             DrawItem2D::Particles {
-                z, origin, emitter, ..
+                entity, z, origin, ..
             } => {
+                let Ok(emitter) = world.ecs.get::<&ParticleEmitter2D>(*entity) else {
+                    continue;
+                };
                 let start = indices.len() as u32;
-                push_particle_quads(&mut vertices, &mut indices, *origin, *z, emitter, frustum);
+                push_particle_quads(&mut vertices, &mut indices, *origin, *z, &emitter, frustum);
                 let count = indices.len() as u32 - start;
                 let tex_key = emitter.texture.clone().filter(|t| !t.trim().is_empty());
                 push_scene_batch(
@@ -1848,6 +1919,8 @@ mod tests {
                 visible_chars: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -1921,6 +1994,8 @@ mod tests {
                 visible_chars: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -1992,6 +2067,8 @@ mod tests {
                 spacing: 8.0,
                 padding: [6.0; 4],
                 bg_color: [0.1, 0.12, 0.18, 0.85],
+                align: flopr_core::UiAlign::Start,
+                justify: flopr_core::UiAlign::Start,
             },
             layer: 0,
             visible: true,
@@ -2015,6 +2092,8 @@ mod tests {
                 visible_chars: Some(6),
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -2037,6 +2116,8 @@ mod tests {
                 visible_chars: Some(10),
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -2138,6 +2219,7 @@ mod tests {
             radius: 140.0,
             intensity: 1.5,
             enabled: true,
+            ..Default::default()
         });
         world.spawn_from_data(light);
 
@@ -2239,6 +2321,8 @@ mod tests {
                 visible_chars: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -2373,6 +2457,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 visible_chars: Some(15),
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -2396,6 +2482,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 visible_chars: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -2495,6 +2583,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 visible_chars: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -2605,11 +2695,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 nine_slice: None,
                 shadow_color: Some([0.0, 0.0, 0.0, 0.5]),
                 shadow_offset: [2.0, 3.0],
+                gradient_bottom_color: None,
+                chamfer: 0.0,
             },
             layer: 0,
             visible: true,
             show_focus_ring: false,
             focus_color: None,
+            ui_scale: 1.0,
         });
         world.spawn_from_data(panel);
 
@@ -2628,6 +2721,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 visible_chars: None,
                 shadow_color: Some([0.0, 0.0, 0.0, 0.8]),
                 shadow_offset: [1.0, 1.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 1,
             visible: true,
@@ -2660,6 +2755,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             visible: true,
             show_focus_ring: false,
             focus_color: None,
+            ui_scale: 1.0,
         });
         let btn_id = world.spawn_from_data(btn);
         world.focused_ui_id = Some(btn_id);
@@ -2709,5 +2805,507 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         assert!(corner[0] < 35 && corner[1] < 35 && corner[2] < 45);
         let center = decoded.get_pixel(320, 158).0;
         assert!(center[0] > corner[0] || center[1] > corner[1] || center[2] > corner[2]);
+    }
+
+    #[test]
+    fn stage_c_spotlight_hdr_bloom_and_transition_overlay() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+
+        let mut world = EngineWorld::new();
+        world.light2d_ambient = Some([0.05, 0.05, 0.05, 1.0]);
+        let mut cam = EntityData::new_empty(0, "Cam");
+        cam.camera = Some(Camera {
+            mode: CameraMode::Ortho2D { zoom: 1.0 },
+            virtual_height: Some(200.0),
+            active: true,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(cam);
+
+        let mut floor = EntityData::new_empty(0, "Floor");
+        floor.sprite = Some(Sprite2D {
+            size: [200.0, 200.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            layer: -1,
+            ..Default::default()
+        });
+        world.spawn_from_data(floor);
+
+        let mut spot = EntityData::new_empty(0, "Spot");
+        spot.light2d = Some(PointLight2D {
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.8,
+            radius: 90.0,
+            enabled: true,
+            cone_angle_deg: 50.0,
+            direction_deg: 0.0,
+            cone_softness: 0.1,
+        });
+        world.spawn_from_data(spot);
+
+        let spot_png = renderer
+            .render_to_png(&device, &queue, &world, 200, 200, RenderOptions::default())
+            .unwrap();
+        let spot_img = image::load_from_memory(&spot_png).unwrap().to_rgba8();
+        let inside_cone = spot_img.get_pixel(135, 100).0;
+        let behind_cone = spot_img.get_pixel(65, 100).0;
+        assert!(
+            inside_cone[0] > behind_cone[0].saturating_add(40),
+            "inside={inside_cone:?} behind={behind_cone:?}"
+        );
+
+        let mut bloom_world = EngineWorld::new();
+        let mut bcam = EntityData::new_empty(0, "BCam");
+        bcam.camera = Some(Camera {
+            mode: CameraMode::Ortho2D { zoom: 1.0 },
+            virtual_height: Some(200.0),
+            active: true,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        bloom_world.spawn_from_data(bcam);
+
+        let mut bright = EntityData::new_empty(0, "Bright");
+        bright.sprite = Some(Sprite2D {
+            size: [16.0, 16.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            ..Default::default()
+        });
+        bloom_world.spawn_from_data(bright);
+
+        let no_bloom_png = renderer
+            .render_to_png(&device, &queue, &bloom_world, 200, 200, RenderOptions::default())
+            .unwrap();
+        let no_bloom_img = image::load_from_memory(&no_bloom_png).unwrap().to_rgba8();
+        let halo_off = no_bloom_img.get_pixel(114, 100).0;
+        assert!(halo_off[0] <= 5, "halo_off={halo_off:?}");
+
+        bloom_world.post_process = PostProcessSettings {
+            bloom_intensity: 1.5,
+            bloom_threshold: 0.5,
+            ..Default::default()
+        };
+        let bloom_png = renderer
+            .render_to_png(&device, &queue, &bloom_world, 200, 200, RenderOptions::default())
+            .unwrap();
+        let bloom_img = image::load_from_memory(&bloom_png).unwrap().to_rgba8();
+        let halo_on = bloom_img.get_pixel(114, 100).0;
+        assert!(halo_on[0] > 15, "halo_on={halo_on:?}");
+
+        bloom_world.start_scene_transition(
+            String::from("scenes/next.ron"),
+            1.0,
+            [0.9, 0.1, 0.1, 1.0],
+        );
+        let _ = bloom_world.step_scene_transition(0.5);
+        let fade_png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &bloom_world,
+                200,
+                200,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fade_img = image::load_from_memory(&fade_png).unwrap().to_rgba8();
+        let corner = fade_img.get_pixel(4, 4).0;
+        assert!(corner[0] > 180 && corner[1] < 50 && corner[2] < 50, "corner={corner:?}");
+    }
+
+    #[test]
+    fn stage_c_builtin_shaders_and_label_outline() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let tex_path = std::env::temp_dir().join("flopr_stage_c_builtin_shader_tex.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(8, 8, |x, y| {
+            if (2..6).contains(&x) && (2..6).contains(&y) {
+                Rgba([230, 30, 30, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        });
+        img.save(&tex_path).unwrap();
+
+        let mut world = EngineWorld::new();
+        let mut cam = EntityData::new_empty(0, "Cam");
+        cam.camera = Some(Camera {
+            mode: CameraMode::Ortho2D { zoom: 1.0 },
+            virtual_height: Some(128.0),
+            active: true,
+            clear_color: [0.08, 0.08, 0.1, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(cam);
+
+        let mut flash_ent = EntityData::new_empty(0, "Flash");
+        flash_ent.transform.position = [-36.0, 0.0, 0.0];
+        flash_ent.sprite = Some(Sprite2D {
+            size: [24.0, 24.0],
+            texture: Some(tex_path.display().to_string()),
+            pixel_art: true,
+            shader: Some(String::from("builtin:flash")),
+            shader_params: [1.0, 1.0, 1.0, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(flash_ent);
+
+        let mut outline_ent = EntityData::new_empty(0, "Outline");
+        outline_ent.transform.position = [0.0, 0.0, 0.0];
+        outline_ent.sprite = Some(Sprite2D {
+            size: [24.0, 24.0],
+            texture: Some(tex_path.display().to_string()),
+            pixel_art: true,
+            shader: Some(String::from("builtin:outline")),
+            shader_params: [0.0, 1.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(outline_ent);
+
+        let mut swap_ent = EntityData::new_empty(0, "Swap");
+        swap_ent.transform.position = [36.0, 0.0, 0.0];
+        swap_ent.sprite = Some(Sprite2D {
+            size: [24.0, 24.0],
+            texture: Some(tex_path.display().to_string()),
+            pixel_art: true,
+            shader: Some(String::from("builtin:palette_swap")),
+            shader_params: [0.0, 0.66, 0.15, 0.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(swap_ent);
+
+        let mut lbl = EntityData::new_empty(0, "OutlinedLabel");
+        lbl.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [12.0, 8.0],
+            size: [100.0, 32.0],
+            kind: UiKind::Label {
+                text: String::from("HI"),
+                font_size: 20.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                font: Some(String::from("system")),
+                align: UiTextAlign::Left,
+                wrap: false,
+                visible_chars: None,
+                shadow_color: None,
+                shadow_offset: [0.0, 0.0],
+                outline_color: Some([0.0, 0.0, 1.0, 1.0]),
+                outline_width: 2.0,
+            },
+            layer: 1,
+            visible: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(lbl);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                128,
+                128,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = std::fs::remove_file(&tex_path);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+
+        let flash_px = decoded.get_pixel(28, 64).0;
+        assert!(
+            flash_px[0] > 220 && flash_px[1] > 220 && flash_px[2] > 220,
+            "flash_px={flash_px:?}"
+        );
+
+        let outline_edge = decoded.get_pixel(56, 64).0;
+        assert!(
+            outline_edge[1] > outline_edge[0].saturating_add(80),
+            "outline_edge={outline_edge:?}"
+        );
+
+        let swap_px = decoded.get_pixel(100, 64).0;
+        assert!(
+            swap_px[2] > swap_px[0].saturating_add(80),
+            "swap_px={swap_px:?}"
+        );
+
+        let mut has_blue_outline = false;
+        for y in 4..44 {
+            for x in 8..60 {
+                let p = decoded.get_pixel(x, y).0;
+                if p[2] > 180 && p[0] < 60 && p[1] < 60 {
+                    has_blue_outline = true;
+                }
+            }
+        }
+        assert!(has_blue_outline);
+    }
+
+    #[test]
+    fn render_3d_pbr_shadows_sky_and_2d_isolation() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        world.view_mode = ViewMode::Mode3D;
+
+        let mut legacy_2d = flopr_core::EntityData::new_empty(0, "Big2DBackground");
+        legacy_2d.sprite = Some(Sprite2D {
+            size: [1280.0, 720.0],
+            color: [1.0, 0.0, 1.0, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(legacy_2d);
+
+        let mut cam = flopr_core::EntityData::new_empty(0, "Cam3D");
+        cam.transform.position = [4.0, 3.0, 6.0];
+        cam.camera = Some(Camera {
+            mode: CameraMode::Perspective3D {
+                fov_deg: 55.0,
+                target: [0.0, 0.6, 0.0],
+            },
+            ..Default::default()
+        });
+        world.spawn_from_data(cam);
+
+        let mut floor = flopr_core::EntityData::new_empty(0, "Floor");
+        floor.transform.scale = [12.0, 1.0, 12.0];
+        floor.mesh = Some(Mesh3D {
+            kind: MeshKind::Plane,
+            ..Default::default()
+        });
+        floor.material3d = Some(flopr_core::Material3D {
+            base_color: [0.35, 0.38, 0.42, 1.0],
+            roughness: 0.7,
+            ..Default::default()
+        });
+        world.spawn_from_data(floor);
+
+        let mut sphere = flopr_core::EntityData::new_empty(0, "HeroSphere");
+        sphere.transform.position = [0.0, 1.0, 0.0];
+        sphere.mesh = Some(Mesh3D {
+            kind: MeshKind::Sphere,
+            ..Default::default()
+        });
+        sphere.material3d = Some(flopr_core::Material3D {
+            base_color: [0.92, 0.42, 0.18, 1.0],
+            metallic: 0.35,
+            roughness: 0.25,
+            ..Default::default()
+        });
+        world.spawn_from_data(sphere);
+
+        let mut pt = flopr_core::EntityData::new_empty(0, "FillLight");
+        pt.transform.position = [-2.5, 2.5, 2.5];
+        pt.light3d = Some(flopr_core::Light3D {
+            kind: flopr_core::LightKind3D::Point { range: 12.0 },
+            color: [0.4, 0.7, 1.0],
+            intensity: 4.0,
+            ..Default::default()
+        });
+        world.spawn_from_data(pt);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                320,
+                240,
+                RenderOptions {
+                    show_grid: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (320, 240));
+        let top_px = img.get_pixel(160, 12).0;
+        assert!(top_px[2] > top_px[0] || top_px[1] > 40, "sky pixel={top_px:?}");
+        let mut has_orange = false;
+        let mut has_magenta = false;
+        for px in img.pixels() {
+            if px[0] > 140 && px[1] > 50 && px[2] < 120 {
+                has_orange = true;
+            }
+            if px[0] > 220 && px[1] < 20 && px[2] > 220 {
+                has_magenta = true;
+            }
+        }
+        assert!(has_orange);
+        assert!(!has_magenta);
+    }
+
+    #[test]
+    fn renders_stylized_toon_rim_3d_chamfered_ui_and_screen_overlay() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        world.view_mode = ViewMode::Mode3D;
+
+        let mut cam = flopr_core::EntityData::new_empty(0, "Cam");
+        cam.transform.position = [0.0, 1.2, 4.5];
+        cam.camera = Some(flopr_core::Camera {
+            mode: flopr_core::CameraMode::Perspective3D {
+                fov_deg: 55.0,
+                target: [0.0, 0.8, 0.0],
+            },
+            active: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(cam);
+
+        let mut hero = flopr_core::EntityData::new_empty(0, "ToonHero");
+        hero.transform.position = [0.0, 0.8, 0.0];
+        hero.mesh = Some(flopr_core::Mesh3D {
+            kind: flopr_core::MeshKind::Sphere,
+            ..Default::default()
+        });
+        hero.material3d = Some(flopr_core::Material3D {
+            base_color: [0.9, 0.45, 0.2, 1.0],
+            roughness: 0.4,
+            toon_steps: 3,
+            rim_strength: 0.9,
+            rim_color: [0.25, 0.85, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(hero);
+
+        let mut panel = flopr_core::EntityData::new_empty(0, "ChamferCard");
+        panel.ui = Some(UiElement {
+            anchor: UiAnchor::Center,
+            offset: [0.0, 0.0],
+            size: [140.0, 64.0],
+            ui_scale: 0.9,
+            kind: UiKind::Panel {
+                color: [0.2, 0.25, 0.35, 0.92],
+                border_color: [0.8, 0.85, 0.95, 1.0],
+                border_width: 2.0,
+                corner_radius: 0.0,
+                texture: None,
+                pixel_art: false,
+                nine_slice: None,
+                shadow_color: Some([0.0, 0.0, 0.0, 0.4]),
+                shadow_offset: [2.0, 3.0],
+                gradient_bottom_color: Some([0.08, 0.12, 0.2, 0.96]),
+                chamfer: 10.0,
+            },
+            layer: 1,
+            visible: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(panel);
+
+        world.screen_overlay.letterbox_to(0.12, 0.0, [0.0, 0.0, 0.0, 1.0]);
+        world.screen_overlay.fade_to(0.25, 0.0, [0.05, 0.08, 0.15, 1.0]);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                320,
+                200,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (320, 200));
+        let top_bar = img.get_pixel(160, 4).0;
+        assert!(top_bar[0] < 35 && top_bar[1] < 35 && top_bar[2] < 45, "top_bar={top_bar:?}");
+        let center_px = img.get_pixel(160, 100).0;
+        assert!(center_px[2] > center_px[0], "panel center={center_px:?}");
+    }
+
+    #[test]
+    fn nine_slice_preserves_texel_borders_on_large_panels() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join("flopr_render_nineslice_uv_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+
+        let frame: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(24, 24, |px, py| {
+            if !(6..18).contains(&px) || !(6..18).contains(&py) {
+                Rgba([235, 40, 30, 255])
+            } else {
+                Rgba([25, 70, 230, 255])
+            }
+        });
+        frame.save(dir.join("assets/frame24.png")).unwrap();
+
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+
+        let mut panel = EntityData::new_empty(0, "BigNinePanel");
+        panel.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [20.0, 20.0],
+            size: [280.0, 160.0],
+            kind: UiKind::Panel {
+                color: [1.0, 1.0, 1.0, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                corner_radius: 0.0,
+                texture: Some(String::from("assets/frame24.png")),
+                pixel_art: true,
+                nine_slice: Some([6.0, 6.0, 6.0, 6.0]),
+                shadow_color: None,
+                shadow_offset: [0.0, 0.0],
+                gradient_bottom_color: None,
+                chamfer: 0.0,
+            },
+            layer: 1,
+            visible: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(panel);
+
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                320,
+                200,
+                RenderOptions {
+                    show_ui: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        let border_px = img.get_pixel(22, 22).0;
+        let center_px = img.get_pixel(160, 100).0;
+        let inner_near_edge_px = img.get_pixel(40, 100).0;
+        assert!(
+            border_px[0] > 180 && border_px[2] < 80,
+            "border should stay red: {border_px:?}"
+        );
+        assert!(
+            center_px[2] > 180 && center_px[0] < 80,
+            "center should stay blue without border bleed: {center_px:?}"
+        );
+        assert!(
+            inner_near_edge_px[2] > 180 && inner_near_edge_px[0] < 80,
+            "interior 20px from edge should be pure blue (no stretched border): {inner_near_edge_px:?}"
+        );
     }
 }

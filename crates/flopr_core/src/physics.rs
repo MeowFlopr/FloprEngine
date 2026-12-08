@@ -4,6 +4,7 @@ use crate::components::{
     ParticleEmitter2D, PointLight2D, RigidBody2D, Sprite2D, SpriteAnimation, TileMap2D, Transform,
     UiElement, UiKind, Velocity,
 };
+use crate::scene3d::{Animator3D, ParticleEmitter3D};
 use crate::world::EngineWorld;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,7 @@ impl EngineWorld {
         self.trigger_enter_events.clear();
         self.trigger_exit_events.clear();
 
+        // Step UI hit-testing before the `scaled_dt <= 0` pause early-return so menus stay interactive when paused.
         self.step_ui_buttons();
 
         let scaled_dt = (dt * self.time_scale.max(0.0)).max(0.0);
@@ -113,6 +115,7 @@ impl EngineWorld {
 
         self.step_animations(scaled_dt);
         self.step_animation_players(scaled_dt);
+        crate::controllers::step_controllers_2d_pre(self, scaled_dt);
         self.ensure_rigidbody_velocities();
         self.reset_rigidbody_grounded();
 
@@ -179,11 +182,31 @@ impl EngineWorld {
         self.trigger_events = frame_triggers;
         self.finalize_collision_enter_exit();
         self.carry_moving_platform_riders(&pre_step_pos);
+        crate::controllers::step_controllers_2d_post(self);
 
         self.step_tweens(scaled_dt);
         self.step_timers(scaled_dt);
+        self.screen_overlay.step(scaled_dt);
+        crate::cinematics::step_cutscene(self, scaled_dt);
         self.step_particles(scaled_dt);
+        self.step_particles_3d(scaled_dt);
+        crate::controllers::step_third_person_controllers_3d(self, scaled_dt);
+        self.step_animators_3d(scaled_dt);
+        self.step_physics_3d(scaled_dt);
         self.step_camera_2d(scaled_dt);
+        crate::narrative::step_narrative(self, scaled_dt);
+        self.snapshot_prev_collider2d_pos();
+    }
+
+    fn snapshot_prev_collider2d_pos(&mut self) {
+        self.prev_collider2d_pos.clear();
+        for (meta, _) in self.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
+            if self.is_entity_active_in_hierarchy(meta.id) {
+                let wt = self.world_transform(meta.id);
+                self.prev_collider2d_pos
+                    .insert(meta.id, [wt.position[0], wt.position[1]]);
+            }
+        }
     }
 
     fn integrate_velocities(&mut self, dt: f32, fast_filter: Option<(&HashSet<u64>, bool)>) {
@@ -232,7 +255,7 @@ impl EngineWorld {
             .query::<(&EntityMeta, &Collider2D, &Velocity)>()
             .iter()
         {
-            if col.is_static || !self.is_entity_active_in_hierarchy(meta.id) {
+            if col.is_static || col.is_kinematic || !self.is_entity_active_in_hierarchy(meta.id) {
                 continue;
             }
             let wt = self.world_transform(meta.id);
@@ -399,6 +422,74 @@ impl EngineWorld {
                     color_start,
                     color_end,
                 });
+            }
+        }
+
+        let mut to_despawn = Vec::new();
+        for (meta, em) in self.ecs.query::<(&EntityMeta, &ParticleEmitter2D)>().iter() {
+            if em.auto_despawn
+                && !em.emitting
+                && em.burst_queue == 0
+                && em.particles.is_empty()
+            {
+                to_despawn.push(meta.id);
+            }
+        }
+        for id in to_despawn {
+            let _ = self.despawn(id);
+        }
+    }
+
+    fn step_particles_3d(&mut self, dt: f32) {
+        let active: Vec<(u64, [f32; 3])> = self
+            .ecs
+            .query::<(&EntityMeta, &ParticleEmitter3D)>()
+            .iter()
+            .filter_map(|(m, _)| {
+                if self.is_entity_active_in_hierarchy(m.id) {
+                    Some((m.id, self.world_transform(m.id).position))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut rng = self.rng_state;
+        for (id, origin) in active {
+            if let Some(&ent) = self.id_to_entity.get(&id)
+                && let Ok(mut em) = self.ecs.get::<&mut ParticleEmitter3D>(ent)
+            {
+                em.step(dt, origin, &mut rng);
+            }
+        }
+        self.rng_state = rng;
+
+        let mut to_despawn = Vec::new();
+        for (meta, em) in self.ecs.query::<(&EntityMeta, &ParticleEmitter3D)>().iter() {
+            if em.auto_despawn
+                && !em.emitting
+                && em.burst_queue == 0
+                && em.particles.is_empty()
+            {
+                to_despawn.push(meta.id);
+            }
+        }
+        for id in to_despawn {
+            let _ = self.despawn(id);
+        }
+    }
+
+    fn step_animators_3d(&mut self, dt: f32) {
+        let active: Vec<u64> = self
+            .ecs
+            .query::<(&EntityMeta, &Animator3D)>()
+            .iter()
+            .filter_map(|(m, a)| (a.playing && self.is_entity_active_in_hierarchy(m.id)).then_some(m.id))
+            .collect();
+        for id in active {
+            if let Some(&ent) = self.id_to_entity.get(&id)
+                && let Ok(mut anim) = self.ecs.get::<&mut Animator3D>(ent)
+            {
+                anim.step(dt);
             }
         }
     }
@@ -1009,7 +1100,7 @@ impl EngineWorld {
                 cos,
                 sin,
                 is_rotated,
-                is_static: col.is_static,
+                is_static: col.is_static || col.is_kinematic,
                 is_trigger: col.is_trigger,
                 is_one_way: col.is_one_way,
                 restitution: col.restitution,
@@ -1075,7 +1166,7 @@ impl EngineWorld {
                 }
             }
 
-            let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+            let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(len * 2);
             for bucket in grid.values() {
                 if bucket.len() < 2 {
                     continue;
@@ -1085,7 +1176,7 @@ impl EngineWorld {
                         let ia = bucket[a_idx];
                         let ib = bucket[b_idx];
                         if ia != ib {
-                            pairs.insert((ia.min(ib), ia.max(ib)));
+                            pairs.push((ia.min(ib), ia.max(ib)));
                         }
                     }
                 }
@@ -1093,10 +1184,12 @@ impl EngineWorld {
             for &li in &large_bodies {
                 for other in 0..len {
                     if other != li {
-                        pairs.insert((li.min(other), li.max(other)));
+                        pairs.push((li.min(other), li.max(other)));
                     }
                 }
             }
+            pairs.sort_unstable();
+            pairs.dedup();
 
             for (i, j) in pairs {
                 if let Some((fast_ids, include_fast)) = fast_filter {
@@ -1139,6 +1232,9 @@ impl EngineWorld {
                 let a_he = bodies[i].aabb_half_extents();
                 let b_he = bodies[j].aabb_half_extents();
                 if a_static && bodies[i].is_one_way && !b_static {
+                    if crate::controllers::is_entity_dropping_through_one_way(self, id_b) {
+                        continue;
+                    }
                     let plat_top = ca[1] + a_he[1];
                     let prev_y = prev_world_pos
                         .get(&id_b)
@@ -1150,6 +1246,9 @@ impl EngineWorld {
                         continue;
                     }
                 } else if b_static && bodies[j].is_one_way && !a_static {
+                    if crate::controllers::is_entity_dropping_through_one_way(self, id_a) {
+                        continue;
+                    }
                     let plat_top = cb[1] + b_he[1];
                     let prev_y = prev_world_pos
                         .get(&id_a)
@@ -1484,9 +1583,11 @@ impl EngineWorld {
             let Ok(col_b) = self.ecs.get::<&Collider2D>(ent_b).map(|c| *c) else {
                 continue;
             };
-            let (rider_id, plat_id) = if !col_a.is_static && !col_a.is_trigger && col_b.is_static && !col_b.is_trigger && ev.normal[1] > 0.5 {
+            let a_plat = col_a.is_static || col_a.is_kinematic;
+            let b_plat = col_b.is_static || col_b.is_kinematic;
+            let (rider_id, plat_id) = if !a_plat && !col_a.is_trigger && b_plat && !col_b.is_trigger && ev.normal[1] > 0.5 {
                 (ev.entity_a, ev.entity_b)
-            } else if !col_b.is_static && !col_b.is_trigger && col_a.is_static && !col_a.is_trigger && ev.normal[1] < -0.5 {
+            } else if !b_plat && !col_b.is_trigger && a_plat && !col_a.is_trigger && ev.normal[1] < -0.5 {
                 (ev.entity_b, ev.entity_a)
             } else {
                 continue;
@@ -1494,7 +1595,12 @@ impl EngineWorld {
             if carried.contains(&rider_id) {
                 continue;
             }
-            let Some(&prev) = pre_step_pos.get(&plat_id) else {
+            let Some(prev) = self
+                .prev_collider2d_pos
+                .get(&plat_id)
+                .copied()
+                .or_else(|| pre_step_pos.get(&plat_id).copied())
+            else {
                 continue;
             };
             let curr_wt = self.world_transform(plat_id);
@@ -1502,6 +1608,92 @@ impl EngineWorld {
             let dy = curr_wt.position[1] - prev[1];
             if dx.abs() > 1e-5 || dy.abs() > 1e-5 {
                 self.apply_world_delta_2d(rider_id, [dx, dy]);
+                carried.insert(rider_id);
+            }
+        }
+
+        let mut down_plats: Vec<(u64, [f32; 2], [f32; 2], f32, u32, u32)> = Vec::new();
+        for (meta, col) in self.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
+            if !(col.is_static || col.is_kinematic) || col.is_trigger || !self.is_entity_active_in_hierarchy(meta.id) {
+                continue;
+            }
+            let Some(prev) = self
+                .prev_collider2d_pos
+                .get(&meta.id)
+                .copied()
+                .or_else(|| pre_step_pos.get(&meta.id).copied())
+            else {
+                continue;
+            };
+            let curr_wt = self.world_transform(meta.id);
+            let dx = curr_wt.position[0] - prev[0];
+            let dy = curr_wt.position[1] - prev[1];
+            if dy < -1e-4 {
+                let hw = match col.shape {
+                    ColliderShape2D::Box => col.half_extents[0] * curr_wt.scale[0].abs(),
+                    ColliderShape2D::Circle { radius } => {
+                        radius * curr_wt.scale[0].abs().max(curr_wt.scale[1].abs())
+                    }
+                };
+                let hh = match col.shape {
+                    ColliderShape2D::Box => col.half_extents[1] * curr_wt.scale[1].abs(),
+                    ColliderShape2D::Circle { radius } => {
+                        radius * curr_wt.scale[0].abs().max(curr_wt.scale[1].abs())
+                    }
+                };
+                let prev_cx = prev[0] + col.offset[0] * curr_wt.scale[0];
+                let prev_top = prev[1] + col.offset[1] * curr_wt.scale[1] + hh;
+                down_plats.push((meta.id, [dx, dy], [prev_cx, prev_top], hw, col.layer, col.mask));
+            }
+        }
+        if !down_plats.is_empty() {
+            let mut candidates: Vec<(u64, [f32; 2])> = Vec::new();
+            for (meta, col, rb, vel) in self
+                .ecs
+                .query::<(&EntityMeta, &Collider2D, &RigidBody2D, &Velocity)>()
+                .iter()
+            {
+                if col.is_static
+                    || col.is_kinematic
+                    || col.is_trigger
+                    || carried.contains(&meta.id)
+                    || vel.linear[1] > 1.0
+                    || !self.is_entity_active_in_hierarchy(meta.id)
+                {
+                    continue;
+                }
+                let _ = rb;
+                let wt = self.world_transform(meta.id);
+                let (rhw, rhh) = match col.shape {
+                    ColliderShape2D::Box => (
+                        col.half_extents[0] * wt.scale[0].abs(),
+                        col.half_extents[1] * wt.scale[1].abs(),
+                    ),
+                    ColliderShape2D::Circle { radius } => {
+                        let r = radius * wt.scale[0].abs().max(wt.scale[1].abs());
+                        (r, r)
+                    }
+                };
+                let rcx = wt.position[0] + col.offset[0] * wt.scale[0];
+                let r_bot = wt.position[1] + col.offset[1] * wt.scale[1] - rhh;
+                for &(_, delta, [pcx, prev_top], phw, p_layer, p_mask) in &down_plats {
+                    if (col.layer & p_mask) == 0 || (p_layer & col.mask) == 0 {
+                        continue;
+                    }
+                    let gap = r_bot - prev_top;
+                    if (rcx - pcx).abs() < phw + rhw && (-4.0..=2.5).contains(&gap) {
+                        candidates.push((meta.id, delta));
+                        break;
+                    }
+                }
+            }
+            for (rider_id, delta) in candidates {
+                self.apply_world_delta_2d(rider_id, delta);
+                if let Some(&ent) = self.id_to_entity.get(&rider_id)
+                    && let Ok(mut rb) = self.ecs.get::<&mut RigidBody2D>(ent)
+                {
+                    rb.is_grounded = true;
+                }
                 carried.insert(rider_id);
             }
         }
@@ -1751,6 +1943,9 @@ impl EngineWorld {
         best
     }
 
+    /// Picks the topmost 2D entity at `world_xy` (active sprites sorted by `(layer, z, id)` win over colliders).
+    ///
+    /// INVARIANT: `Sprite2D.pivot` bounds math must match `flopr_render::batch2d::push_sprite_quad`.
     pub fn pick_entity_2d(&self, world_xy: [f32; 2]) -> Option<u64> {
         let p = Vec3::new(world_xy[0], world_xy[1], 0.0);
         let mut sprite_hits: Vec<(i32, f32, u64)> = Vec::new();
@@ -1905,6 +2100,10 @@ impl EngineWorld {
         out
     }
 
+    /// Converts viewport pixel coordinates to 2D world coordinates.
+    ///
+    /// INVARIANT: `Expand`/`Fit`/`Cover` aspect math and `vp` rect must match `flopr_render::ortho2d_half_extents`
+    /// and `flopr_render::compute_camera` so editor and script picking align with rendered frames.
     pub fn screen_to_world_2d(
         &self,
         viewport_px: [f32; 2],
@@ -2104,6 +2303,71 @@ pub fn overlap_circle_obb_2d(
     let lx = dx * cos + dy * sin;
     let ly = -dx * sin + dy * cos;
     overlap_circle_aabb_2d([lx, ly], r, [0.0, 0.0], bhe)
+}
+
+pub fn collide_aabb_aabb_2d(
+    c1: [f32; 2],
+    he1: [f32; 2],
+    c2: [f32; 2],
+    he2: [f32; 2],
+) -> Option<([f32; 2], f32)> {
+    let dx = c1[0] - c2[0];
+    let dy = c1[1] - c2[1];
+    let px = (he1[0] + he2[0]) - dx.abs();
+    let py = (he1[1] + he2[1]) - dy.abs();
+    if px <= 0.0 || py <= 0.0 {
+        return None;
+    }
+    if px < py {
+        let sign = if dx >= 0.0 { 1.0 } else { -1.0 };
+        Some(([sign, 0.0], px))
+    } else {
+        let sign = if dy >= 0.0 { 1.0 } else { -1.0 };
+        Some(([0.0, sign], py))
+    }
+}
+
+pub fn collide_circle_circle_2d(
+    c1: [f32; 2],
+    r1: f32,
+    c2: [f32; 2],
+    r2: f32,
+) -> Option<([f32; 2], f32)> {
+    collide_circle_circle(c1, r1, c2, r2)
+}
+
+pub fn collide_circle_aabb_2d(
+    cc: [f32; 2],
+    r: f32,
+    bc: [f32; 2],
+    bhe: [f32; 2],
+) -> Option<([f32; 2], f32)> {
+    collide_circle_box(cc, r, bc, bhe)
+}
+
+pub fn collide_circle_obb_2d(
+    cc: [f32; 2],
+    r: f32,
+    bc: [f32; 2],
+    bhe: [f32; 2],
+    cos: f32,
+    sin: f32,
+) -> Option<([f32; 2], f32)> {
+    collide_circle_obb(cc, r, bc, bhe, cos, sin)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn collide_obb_obb_2d(
+    c1: [f32; 2],
+    he1: [f32; 2],
+    cos1: f32,
+    sin1: f32,
+    c2: [f32; 2],
+    he2: [f32; 2],
+    cos2: f32,
+    sin2: f32,
+) -> Option<([f32; 2], f32)> {
+    collide_obb_obb(c1, he1, cos1, sin1, c2, he2, cos2, sin2)
 }
 
 pub fn overlap_obb_aabb_2d(

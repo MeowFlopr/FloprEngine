@@ -1,3 +1,5 @@
+//! Procedural 2D SDF/vector art generator with layered fills, inner AO, outlines, scatter patterns, and animation frames.
+
 pub mod color;
 pub mod material;
 pub mod render;
@@ -8,9 +10,15 @@ pub use color::{ArtPalette, RgbaF};
 pub use material::{
     ColorStop, DropShadowSpec, FillStyle, InnerAoSpec, OutlineSpec, ShadingMode, SurfaceTexture,
 };
-pub use render::{ArtCanvas, MAX_ART_DIM, RenderedArt, render_spec};
+pub use render::{
+    ArtCanvas, MAX_ART_DIM, RenderedArt, apply_variant, expand_scatter_layers, render_spec,
+    render_spec_with_variants,
+};
 pub use sdf::{Aabb, CornerRadii, SdfNode, SdfShape, Transform2D};
-pub use spec::{ArtAnimationSpec, ArtFrameSpec, ArtKeyframe, ArtLayer, ArtSpec, BlendMode, EasingKind};
+pub use spec::{
+    ArtAnimationSpec, ArtFrameSpec, ArtKeyframe, ArtLayer, ArtSpec, ArtVariant, BlendMode,
+    EasingKind, ScatterSpec,
+};
 
 use thiserror::Error;
 
@@ -205,6 +213,7 @@ mod tests {
             animation: None,
             columns: Some(2),
             post_grain: 0.05,
+            ..Default::default()
         };
 
         let ron = spec.to_ron_pretty().unwrap();
@@ -391,5 +400,116 @@ mod tests {
         assert!(rendered.canvas.get_pixel(frame2_x + 64, 96)[3] > 200);
         assert_eq!(rendered.canvas.get_pixel(frame2_x + 20, 20)[3], 0);
         assert!(rendered.canvas.get_pixel(frame2_x + 20, 100)[3] > 200);
+    }
+
+    #[test]
+    fn scatter_determinism_and_batch_variants() {
+        let scatter = ScatterSpec {
+            name: Some(String::from("pebble")),
+            seed: 42,
+            count: 6,
+            region: [4.0, 4.0, 32.0, 32.0],
+            min_distance: 8.0,
+            scale_range: [0.8, 1.1],
+            rotation_range_deg: [0.0, 45.0],
+            clip_to_previous: false,
+            layers: vec![ArtLayer {
+                name: Some(String::from("dot")),
+                parent: None,
+                pivot: None,
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                clip_to_previous: false,
+                shape: SdfShape::from_node(SdfNode::Circle {
+                    cx: 0.0,
+                    cy: 0.0,
+                    r: 4.0,
+                }),
+                fill: FillStyle::Solid {
+                    color: String::from("gold"),
+                },
+                shading: ShadingMode::Flat,
+                texture: SurfaceTexture::None,
+                outline: None,
+                shadow: None,
+                inner_ao: None,
+            }],
+        };
+
+        let first = expand_scatter_layers(&[scatter.clone()]);
+        let second = expand_scatter_layers(&[scatter.clone()]);
+        assert_eq!(first, second);
+        assert!(!first.is_empty() && first.len() <= 6);
+
+        let mut positions: Vec<[f32; 2]> = Vec::new();
+        for l in &first {
+            let t = l.shape.transform.as_ref().unwrap();
+            assert!(t.translate[0] >= 4.0 && t.translate[0] <= 36.0);
+            assert!(t.translate[1] >= 4.0 && t.translate[1] <= 36.0);
+            for prev in &positions {
+                let dx = t.translate[0] - prev[0];
+                let dy = t.translate[1] - prev[1];
+                assert!((dx * dx + dy * dy).sqrt() >= 8.0 - 1e-3);
+            }
+            positions.push(t.translate);
+        }
+
+        let mut color_overrides = HashMap::new();
+        color_overrides.insert(String::from("core"), String::from("crimson"));
+        let spec = ArtSpec {
+            width: 128,
+            height: 128,
+            ssaa: 1,
+            palette: Some(String::from("fantasy")),
+            layers: vec![ArtLayer {
+                name: Some(String::from("core")),
+                parent: None,
+                pivot: None,
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                clip_to_previous: false,
+                shape: SdfShape::from_node(SdfNode::Circle {
+                    cx: 64.0,
+                    cy: 64.0,
+                    r: 32.0,
+                }),
+                fill: FillStyle::Solid {
+                    color: String::from("cobalt"),
+                },
+                shading: ShadingMode::Flat,
+                texture: SurfaceTexture::None,
+                outline: None,
+                shadow: None,
+                inner_ao: None,
+            }],
+            scatters: vec![scatter],
+            variants: vec![ArtVariant {
+                suffix: String::from("_fire"),
+                palette: None,
+                color_overrides,
+                hide_layers: Vec::new(),
+                show_layers: Vec::new(),
+            }],
+            ..Default::default()
+        };
+
+        let (base, variants) = render_spec_with_variants(&spec).unwrap();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].0, "_fire");
+        let mut scatter_drawn = false;
+        for y in 4..36 {
+            for x in 4..36 {
+                if base.canvas.get_pixel(x, y)[3] > 100 {
+                    scatter_drawn = true;
+                }
+            }
+        }
+        assert!(scatter_drawn);
+        let base_px = base.canvas.get_pixel(64, 64);
+        let var_px = variants[0].1.canvas.get_pixel(64, 64);
+        assert!(base_px[2] > base_px[0]);
+        assert!(var_px[0] > var_px[2]);
     }
 }

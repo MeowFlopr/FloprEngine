@@ -3,9 +3,11 @@ use crate::color::{
     ArtPalette, RgbaF, derive_outline_color, derive_shadow_tint, lerp_rgba, linear_to_rgba_u8,
     rgba_u8_to_linear,
 };
-use crate::material::{apply_surface_texture, shade_pixel, smoothstep, value_noise};
+use crate::material::{
+    FillStyle, apply_surface_texture, shade_pixel, smoothstep, value_noise,
+};
 use crate::sdf::Transform2D;
-use crate::spec::{ArtFrameSpec, ArtLayer, ArtSpec, BlendMode};
+use crate::spec::{ArtFrameSpec, ArtLayer, ArtSpec, ArtVariant, BlendMode, ScatterSpec};
 use glam::{Affine2, Vec2};
 use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
 use std::collections::HashMap;
@@ -236,7 +238,11 @@ fn render_frame_canvas(
     let mut fb = vec![bg_col; total_ssaa];
     let mut prev_alpha = vec![0.0_f32; total_ssaa];
 
+    let expanded_scatters = expand_scatter_layers(&spec.scatters);
     let mut all_layers: Vec<&ArtLayer> = spec.layers.iter().collect();
+    for sl in &expanded_scatters {
+        all_layers.push(sl);
+    }
     if let Some(f) = frame {
         for extra in &f.extra_layers {
             all_layers.push(extra);
@@ -550,4 +556,169 @@ pub fn render_spec(spec: &ArtSpec) -> Result<RenderedArt, ArtError> {
         sheet_grid: [cols, rows],
         frame_count: frames.len(),
     })
+}
+
+fn scatter_next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn scatter_next_f32(state: &mut u64) -> f32 {
+    let v = (scatter_next_u64(state) >> 40) as u32;
+    (v as f32) / ((1u32 << 24) as f32)
+}
+
+pub fn expand_scatter_layers(scatters: &[ScatterSpec]) -> Vec<ArtLayer> {
+    let mut out = Vec::new();
+    for scatter in scatters {
+        if scatter.layers.is_empty() || scatter.count == 0 {
+            continue;
+        }
+        let target_count = scatter.count.clamp(1, 512) as usize;
+        let max_attempts = target_count.saturating_mul(24).max(32);
+        let [rx, ry, rw, rh] = scatter.region;
+        let w = rw.max(0.0);
+        let h = rh.max(0.0);
+        let min_d2 = scatter.min_distance.max(0.0).powi(2);
+        let s_min = scatter.scale_range[0].min(scatter.scale_range[1]);
+        let s_max = scatter.scale_range[0].max(scatter.scale_range[1]);
+        let r_min = scatter.rotation_range_deg[0].min(scatter.rotation_range_deg[1]);
+        let r_max = scatter.rotation_range_deg[0].max(scatter.rotation_range_deg[1]);
+        let mut rng = scatter.seed.max(1);
+        let mut placed: Vec<[f32; 2]> = Vec::with_capacity(target_count);
+
+        for _ in 0..max_attempts {
+            if placed.len() >= target_count {
+                break;
+            }
+            let px = rx + scatter_next_f32(&mut rng) * w;
+            let py = ry + scatter_next_f32(&mut rng) * h;
+            if min_d2 > 0.0
+                && placed.iter().any(|p| {
+                    let dx = p[0] - px;
+                    let dy = p[1] - py;
+                    dx * dx + dy * dy < min_d2
+                })
+            {
+                continue;
+            }
+            let idx = placed.len();
+            placed.push([px, py]);
+            let s = s_min + scatter_next_f32(&mut rng) * (s_max - s_min);
+            let rot = r_min + scatter_next_f32(&mut rng) * (r_max - r_min);
+            for tpl in &scatter.layers {
+                let mut layer = tpl.clone();
+                layer.clip_to_previous = layer.clip_to_previous || scatter.clip_to_previous;
+                layer.shape.transform = Some(match layer.shape.transform.take() {
+                    Some(mut t) => {
+                        t.translate[0] += px;
+                        t.translate[1] += py;
+                        t.rotate_deg += rot;
+                        t.scale[0] *= s;
+                        t.scale[1] *= s;
+                        t
+                    }
+                    None => Transform2D {
+                        translate: [px, py],
+                        rotate_deg: rot,
+                        scale: [s, s],
+                        pivot: Some([0.0, 0.0]),
+                    },
+                });
+                if let Some(ref name) = layer.name {
+                    layer.name = Some(format!("{name}_{idx}"));
+                } else if let Some(ref sname) = scatter.name {
+                    layer.name = Some(format!("{sname}_{idx}"));
+                }
+                out.push(layer);
+            }
+        }
+    }
+    out
+}
+
+fn apply_variant_to_layer(layer: &mut ArtLayer, variant: &ArtVariant) {
+    if let Some(name) = layer.name.as_deref() {
+        if let Some(override_col) = variant.color_overrides.get(name) {
+            match &mut layer.fill {
+                FillStyle::Solid { color } => *color = override_col.clone(),
+                FillStyle::LinearGradient { stops, .. }
+                | FillStyle::RadialGradient { stops, .. } => {
+                    for stop in stops {
+                        if let Some(mapped) = variant.color_overrides.get(&stop.color) {
+                            stop.color = mapped.clone();
+                        }
+                    }
+                }
+            }
+        }
+        if variant.hide_layers.iter().any(|n| n == name) {
+            layer.visible = false;
+        }
+        if variant.show_layers.iter().any(|n| n == name) {
+            layer.visible = true;
+        }
+    }
+    match &mut layer.fill {
+        FillStyle::Solid { color } => {
+            if let Some(mapped) = variant.color_overrides.get(color) {
+                *color = mapped.clone();
+            }
+        }
+        FillStyle::LinearGradient { stops, .. } | FillStyle::RadialGradient { stops, .. } => {
+            for stop in stops {
+                if let Some(mapped) = variant.color_overrides.get(&stop.color) {
+                    stop.color = mapped.clone();
+                }
+            }
+        }
+    }
+    if let Some(outline) = &mut layer.outline
+        && let Some(col) = &mut outline.color
+        && let Some(mapped) = variant.color_overrides.get(col)
+    {
+        *col = mapped.clone();
+    }
+}
+
+pub fn apply_variant(spec: &ArtSpec, variant: &ArtVariant) -> ArtSpec {
+    let mut out = spec.clone();
+    out.variants.clear();
+    if let Some(pal) = &variant.palette {
+        out.palette = Some(pal.clone());
+    }
+    if let Some(bg) = &mut out.background
+        && let Some(mapped) = variant.color_overrides.get(bg)
+    {
+        *bg = mapped.clone();
+    }
+    for layer in &mut out.layers {
+        apply_variant_to_layer(layer, variant);
+    }
+    for scatter in &mut out.scatters {
+        for layer in &mut scatter.layers {
+            apply_variant_to_layer(layer, variant);
+        }
+    }
+    for frame in &mut out.frames {
+        for layer in &mut frame.extra_layers {
+            apply_variant_to_layer(layer, variant);
+        }
+    }
+    out
+}
+
+pub fn render_spec_with_variants(
+    spec: &ArtSpec,
+) -> Result<(RenderedArt, Vec<(String, RenderedArt)>), ArtError> {
+    let base = render_spec(spec)?;
+    let mut variants = Vec::with_capacity(spec.variants.len());
+    for v in &spec.variants {
+        let v_spec = apply_variant(spec, v);
+        variants.push((v.suffix.clone(), render_spec(&v_spec)?));
+    }
+    Ok((base, variants))
 }

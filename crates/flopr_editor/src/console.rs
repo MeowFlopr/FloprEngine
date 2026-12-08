@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::icon::Icon;
 use crate::{EditorApp, MUTED};
 use egui::{Color32, RichText};
@@ -19,7 +20,7 @@ impl EditorApp {
                 Icon::Search.show(ui, MUTED);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.log_search)
-                        .hint_text("Filter logs…")
+                        .hint_text(tr("Filter logs…"))
                         .desired_width(ui.available_width()),
                 );
             },

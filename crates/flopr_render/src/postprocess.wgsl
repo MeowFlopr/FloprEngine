@@ -21,6 +21,9 @@ var lightmap_tex: texture_2d<f32>;
 @group(0) @binding(3)
 var pp_sampler: sampler;
 
+@group(0) @binding(4)
+var bloom_tex: texture_2d<f32>;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -54,22 +57,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (pp.bloom_intensity > 0.001) {
-        let step_uv = pp.texel_size * 2.5;
-        var bloom = vec3<f32>(0.0);
-        let offsets = array<vec2<f32>, 4>(
-            vec2<f32>(step_uv.x, 0.0),
-            vec2<f32>(-step_uv.x, 0.0),
-            vec2<f32>(0.0, step_uv.y),
-            vec2<f32>(0.0, -step_uv.y),
-        );
-        for (var i = 0; i < 4; i = i + 1) {
-            let s = textureSample(scene_tex, pp_sampler, clamp(uv + offsets[i], vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
-            let lum = dot(s, vec3<f32>(0.2126, 0.7152, 0.0722));
-            if (lum > pp.bloom_threshold) {
-                bloom = bloom + s * (lum - pp.bloom_threshold);
-            }
-        }
-        color = vec4<f32>(color.rgb + bloom * (0.25 * pp.bloom_intensity), color.a);
+        let bloom = textureSample(bloom_tex, pp_sampler, uv).rgb;
+        color = vec4<f32>(color.rgb + bloom * pp.bloom_intensity, color.a);
     }
 
     if (pp.vignette > 0.001) {

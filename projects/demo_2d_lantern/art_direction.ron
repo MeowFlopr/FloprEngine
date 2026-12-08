@@ -1,0 +1,32 @@
+(
+    genre: "2D Atmospheric Pixel-Art Platformer",
+    visual_style: "Warm subterranean clockwork foundry pixel art with dynamic lantern lighting",
+    ui_archetype: "handcrafted_nineslice",
+    palette: (
+        background: "#13161d",
+        surface: "#1f2430",
+        primary_accent: "#f4a246",
+        secondary_accent: "#38b2ac",
+        text_primary: "#f4efe4",
+        text_muted: "#9aa5b4",
+    ),
+    typography: (
+        heading_font: "assets/fonts/Manrope-SemiBold.ttf",
+        body_font: "assets/fonts/Manrope-SemiBold.ttf",
+        style_notes: "Crisp pixel-art world with handcrafted brass 9-slice HUD frames and Manrope SemiBold readouts",
+    ),
+    forbidden_patterns: [
+        "dark_translucent_saas_card",
+        "purple_indigo_neon_default",
+        "eyebrow_pill_plus_2line_title_clone",
+        "uniform_plastic_roughness",
+        "static_1frame_characters",
+    ],
+    motion_budget: (
+        require_ui_transitions: true,
+        require_character_animations: true,
+        require_scene_transitions: true,
+    ),
+    scale_unit: "16px = 1 tile",
+    notes: "",
+)

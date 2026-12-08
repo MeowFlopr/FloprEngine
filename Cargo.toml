@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/flopr_core",
+    "crates/flopr_physics3d",
     "crates/flopr_script",
     "crates/flopr_render",
     "crates/flopr_audio",
@@ -9,14 +10,16 @@ members = [
     "crates/flopr_music",
     "crates/flopr_pixel",
     "crates/flopr_art",
+    "crates/flopr_mesh",
     "crates/flopr_mcp",
     "crates/flopr_editor",
+    "crates/flopr_installer",
     "crates/flopr_player",
 ]
 
 [workspace.package]
 edition = "2024"
-version = "0.3.0"
+version = "0.5.0"
 license = "MIT"
 
 [workspace.dependencies]
@@ -29,7 +32,7 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 gilrs = "0.11"
 glam = { version = "0.34", features = ["serde"] }
 hecs = "0.11"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pollster = "1.0"
 rhai = "1.27"
 rodio = { version = "0.22", default-features = false, features = ["playback", "wav", "vorbis"] }

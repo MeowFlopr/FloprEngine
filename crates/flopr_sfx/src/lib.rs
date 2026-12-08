@@ -1,3 +1,5 @@
+//! Procedural audio synthesizer for game sound effects (oscillators, modal resonators, envelopes, filters, and `.sfx.ron` presets).
+
 pub mod buffer;
 pub mod dsp;
 pub mod envelope;

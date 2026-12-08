@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::{ACCENT, BORDER, EditorApp, MUTED, PRIMARY};
 use egui::{Color32, RichText, Stroke, Vec2};
 use flopr_core::LogLevel;
@@ -762,7 +763,7 @@ fn edit_layer_source_ui(ui: &mut egui::Ui, layer_idx: usize, source: &mut Source
             stereo,
         } => {
             ui.horizontal(|ui| {
-                ui.label("Color:");
+                ui.label(tr("Color:"));
                 for c in [
                     NoiseColor::White,
                     NoiseColor::Pink,
@@ -859,7 +860,7 @@ fn edit_layer_source_ui(ui: &mut egui::Ui, layer_idx: usize, source: &mut Source
             exciter_ms,
         } => {
             ui.horizontal(|ui| {
-                ui.label("Material:");
+                ui.label(tr("Material:"));
                 egui::ComboBox::from_id_salt(format!("modal_mat_{layer_idx}"))
                     .selected_text(modal_label(*material))
                     .width(96.0)
@@ -955,7 +956,7 @@ fn edit_layer_source_ui(ui: &mut egui::Ui, layer_idx: usize, source: &mut Source
                     egui::DragValue::new(pick_position)
                         .speed(0.02)
                         .range(0.05..=0.95)
-                        .prefix("Pick "),
+                        .prefix(tr("Pick ")),
                 );
                 let rbr = ui.add(
                     egui::DragValue::new(brightness)
@@ -1162,7 +1163,7 @@ fn edit_effect_ui(ui: &mut egui::Ui, id_salt: &str, fx: &mut EffectSpec) -> (boo
                     || rfb.drag_stopped()
                     || rdp.drag_stopped()
                     || rm.drag_stopped();
-                if ui.checkbox(ping_pong, "Ping-Pong").changed() {
+                if ui.checkbox(ping_pong, tr("Ping-Pong")).changed() {
                     changed = true;
                     discrete = true;
                 }
@@ -1371,7 +1372,7 @@ fn draw_waveform_widget(ui: &mut egui::Ui, rendered: Option<&RenderedSfx>) -> bo
         }
     }
 
-    resp.on_hover_text("Click waveform or press Space to play").clicked()
+    resp.on_hover_text(tr("Click waveform or press Space to play")).clicked()
 }
 
 fn normalize_sfx_rel_path(raw: &str, default_name: &str) -> String {
@@ -1467,7 +1468,7 @@ impl EditorApp {
             play_requested = true;
         }
 
-        egui::Window::new("SFX Studio")
+        egui::Window::new(tr("SFX Studio"))
             .open(&mut open)
             .default_size([920.0, 620.0])
             .min_size([680.0, 480.0])
@@ -1475,11 +1476,11 @@ impl EditorApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("sfx_editor_open_ron")
-                        .selected_text("Open .sfx.ron...")
+                        .selected_text(tr("Open .sfx.ron..."))
                         .width(150.0)
                         .show_ui(ui, |ui| {
                             if ron_specs.is_empty() {
-                                ui.weak("No .sfx.ron files in project");
+                                ui.weak(tr("No .sfx.ron files in project"));
                             }
                             for r in &ron_specs {
                                 if ui.button(r).clicked() {
@@ -1489,21 +1490,21 @@ impl EditorApp {
                             }
                         });
                     ui.separator();
-                    ui.label("Path:");
+                    ui.label(tr("Path:"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.sfx_editor.save_path)
                             .desired_width(210.0),
                     );
                     if ui
-                        .add(egui::Button::new("Save WAV").fill(PRIMARY))
+                        .add(egui::Button::new(tr("Save WAV")).fill(PRIMARY))
                         .clicked()
                     {
                         save_wav_requested = true;
                     }
-                    if ui.button("Save .sfx.ron").clicked() {
+                    if ui.button(tr("Save .sfx.ron")).clicked() {
                         save_ron_requested = true;
                     }
-                    if ui.button("Save x4 WAV").clicked() {
+                    if ui.button(tr("Save x4 WAV")).clicked() {
                         save_vars_requested = true;
                     }
                     if !self.sfx_editor.status.is_empty() {
@@ -1523,7 +1524,7 @@ impl EditorApp {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add(egui::Button::new("Play (Space)").fill(PRIMARY))
+                                    .add(egui::Button::new(tr("Play (Space)")).fill(PRIMARY))
                                     .clicked()
                                 {
                                     play_requested = true;
@@ -1549,7 +1550,7 @@ impl EditorApp {
                                 if ui
                                     .add_enabled(
                                         !self.sfx_editor.undo_stack.is_empty(),
-                                        egui::Button::new("Undo"),
+                                        egui::Button::new(tr("Undo")),
                                     )
                                     .clicked()
                                     && self.sfx_editor.undo()
@@ -1560,7 +1561,7 @@ impl EditorApp {
                                 if ui
                                     .add_enabled(
                                         !self.sfx_editor.redo_stack.is_empty(),
-                                        egui::Button::new("Redo"),
+                                        egui::Button::new(tr("Redo")),
                                     )
                                     .clicked()
                                     && self.sfx_editor.redo()
@@ -1568,7 +1569,7 @@ impl EditorApp {
                                 {
                                     play_requested = true;
                                 }
-                                ui.checkbox(&mut self.sfx_editor.auto_play, "Auto-play");
+                                ui.checkbox(&mut self.sfx_editor.auto_play, tr("Auto-play"));
                             });
 
                             ui.separator();
@@ -1869,7 +1870,7 @@ impl EditorApp {
                                     let mut discrete = false;
 
                                     ui.horizontal(|ui| {
-                                        if ui.checkbox(&mut layer.enabled, "Enabled").changed() {
+                                        if ui.checkbox(&mut layer.enabled, tr("Enabled")).changed() {
                                             changed = true;
                                             discrete = true;
                                         }
@@ -2071,7 +2072,7 @@ impl EditorApp {
                                             {
                                                 swap_action = Some((idx, idx + 1));
                                             }
-                                            if ui.small_button("Remove").clicked() {
+                                            if ui.small_button(tr("Remove")).clicked() {
                                                 remove_idx = Some(idx);
                                             }
                                         });

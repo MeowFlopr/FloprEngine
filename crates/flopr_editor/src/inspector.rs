@@ -1,9 +1,10 @@
+use crate::locale::tr;
 use crate::icon::{Icon, icon_button};
 use crate::{EditorApp, MUTED, ParamKind, editor_panel, heading};
 use flopr_core::{
     AnimClip, AnimEvent, AnimKeyframe, AnimTrack, AnimTrackTarget, AnimationPlayer, BlendMode2D,
     Camera, CameraMode, Collider2D, ColliderShape2D, EasingKind, EntityData, KeyframeValue,
-    LogLevel, Mesh3D, MeshKind, ParticleEmitter2D, PointLight2D, RigidBody2D, Script, ScriptValue,
+    LogLevel, Mesh3D, ParticleEmitter2D, PointLight2D, RigidBody2D, Script, ScriptValue,
     Sprite2D, SpriteAnimClip, SpriteAnimation, TileMap2D, UiAnchor, UiElement, UiKind, UiTextAlign,
     Velocity,
 };
@@ -12,15 +13,14 @@ use std::collections::BTreeMap;
 impl EditorApp {
     pub(crate) fn draw_inspector(&mut self, ui: &mut egui::Ui) {
         let max_width = (ui.available_width() * 0.46).max(252.0);
-        egui::Panel::right("inspector")
+        let panel = egui::Panel::right("inspector")
             .show_separator_line(false)
             .default_size(322.0)
-            .size_range(252.0..=max_width)
-            .frame(editor_panel())
-            .show(ui, |ui| {
+            .size_range(252.0..=max_width);
+        crate::theme::show_dock_panel(panel, editor_panel(), ui, |ui| {
                 ui.horizontal(|ui| {
                     Icon::Inspector.show(ui, MUTED);
-                    ui.label(heading("Inspector", 15.0));
+                    ui.label(heading(tr("Inspector"), 15.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .selectable_label(self.selected_id.is_none(), "Scene")
@@ -46,6 +46,9 @@ impl EditorApp {
                     || data.particles.is_some()
                     || data.script.is_some()
                     || data.ui.is_some()
+                    || data.material3d.is_some()
+                    || data.billboard3d.is_some()
+                    || data.particles3d.is_some()
                 {
                     self.collect_project_assets()
                 } else {
@@ -84,7 +87,7 @@ impl EditorApp {
                                         undo_needed |= self.track_inspector_edit(&response);
                                         ui.end_row();
                                     }
-                                    ui.weak("Parent");
+                                    ui.weak(tr("Parent"));
                                     let parent_label = data
                                         .parent
                                         .and_then(|pid| {
@@ -147,7 +150,7 @@ impl EditorApp {
                                     ui.end_row();
                                 });
                             ui.horizontal(|ui| {
-                                let active_changed = ui.checkbox(&mut data.active, "Active").changed();
+                                let active_changed = ui.checkbox(&mut data.active, tr("Active")).changed();
                                 let persist_changed =
                                     ui.checkbox(&mut data.persistent, "Persistent").changed();
                                 changed |= active_changed || persist_changed;
@@ -155,7 +158,7 @@ impl EditorApp {
                             });
                             ui.add_space(4.0);
 
-                            egui::CollapsingHeader::new(heading("Transform", 14.0))
+                            egui::CollapsingHeader::new(heading(tr("Transform"), 14.0))
                                 .default_open(true)
                                 .show(ui, |ui| {
                                     let axis_width =
@@ -187,10 +190,28 @@ impl EditorApp {
                                                 ui.end_row();
                                             }
                                         });
+                                    if self.runtime.world.view_mode == flopr_core::ViewMode::Mode3D
+                                        && (data.mesh.is_some() || data.collider3d.is_some())
+                                        && ui.small_button("Snap to Surface").clicked()
+                                    {
+                                        let _ = self.runtime.world.update_entity_data(data.clone());
+                                        if self
+                                            .runtime
+                                            .world
+                                            .snap_entity_to_surface_3d(data.id, 0.0)
+                                            .is_some()
+                                            && let Some(snapped) =
+                                                self.runtime.world.get_entity_data(data.id)
+                                        {
+                                            data.transform.position = snapped.transform.position;
+                                        }
+                                        undo_needed = true;
+                                        changed = true;
+                                    }
                                 });
 
                             if data.camera.is_some() {
-                                egui::CollapsingHeader::new(heading("Camera", 14.0))
+                                egui::CollapsingHeader::new(heading(tr("Camera"), 14.0))
                                     .default_open(true)
                                     .show(ui, |ui| {
                                         if let Some(ref mut cam) = data.camera {
@@ -201,7 +222,7 @@ impl EditorApp {
                                                 changed |= active_changed;
                                                 undo_needed |= active_changed;
                                                 ui.horizontal(|ui| {
-                                                    ui.weak("Clear Color");
+                                                    ui.weak(tr("Clear Color"));
                                                     changed |=
                                                         edit_srgb_rgba(ui, &mut cam.clear_color);
                                                 });
@@ -350,7 +371,8 @@ impl EditorApp {
                                                         )
                                                         .changed();
                                                     changed |= edit_vec3(ui, "Target", target, 0.1);
-                                                    if ui.button("Switch to Ortho2D").clicked() {
+                                                    changed |= crate::editor3d::inspector3d::draw_camera3d_extra(ui, cam);
+                                                    if ui.button(tr("Switch to Ortho2D")).clicked() {
                                                         cam.mode =
                                                             CameraMode::Ortho2D { zoom: 1.0 };
                                                         undo_needed = true;
@@ -361,7 +383,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -397,7 +419,7 @@ impl EditorApp {
                                             changed |= ui
                                                 .add(
                                                     egui::DragValue::new(&mut sp.layer)
-                                                        .prefix("Layer: "),
+                                                        .prefix(tr("Layer: ")),
                                                 )
                                                 .changed();
 
@@ -448,7 +470,7 @@ impl EditorApp {
                                                     };
                                                     changed = true;
                                                 }
-                                                if ui.button("Edit").clicked() {
+                                                if ui.button(tr("Edit")).clicked() {
                                                     open_in_sprite_editor = true;
                                                 }
                                             });
@@ -459,16 +481,16 @@ impl EditorApp {
 
                                             ui.horizontal(|ui| {
                                                 changed |=
-                                                    ui.checkbox(&mut sp.flip_x, "Flip X").changed();
+                                                    ui.checkbox(&mut sp.flip_x, tr("Flip X")).changed();
                                                 changed |=
-                                                    ui.checkbox(&mut sp.flip_y, "Flip Y").changed();
+                                                    ui.checkbox(&mut sp.flip_y, tr("Flip Y")).changed();
                                                 changed |= ui
                                                     .checkbox(&mut sp.pixel_art, "Pixel Art")
                                                     .changed();
                                             });
 
                                             ui.horizontal(|ui| {
-                                                ui.label("Grid:");
+                                                ui.label(tr("Grid:"));
                                                 changed |= ui
                                                     .add(
                                                         egui::DragValue::new(&mut sp.sheet_grid[0])
@@ -486,7 +508,7 @@ impl EditorApp {
                                                 changed |= ui
                                                     .add(
                                                         egui::DragValue::new(&mut sp.frame)
-                                                            .prefix("Frame:"),
+                                                            .prefix(tr("Frame:")),
                                                     )
                                                     .changed();
                                             });
@@ -615,7 +637,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -641,6 +663,9 @@ impl EditorApp {
                                                     .changed();
                                                 changed |= ui
                                                     .checkbox(&mut em.local_space, "Local")
+                                                    .changed();
+                                                changed |= ui
+                                                    .checkbox(&mut em.auto_despawn, "Auto-Despawn")
                                                     .changed();
                                             });
                                             ui.horizontal(|ui| {
@@ -766,7 +791,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -879,7 +904,7 @@ impl EditorApp {
                                                         changed |= ui
                                                             .checkbox(&mut clip.looping, "L")
                                                             .changed();
-                                                        if ui.small_button("Play").clicked() {
+                                                        if ui.small_button(tr("Play")).clicked() {
                                                             play_clip_req = Some(cname.clone());
                                                         }
                                                         if ui.small_button("X").clicked() {
@@ -910,7 +935,7 @@ impl EditorApp {
                                                     .desired_width(110.0)
                                                     .hint_text("clip name"),
                                                 );
-                                                if ui.button("+ Clip").clicked()
+                                                if ui.button(tr("+ Clip")).clicked()
                                                     && !self.new_clip_name.trim().is_empty()
                                                 {
                                                     let name =
@@ -932,7 +957,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -951,7 +976,7 @@ impl EditorApp {
                                         if let Some(ref mut ap) = data.anim_player {
                                             ui.horizontal(|ui| {
                                                 let p_ch =
-                                                    ui.checkbox(&mut ap.playing, "Playing").changed();
+                                                    ui.checkbox(&mut ap.playing, tr("Playing")).changed();
                                                 changed |= p_ch;
                                                 undo_needed |= p_ch;
                                                 let s_resp = ui.add(
@@ -1092,7 +1117,7 @@ impl EditorApp {
                                                     .desired_width(110.0)
                                                     .hint_text("clip name"),
                                                 );
-                                                if ui.button("+ Clip").clicked()
+                                                if ui.button(tr("+ Clip")).clicked()
                                                     && !self.new_clip_name.trim().is_empty()
                                                 {
                                                     let name =
@@ -1117,7 +1142,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -1140,7 +1165,7 @@ impl EditorApp {
                                                     .changed();
                                                 changed |= en_ch;
                                                 undo_needed |= en_ch;
-                                                ui.weak("Color:");
+                                                ui.weak(tr("Color:"));
                                                 changed |= edit_srgb_rgb(ui, &mut light.color);
                                             });
                                             ui.horizontal(|ui| {
@@ -1160,10 +1185,36 @@ impl EditorApp {
                                                 undo_needed |= self.track_inspector_edit(&i_resp)
                                                     || self.track_inspector_edit(&r_resp);
                                             });
+                                            ui.horizontal(|ui| {
+                                                let c_resp = ui.add(
+                                                    egui::DragValue::new(&mut light.cone_angle_deg)
+                                                        .speed(1.0)
+                                                        .range(0.0..=360.0)
+                                                        .prefix("Cone: "),
+                                                );
+                                                let d_resp = ui.add(
+                                                    egui::DragValue::new(&mut light.direction_deg)
+                                                        .speed(1.0)
+                                                        .range(-360.0..=360.0)
+                                                        .prefix("Dir: "),
+                                                );
+                                                let s_resp = ui.add(
+                                                    egui::DragValue::new(&mut light.cone_softness)
+                                                        .speed(0.02)
+                                                        .range(0.0..=1.0)
+                                                        .prefix("Soft: "),
+                                                );
+                                                changed |= c_resp.changed()
+                                                    || d_resp.changed()
+                                                    || s_resp.changed();
+                                                undo_needed |= self.track_inspector_edit(&c_resp)
+                                                    || self.track_inspector_edit(&d_resp)
+                                                    || self.track_inspector_edit(&s_resp);
+                                            });
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -1209,7 +1260,7 @@ impl EditorApp {
                                                     }
                                                 });
                                             ui.horizontal(|ui| {
-                                                ui.label("Grid:");
+                                                ui.label(tr("Grid:"));
                                                 changed |= ui
                                                     .add(
                                                         egui::DragValue::new(&mut tm.sheet_grid[0])
@@ -1239,9 +1290,9 @@ impl EditorApp {
                                                     .changed();
                                             });
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.weak("Solid IDs:");
+                                                ui.weak(tr("Solid IDs:"));
                                                 if tm.solid_tiles.is_empty() {
-                                                    ui.weak("(All)");
+                                                    ui.weak(tr("(All)"));
                                                 } else {
                                                     let ids: Vec<u32> =
                                                         tm.solid_tiles.iter().copied().collect();
@@ -1274,7 +1325,7 @@ impl EditorApp {
                                             });
                                             ui.horizontal(|ui| {
                                                 ui.label(format!("Tiles: {}", tm.tiles.len()));
-                                                if ui.button("Clear Tiles").clicked()
+                                                if ui.button(tr("Clear Tiles")).clicked()
                                                     && !tm.tiles.is_empty()
                                                 {
                                                     tm.tiles.clear();
@@ -1285,12 +1336,12 @@ impl EditorApp {
                                         }
                                         if let Some(tm_preview) = data.tilemap.clone() {
                                             ui.add_space(4.0);
-                                            ui.weak("Tile Palette (click to paint):");
+                                            ui.weak(tr("Tile Palette (click to paint):"));
                                             self.draw_tile_palette(ui, &tm_preview);
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -1343,7 +1394,7 @@ impl EditorApp {
                                                 changed |= ui
                                                     .add(
                                                         egui::DragValue::new(&mut u.layer)
-                                                            .prefix("Layer: "),
+                                                            .prefix(tr("Layer: ")),
                                                     )
                                                     .changed();
                                                 changed |= ui
@@ -1417,6 +1468,8 @@ impl EditorApp {
                                                                 nine_slice: None,
                                                                 shadow_color: None,
                                                                 shadow_offset: [0.0, 2.0],
+                                                                gradient_bottom_color: None,
+                                                                chamfer: 0.0,
                                                             },
                                                             "ProgressBar" => UiKind::ProgressBar {
                                                                 value: 80.0,
@@ -1454,11 +1507,15 @@ impl EditorApp {
                                                                 spacing: 8.0,
                                                                 padding: [8.0; 4],
                                                                 bg_color: [0.08, 0.10, 0.16, 0.65],
+                                                                align: flopr_core::UiAlign::Start,
+                                                                justify: flopr_core::UiAlign::Start,
                                                             },
                                                             "VBox" => UiKind::VBox {
                                                                 spacing: 8.0,
                                                                 padding: [8.0; 4],
                                                                 bg_color: [0.08, 0.10, 0.16, 0.65],
+                                                                align: flopr_core::UiAlign::Start,
+                                                                justify: flopr_core::UiAlign::Start,
                                                             },
                                                             "Margin" => UiKind::Margin {
                                                                 padding: [12.0; 4],
@@ -1517,6 +1574,8 @@ impl EditorApp {
                                                                 visible_chars: None,
                                                                 shadow_color: None,
                                                                 shadow_offset: [1.0, 1.0],
+                                                                outline_color: None,
+                                                                outline_width: 0.0,
                                                             },
                                                         };
                                                         undo_needed = true;
@@ -1535,7 +1594,39 @@ impl EditorApp {
                                                     nine_slice,
                                                     shadow_color,
                                                     shadow_offset,
+                                                    gradient_bottom_color,
+                                                    chamfer,
                                                 } => {
+                                                    ui.horizontal(|ui| {
+                                                        changed |= ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut u.ui_scale)
+                                                                    .speed(0.02)
+                                                                    .range(0.0..=4.0)
+                                                                    .prefix(tr("UI Scale: ")),
+                                                            )
+                                                            .changed();
+                                                        changed |= ui
+                                                            .add(
+                                                                egui::DragValue::new(chamfer)
+                                                                    .speed(0.5)
+                                                                    .range(0.0..=64.0)
+                                                                    .prefix("Chamfer: "),
+                                                            )
+                                                            .changed();
+                                                        let mut has_grad = gradient_bottom_color.is_some();
+                                                        if ui.checkbox(&mut has_grad, "Grad").changed() {
+                                                            *gradient_bottom_color = if has_grad {
+                                                                Some([color[0] * 0.7, color[1] * 0.7, color[2] * 0.7, color[3]])
+                                                            } else {
+                                                                None
+                                                            };
+                                                            changed = true;
+                                                        }
+                                                        if let Some(gc) = gradient_bottom_color {
+                                                            changed |= edit_srgb_rgba(ui, gc);
+                                                        }
+                                                    });
                                                     ui.horizontal(|ui| {
                                                         ui.label("Fill:");
                                                         changed |= edit_srgb_rgba(ui, color);
@@ -1614,7 +1705,7 @@ impl EditorApp {
                                                     }
                                                     let mut has_shadow = shadow_color.is_some();
                                                     ui.horizontal(|ui| {
-                                                        if ui.checkbox(&mut has_shadow, "Shadow").changed() {
+                                                        if ui.checkbox(&mut has_shadow, tr("Shadow")).changed() {
                                                             *shadow_color = if has_shadow {
                                                                 Some([0.0, 0.0, 0.0, 0.45])
                                                             } else {
@@ -1641,9 +1732,11 @@ impl EditorApp {
                                                     visible_chars,
                                                     shadow_color,
                                                     shadow_offset,
+                                                    outline_color,
+                                                    outline_width,
                                                 } => {
                                                     ui.horizontal(|ui| {
-                                                        ui.label("Text:");
+                                                        ui.label(tr("Text:"));
                                                         changed |=
                                                             ui.text_edit_singleline(text).changed();
                                                     });
@@ -1653,7 +1746,7 @@ impl EditorApp {
                                                                 egui::DragValue::new(font_size)
                                                                     .speed(0.5)
                                                                     .range(8.0..=96.0)
-                                                                    .prefix("Size: "),
+                                                                    .prefix(tr("Size: ")),
                                                             )
                                                             .changed();
                                                         changed |= edit_srgb_rgba(ui, color);
@@ -1696,7 +1789,7 @@ impl EditorApp {
                                                     });
                                                     let mut has_shadow = shadow_color.is_some();
                                                     ui.horizontal(|ui| {
-                                                        if ui.checkbox(&mut has_shadow, "Shadow").changed() {
+                                                        if ui.checkbox(&mut has_shadow, tr("Shadow")).changed() {
                                                             *shadow_color = if has_shadow {
                                                                 Some([0.0, 0.0, 0.0, 0.7])
                                                             } else {
@@ -1712,6 +1805,32 @@ impl EditorApp {
                                                     if shadow_color.is_some() {
                                                         changed |= edit_vec2(ui, "Shadow Off", shadow_offset, 0.25);
                                                     }
+                                                    let mut has_outline = outline_color.is_some();
+                                                    ui.horizontal(|ui| {
+                                                        if ui.checkbox(&mut has_outline, tr("Outline")).changed() {
+                                                            *outline_color = if has_outline {
+                                                                Some([0.0, 0.0, 0.0, 0.9])
+                                                            } else {
+                                                                None
+                                                            };
+                                                            if has_outline && *outline_width < 0.5 {
+                                                                *outline_width = 1.5;
+                                                            }
+                                                            undo_needed = true;
+                                                            changed = true;
+                                                        }
+                                                        if let Some(oc) = outline_color {
+                                                            changed |= edit_srgb_rgba(ui, oc);
+                                                            changed |= ui
+                                                                .add(
+                                                                    egui::DragValue::new(outline_width)
+                                                                        .speed(0.1)
+                                                                        .range(0.0..=8.0)
+                                                                        .prefix("W: "),
+                                                                )
+                                                                .changed();
+                                                        }
+                                                    });
                                                     changed |= edit_ui_font(ui, font, &font_list);
                                                 }
                                                 UiKind::ProgressBar {
@@ -1761,7 +1880,7 @@ impl EditorApp {
                                                     pressed_color,
                                                 } => {
                                                     ui.horizontal(|ui| {
-                                                        ui.label("Text:");
+                                                        ui.label(tr("Text:"));
                                                         changed |=
                                                             ui.text_edit_singleline(text).changed();
                                                     });
@@ -1777,7 +1896,7 @@ impl EditorApp {
                                                                 egui::DragValue::new(font_size)
                                                                     .speed(0.5)
                                                                     .range(8.0..=96.0)
-                                                                    .prefix("Size: "),
+                                                                    .prefix(tr("Size: ")),
                                                             )
                                                             .changed();
                                                         changed |= edit_srgb_rgba(ui, color);
@@ -1952,7 +2071,7 @@ impl EditorApp {
                                                             .add(
                                                                 egui::DragValue::new(frame)
                                                                     .range(0..=4096)
-                                                                    .prefix("Frame: "),
+                                                                    .prefix(tr("Frame: ")),
                                                             )
                                                             .changed();
                                                     });
@@ -1989,11 +2108,13 @@ impl EditorApp {
                                                     spacing,
                                                     padding,
                                                     bg_color,
+                                                    ..
                                                 }
                                                 | UiKind::VBox {
                                                     spacing,
                                                     padding,
                                                     bg_color,
+                                                    ..
                                                 } => {
                                                     ui.horizontal(|ui| {
                                                         changed |= ui
@@ -2186,7 +2307,7 @@ impl EditorApp {
                                                     max_len,
                                                 } => {
                                                     ui.horizontal(|ui| {
-                                                        ui.label("Text:");
+                                                        ui.label(tr("Text:"));
                                                         changed |= ui
                                                             .text_edit_singleline(text)
                                                             .changed();
@@ -2228,7 +2349,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -2245,44 +2366,15 @@ impl EditorApp {
                                     .default_open(true)
                                     .show(ui, |ui| {
                                         if let Some(ref mut m) = data.mesh {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .selectable_label(
-                                                        m.kind == MeshKind::Cube,
-                                                        "Cube",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    m.kind = MeshKind::Cube;
-                                                    changed = true;
-                                                }
-                                                if ui
-                                                    .selectable_label(
-                                                        m.kind == MeshKind::Plane,
-                                                        "Plane",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    m.kind = MeshKind::Plane;
-                                                    changed = true;
-                                                }
-                                                if ui
-                                                    .selectable_label(
-                                                        m.kind == MeshKind::Pyramid,
-                                                        "Pyramid",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    m.kind = MeshKind::Pyramid;
-                                                    changed = true;
-                                                }
-                                            });
-                                            changed |= edit_srgb_rgba(ui, &mut m.color);
-                                            changed |= ui.checkbox(&mut m.unlit, "Unlit").changed();
+                                            changed |= crate::editor3d::inspector3d::draw_mesh3d_inspector(
+                                                ui,
+                                                m,
+                                                &texture_list,
+                                            );
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -2293,6 +2385,15 @@ impl EditorApp {
                                         }
                                     });
                             }
+
+                            crate::editor3d::inspector3d::draw_extra_3d_components(
+                                ui,
+                                &self.runtime.world,
+                                &mut data,
+                                &texture_list,
+                                &mut undo_needed,
+                                &mut changed,
+                            );
 
                             if data.velocity.is_some() {
                                 egui::CollapsingHeader::new(heading("Velocity", 14.0))
@@ -2306,7 +2407,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -2388,14 +2489,14 @@ impl EditorApp {
                                                     egui::DragValue::new(&mut col.restitution)
                                                         .speed(0.02)
                                                         .range(0.0..=1.0)
-                                                        .prefix("Restitution: "),
+                                                        .prefix(tr("Restitution: ")),
                                                 )
                                                 .changed();
                                             ui.horizontal(|ui| {
                                                 changed |= ui
                                                     .add(
                                                         egui::DragValue::new(&mut col.layer)
-                                                            .prefix("Layer: "),
+                                                            .prefix(tr("Layer: ")),
                                                     )
                                                     .changed();
                                                 changed |= ui
@@ -2408,7 +2509,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -2454,7 +2555,7 @@ impl EditorApp {
                                                         egui::DragValue::new(&mut rb.mass)
                                                             .speed(0.05)
                                                             .range(0.01..=1000.0)
-                                                            .prefix("Mass: "),
+                                                            .prefix(tr("Mass: ")),
                                                     )
                                                     .changed();
                                                 changed |= ui
@@ -2462,7 +2563,7 @@ impl EditorApp {
                                                         egui::DragValue::new(&mut rb.friction)
                                                             .speed(0.02)
                                                             .range(0.0..=2.0)
-                                                            .prefix("Friction: "),
+                                                            .prefix(tr("Friction: ")),
                                                     )
                                                     .changed();
                                             });
@@ -2470,7 +2571,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -2483,7 +2584,7 @@ impl EditorApp {
                             }
 
                             if data.script.is_some() {
-                                egui::CollapsingHeader::new(heading("Script (Rhai)", 14.0))
+                                egui::CollapsingHeader::new(heading(tr("Script (Rhai)"), 14.0))
                                     .default_open(true)
                                     .show(ui, |ui| {
                                         if let Some(ref mut sc) = data.script {
@@ -2503,7 +2604,7 @@ impl EditorApp {
                                                 });
                                             changed |=
                                                 ui.text_edit_singleline(&mut sc.path).changed();
-                                            if ui.button("Edit Script").clicked() {
+                                            if ui.button(tr("Edit Script")).clicked() {
                                                 self.open_script_in_editor(&sc.path.clone());
                                             }
 
@@ -2614,7 +2715,7 @@ impl EditorApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Remove")
+                                                egui::Button::new(tr("Remove"))
                                                     .frame_when_inactive(false),
                                             )
                                             .clicked()
@@ -2652,11 +2753,11 @@ impl EditorApp {
                 let mut changed = false;
                 let mut undo_needed = false;
 
-                egui::CollapsingHeader::new(heading("2D Lighting", 14.0))
+                egui::CollapsingHeader::new(heading(tr("2D Lighting"), 14.0))
                     .default_open(true)
                     .show(ui, |ui| {
                         let mut enabled = light2d_ambient.is_some();
-                        if ui.checkbox(&mut enabled, "Enable 2D Lightmap").changed() {
+                        if ui.checkbox(&mut enabled, tr("Enable 2D Lightmap")).changed() {
                             light2d_ambient = if enabled {
                                 Some([0.16, 0.18, 0.26, 1.0])
                             } else {
@@ -2673,7 +2774,7 @@ impl EditorApp {
                         }
                     });
 
-                egui::CollapsingHeader::new(heading("Post-Processing", 14.0))
+                egui::CollapsingHeader::new(heading(tr("Post-Processing"), 14.0))
                     .default_open(true)
                     .show(ui, |ui| {
                         for (label, val, speed, range) in [
@@ -2697,12 +2798,12 @@ impl EditorApp {
                             undo_needed |= self.track_inspector_edit(&resp);
                         }
                         ui.horizontal(|ui| {
-                            ui.weak("Tint:");
+                            ui.weak(tr("Tint:"));
                             changed |= edit_srgb_rgba(ui, &mut post_process.tint);
                         });
                     });
 
-                egui::CollapsingHeader::new(heading("Global / 3D Light", 14.0))
+                egui::CollapsingHeader::new(heading(tr("Global / 3D Light"), 14.0))
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -2722,6 +2823,7 @@ impl EditorApp {
                     self.runtime.world.light_dir = light_dir;
                     self.scene_dirty = true;
                 }
+                crate::editor3d::inspector3d::draw_environment3d_inspector(self, ui);
             });
     }
 
@@ -2738,7 +2840,7 @@ impl EditorApp {
                         ui,
                         |ui| {
                             ui.menu_button((Icon::Plus.atom(), "Add Component"), |ui| {
-                                let mut options = [
+                                let mut all_opts = vec![
                                     ("Sprite2D", data.sprite.is_none()),
                                     ("SpriteAnimation", data.animation.is_none()),
                                     ("AnimationPlayer", data.anim_player.is_none()),
@@ -2747,17 +2849,23 @@ impl EditorApp {
                                     ("PointLight2D", data.light2d.is_none()),
                                     ("UiElement", data.ui.is_none()),
                                     ("Mesh3D", data.mesh.is_none()),
+                                ];
+                                all_opts.extend(
+                                    crate::editor3d::inspector3d::add_component_3d_options(data),
+                                );
+                                all_opts.extend([
                                     ("Velocity", data.velocity.is_none()),
                                     ("Collider2D", data.collider2d.is_none()),
                                     ("RigidBody2D", data.rigidbody2d.is_none()),
                                     ("Camera", data.camera.is_none()),
                                     ("Script (Rhai)", data.script.is_none()),
-                                ]
-                                .into_iter()
-                                .filter(|&(_, missing)| missing)
-                                .peekable();
+                                ]);
+                                let mut options = all_opts
+                                    .into_iter()
+                                    .filter(|&(_, missing)| missing)
+                                    .peekable();
                                 if options.peek().is_none() {
-                                    ui.weak("All components are attached");
+                                    ui.weak(tr("All components are attached"));
                                 }
                                 for (label, _) in options {
                                     if !ui.button(label).clicked() {
@@ -2800,7 +2908,11 @@ impl EditorApp {
                                                 params: BTreeMap::new(),
                                             });
                                         }
-                                        _ => continue,
+                                        _ => {
+                                            if !crate::editor3d::inspector3d::apply_add_component_3d(data, label) {
+                                                continue;
+                                            }
+                                        }
                                     }
                                     changed = true;
                                     ui.close();
@@ -2902,7 +3014,9 @@ fn edit_padding(ui: &mut egui::Ui, pad: &mut [f32; 4]) -> bool {
     changed
 }
 
-fn edit_srgb_rgba(ui: &mut egui::Ui, c: &mut [f32; 4]) -> bool {
+/// Edits an sRGB `[f32; 4]` engine color via `egui`'s sRGBA widget (`color_edit_button_srgba`,
+/// never `rgba_unmultiplied`, to avoid gamma mismatch in the inspector).
+pub(crate) fn edit_srgb_rgba(ui: &mut egui::Ui, c: &mut [f32; 4]) -> bool {
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut srgba = egui::Color32::from_rgba_unmultiplied(
         to_u8(c[0]),
@@ -2920,7 +3034,8 @@ fn edit_srgb_rgba(ui: &mut egui::Ui, c: &mut [f32; 4]) -> bool {
     false
 }
 
-fn edit_srgb_rgb(ui: &mut egui::Ui, c: &mut [f32; 3]) -> bool {
+/// Edits an sRGB `[f32; 3]` engine color via `egui`'s sRGB widget.
+pub(crate) fn edit_srgb_rgb(ui: &mut egui::Ui, c: &mut [f32; 3]) -> bool {
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut srgb = [to_u8(c[0]), to_u8(c[1]), to_u8(c[2])];
     if ui.color_edit_button_srgb(&mut srgb).changed() {

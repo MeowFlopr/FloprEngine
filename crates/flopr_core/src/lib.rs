@@ -1,14 +1,27 @@
+//! Core ECS world, serialized component schemas, 2D physics/UI stepping, and 3D scene data.
+//!
+//! Keeps domain logic decoupled from `wgpu`, `egui`, `rhai`, and `rodio`; stored colors are sRGB `[0.0..1.0]`.
+
+pub mod cinematics;
 pub mod components;
+pub mod controllers;
 pub mod input;
+pub mod narrative;
 pub mod pack;
 pub mod physics;
+pub mod scene3d;
 pub mod tilemap_tools;
 pub mod world;
 
+pub use cinematics::*;
 pub use components::*;
+pub use controllers::*;
+pub use hecs;
 pub use input::*;
+pub use narrative::*;
 pub use pack::*;
 pub use physics::*;
+pub use scene3d::*;
 pub use tilemap_tools::*;
 pub use world::*;
 
@@ -18,7 +31,6 @@ pub const FLOPR_LOGO_256_PNG: &[u8] = include_bytes!("../../../assets/brand/flop
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
     #[test]
     fn scene_round_trip_preserves_entities() {
@@ -228,9 +240,104 @@ mod tests {
     #[test]
     fn arena_3d_ron_backward_compatible() {
         let mut world = EngineWorld::new();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../projects/demo_sandbox/scenes/arena_3d.ron");
-        world.load_scene_file(path).unwrap();
+        let legacy_ron = r#"(
+    name: "Arena3D",
+    view_mode: Mode3D,
+    ambient_color: (0.24, 0.26, 0.34),
+    light_dir: (-0.5, -0.8, -0.4),
+    entities: [
+        (
+            id: 1,
+            name: "Camera3D",
+            tag: "camera",
+            active: true,
+            transform: (
+                position: (5.5, 4.2, 7.5),
+                rotation_deg: (0.0, 0.0, 0.0),
+                scale: (1.0, 1.0, 1.0),
+            ),
+            sprite: None,
+            mesh: None,
+            velocity: None,
+            collider2d: None,
+            camera: Some((
+                mode: Perspective3D(fov_deg: 55.0, target: (0.0, 0.8, 0.0)),
+                active: true,
+                clear_color: (0.06, 0.08, 0.13, 1.0),
+            )),
+            script: None,
+        ),
+        (
+            id: 2,
+            name: "Floor3D",
+            tag: "world",
+            active: true,
+            transform: (
+                position: (0.0, 0.0, 0.0),
+                rotation_deg: (0.0, 0.0, 0.0),
+                scale: (12.0, 1.0, 12.0),
+            ),
+            sprite: None,
+            mesh: Some((
+                kind: Plane,
+                color: (0.24, 0.28, 0.36, 1.0),
+                unlit: false,
+            )),
+            velocity: None,
+            collider2d: None,
+            camera: None,
+            script: None,
+        ),
+        (
+            id: 3,
+            name: "HeroCube",
+            tag: "prop",
+            active: true,
+            transform: (
+                position: (0.0, 1.0, 0.0),
+                rotation_deg: (0.0, 25.0, 0.0),
+                scale: (1.2, 1.2, 1.2),
+            ),
+            sprite: None,
+            mesh: Some((
+                kind: Cube,
+                color: (0.96, 0.45, 0.22, 1.0),
+                unlit: false,
+            )),
+            velocity: None,
+            collider2d: None,
+            camera: None,
+            script: Some((
+                path: "scripts/spinner.rhai",
+            )),
+        ),
+        (
+            id: 4,
+            name: "Monolith",
+            tag: "prop",
+            active: true,
+            transform: (
+                position: (-2.5, 1.1, -1.5),
+                rotation_deg: (0.0, 0.0, 0.0),
+                scale: (1.4, 2.2, 1.4),
+            ),
+            sprite: None,
+            mesh: Some((
+                kind: Pyramid,
+                color: (0.30, 0.78, 0.92, 1.0),
+                unlit: false,
+            )),
+            velocity: None,
+            collider2d: None,
+            camera: None,
+            script: None,
+        ),
+    ],
+)"#;
+        let path = std::env::temp_dir().join(format!("flopr_arena_3d_compat_{}.ron", std::process::id()));
+        std::fs::write(&path, legacy_ron).unwrap();
+        world.load_scene_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
         assert_eq!(world.scene_name, "Arena3D");
         assert_eq!(world.list_entities().len(), 4);
     }
@@ -612,6 +719,8 @@ mod tests {
                 spacing: 12.0,
                 padding: [8.0, 6.0, 8.0, 6.0],
                 bg_color: [0.1, 0.1, 0.1, 0.8],
+                align: UiAlign::Start,
+                justify: UiAlign::Start,
             },
             layer: 0,
             visible: true,
@@ -691,6 +800,122 @@ mod tests {
         assert!(packed_world.find_id_by_name("BtnB").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_hbox_vbox_align_and_justify_layout_rects() {
+        let mut world = EngineWorld::new();
+        world.viewport_size = [800, 600];
+
+        let mut hbox = EntityData::new_empty(0, "CenteredRow");
+        hbox.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [0.0, 0.0],
+            size: [200.0, 80.0],
+            kind: UiKind::HBox {
+                spacing: 10.0,
+                padding: [10.0, 10.0, 10.0, 10.0],
+                bg_color: [0.0; 4],
+                align: UiAlign::Center,
+                justify: UiAlign::Center,
+            },
+            ..Default::default()
+        });
+        let hid = world.spawn_from_data(hbox);
+
+        let mut c1 = EntityData::new_empty(0, "C1");
+        c1.parent = Some(hid);
+        c1.ui = Some(UiElement {
+            offset: [0.0, 0.0],
+            size: [40.0, 20.0],
+            kind: UiKind::Panel {
+                color: [1.0; 4],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                corner_radius: 0.0,
+                texture: None,
+                pixel_art: true,
+                nine_slice: None,
+                shadow_color: None,
+                shadow_offset: [0.0; 2],
+                gradient_bottom_color: None,
+                chamfer: 0.0,
+            },
+            ..Default::default()
+        });
+        let c1_id = world.spawn_from_data(c1);
+
+        let mut c2 = EntityData::new_empty(0, "C2");
+        c2.parent = Some(hid);
+        c2.ui = Some(UiElement {
+            offset: [0.0, 0.0],
+            size: [50.0, 20.0],
+            kind: UiKind::Panel {
+                color: [1.0; 4],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                corner_radius: 0.0,
+                texture: None,
+                pixel_art: true,
+                nine_slice: None,
+                shadow_color: None,
+                shadow_offset: [0.0; 2],
+                gradient_bottom_color: None,
+                chamfer: 0.0,
+            },
+            ..Default::default()
+        });
+        let c2_id = world.spawn_from_data(c2);
+
+        let mut vbox = EntityData::new_empty(0, "StretchCol");
+        vbox.ui = Some(UiElement {
+            anchor: UiAnchor::TopLeft,
+            offset: [0.0, 100.0],
+            size: [120.0, 140.0],
+            kind: UiKind::VBox {
+                spacing: 10.0,
+                padding: [10.0, 10.0, 10.0, 10.0],
+                bg_color: [0.0; 4],
+                align: UiAlign::Stretch,
+                justify: UiAlign::End,
+            },
+            ..Default::default()
+        });
+        let vid = world.spawn_from_data(vbox);
+
+        let mut vchild = EntityData::new_empty(0, "VChild");
+        vchild.parent = Some(vid);
+        vchild.ui = Some(UiElement {
+            offset: [0.0, 0.0],
+            size: [30.0, 40.0],
+            kind: UiKind::Panel {
+                color: [1.0; 4],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                corner_radius: 0.0,
+                texture: None,
+                pixel_art: true,
+                nine_slice: None,
+                shadow_color: None,
+                shadow_offset: [0.0; 2],
+                gradient_bottom_color: None,
+                chamfer: 0.0,
+            },
+            ..Default::default()
+        });
+        let vchild_id = world.spawn_from_data(vchild);
+
+        let rects = world.resolve_all_ui_rects(800.0, 600.0);
+        let (r1, _) = rects[&c1_id];
+        let (r2, _) = rects[&c2_id];
+        assert!((r1[0] - 50.0).abs() < 1e-3, "r1={r1:?}");
+        assert!((r1[1] - 30.0).abs() < 1e-3, "r1={r1:?}");
+        assert!((r2[0] - 100.0).abs() < 1e-3, "r2={r2:?}");
+
+        let (rv, _) = rects[&vchild_id];
+        assert!((rv[0] - 10.0).abs() < 1e-3, "rv={rv:?}");
+        assert!((rv[2] - 100.0).abs() < 1e-3, "rv={rv:?}");
+        assert!((rv[1] - 190.0).abs() < 1e-3, "rv={rv:?}");
     }
 
     #[test]
@@ -785,6 +1010,8 @@ mod tests {
                 nine_slice: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                gradient_bottom_color: None,
+                chamfer: 0.0,
             },
             ..Default::default()
         });
@@ -1341,6 +1568,8 @@ mod tests {
                 visible_chars: None,
                 shadow_color: None,
                 shadow_offset: [0.0, 0.0],
+                outline_color: None,
+                outline_width: 0.0,
             },
             layer: 2,
             visible: true,
@@ -1485,6 +1714,39 @@ mod tests {
         world.step_physics(1.0 / 60.0);
         let rx = world.get_entity_data(rider_id).unwrap().transform.position[0];
         assert!(rx > 1.5);
+
+        let mut kplat = EntityData::new_empty(0, "TransformLift");
+        kplat.transform.position = [400.0, 0.0, 0.0];
+        kplat.collider2d = Some(Collider2D {
+            half_extents: [40.0, 8.0],
+            is_kinematic: true,
+            ..Default::default()
+        });
+        let kplat_id = world.spawn_from_data(kplat);
+
+        let mut krider = EntityData::new_empty(0, "KRider");
+        krider.transform.position = [400.0, 20.0, 0.0];
+        krider.collider2d = Some(Collider2D {
+            half_extents: [10.0, 12.0],
+            ..Default::default()
+        });
+        krider.rigidbody2d = Some(RigidBody2D::default());
+        let krider_id = world.spawn_from_data(krider);
+        world.step_physics(1.0 / 60.0);
+        let x0 = world.get_entity_data(krider_id).unwrap().transform.position[0];
+        let y0 = world.get_entity_data(krider_id).unwrap().transform.position[1];
+
+        world.set_entity_position_2d(kplat_id, [404.0, 2.0]);
+        world.step_physics(1.0 / 60.0);
+        let pos1 = world.get_entity_data(krider_id).unwrap().transform.position;
+        assert!((pos1[0] - (x0 + 4.0)).abs() < 0.1, "pos1={pos1:?}");
+        assert!(pos1[1] >= y0 + 1.5, "up carry failed: pos1={pos1:?}");
+
+        world.set_entity_position_2d(kplat_id, [407.0, 0.0]);
+        world.step_physics(1.0 / 60.0);
+        let pos2 = world.get_entity_data(krider_id).unwrap().transform.position;
+        assert!((pos2[0] - (pos1[0] + 3.0)).abs() < 0.1, "pos2={pos2:?}");
+        assert!(pos2[1] < pos1[1], "down carry failed: pos2={pos2:?}");
 
         let mut clips = BTreeMap::new();
         clips.insert(
@@ -1982,5 +2244,302 @@ mod tests {
         .unwrap();
         assert!(legacy_ui.show_focus_ring);
         assert!(legacy_ui.focus_color.is_none());
+    }
+
+    #[test]
+    fn particle_auto_despawn_ui_tweens_and_group_visibility() {
+        let legacy_em: ParticleEmitter2D = ron::from_str(
+            "(emitting: false, one_shot: true, rate: 0.0, max_particles: 16)",
+        )
+        .unwrap();
+        assert!(!legacy_em.auto_despawn);
+
+        let mut world = EngineWorld::new();
+        let mut burst = EntityData::new_empty(0, "Burst");
+        burst.particles = Some(ParticleEmitter2D {
+            emitting: false,
+            one_shot: true,
+            auto_despawn: true,
+            rate: 0.0,
+            max_particles: 8,
+            lifetime: [0.1, 0.1],
+            burst_queue: 4,
+            ..Default::default()
+        });
+        let burst_id = world.spawn_from_data(burst);
+        world.step_physics(0.05);
+        assert!(world.get_entity_data(burst_id).is_some());
+        world.step_physics(0.1);
+        assert!(world.get_entity_data(burst_id).is_none());
+
+        let mut root_ui = EntityData::new_empty(0, "MenuGroup");
+        root_ui.ui = Some(UiElement {
+            offset: [0.0, 0.0],
+            size: [200.0, 100.0],
+            visible: true,
+            kind: UiKind::Panel {
+                color: [0.2, 0.3, 0.4, 1.0],
+                border_color: [1.0; 4],
+                border_width: 0.0,
+                corner_radius: 0.0,
+                texture: None,
+                pixel_art: true,
+                nine_slice: None,
+                shadow_color: None,
+                shadow_offset: [0.0, 0.0],
+                gradient_bottom_color: None,
+                chamfer: 0.0,
+            },
+            ..Default::default()
+        });
+        let root_id = world.spawn_from_data(root_ui);
+
+        let mut child_ui = EntityData::new_empty(0, "MenuChild");
+        child_ui.parent = Some(root_id);
+        child_ui.ui = Some(UiElement::default());
+        let child_id = world.spawn_from_data(child_ui);
+
+        assert!(world.set_ui_group_visible_by_name("MenuGroup", false));
+        assert!(!world.get_entity_data(root_id).unwrap().ui.unwrap().visible);
+        assert!(!world.get_entity_data(child_id).unwrap().ui.unwrap().visible);
+        assert!(world.set_ui_group_visible_by_name("MenuGroup", true));
+        assert!(world.get_entity_data(child_id).unwrap().ui.unwrap().visible);
+
+        world.start_tween(root_id, TweenProperty::UiOffsetX, 100.0, 0.5, EasingKind::Linear);
+        world.start_tween(root_id, TweenProperty::UiOffsetY, 50.0, 0.5, EasingKind::Linear);
+        world.start_tween(root_id, TweenProperty::UiWidth, 300.0, 0.5, EasingKind::Linear);
+        world.start_tween(root_id, TweenProperty::UiHeight, 150.0, 0.5, EasingKind::Linear);
+        world.start_tween(root_id, TweenProperty::ColorR, 0.8, 0.5, EasingKind::Linear);
+        world.step_physics(0.5);
+        let ui_after = world.get_entity_data(root_id).unwrap().ui.unwrap();
+        assert!((ui_after.offset[0] - 100.0).abs() < 1e-3);
+        assert!((ui_after.offset[1] - 50.0).abs() < 1e-3);
+        assert!((ui_after.size[0] - 300.0).abs() < 1e-3);
+        assert!((ui_after.size[1] - 150.0).abs() < 1e-3);
+        assert!((ui_after.color_rgba()[0] - 0.8).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stage_a_and_c_unload_transition_and_ron_compat() {
+        let dir = std::env::temp_dir().join("flopr_core_stage_ac_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scenes")).unwrap();
+
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+        let hero = EntityData::new_empty(0, "Hero");
+        world.spawn_from_data(hero);
+
+        let popup = EntityData::new_empty(1, "PopupPanel");
+        let overlay_scene = SceneData {
+            name: String::from("overlay"),
+            entities: vec![popup],
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join("scenes/overlay.ron"),
+            ron::ser::to_string_pretty(&overlay_scene, Default::default()).unwrap(),
+        )
+        .unwrap();
+        world.load_scene_additive("scenes/overlay.ron").unwrap();
+        assert!(world.find_id_by_name("PopupPanel").is_some());
+        assert!(world.find_id_by_name("Hero").is_some());
+
+        let removed = world.unload_scene("scenes/overlay.ron");
+        assert_eq!(removed, 1);
+        assert!(world.find_id_by_name("PopupPanel").is_none());
+        assert!(world.find_id_by_name("Hero").is_some());
+        assert_eq!(world.unload_scene("scenes/overlay.ron"), 0);
+
+        world.start_scene_transition(
+            String::from("scenes/next.ron"),
+            0.4,
+            [0.1, 0.2, 0.3, 1.0],
+        );
+        assert!(world.step_scene_transition(0.1).is_none());
+        let (col_mid_out, a_mid_out) = world.scene_transition_overlay().unwrap();
+        assert!((col_mid_out[0] - 0.1).abs() < 1e-4);
+        assert!((a_mid_out - 0.5).abs() < 1e-3);
+
+        let triggered = world.step_scene_transition(0.1);
+        assert_eq!(triggered.as_deref(), Some("scenes/next.ron"));
+
+        assert!(world.step_scene_transition(0.1).is_none());
+        let (_, a_mid_in) = world.scene_transition_overlay().unwrap();
+        assert!((a_mid_in - 0.5).abs() < 1e-3);
+
+        assert!(world.step_scene_transition(0.15).is_none());
+        assert!(world.scene_transition.is_none());
+        assert!(world.scene_transition_overlay().is_none());
+
+        let legacy_light: PointLight2D =
+            ron::from_str("(color: (1.0, 0.5, 0.2), intensity: 2.0, radius: 120.0, enabled: true)")
+                .unwrap();
+        assert!(legacy_light.cone_angle_deg.abs() < 1e-4);
+        assert!((legacy_light.direction_deg - 0.0).abs() < 1e-4);
+        assert!((legacy_light.cone_softness - 0.25).abs() < 1e-4);
+
+        let legacy_lbl: UiKind =
+            ron::from_str("Label(text: \"Hi\", font_size: 14.0, color: (1.0, 1.0, 1.0, 1.0))")
+                .unwrap();
+        assert!(matches!(
+            legacy_lbl,
+            UiKind::Label {
+                outline_color: None,
+                outline_width,
+                ..
+            } if outline_width == 0.0
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene3d_primitives_gltf_and_picking_work() {
+        for kind in [
+            MeshKind::Cube,
+            MeshKind::Plane,
+            MeshKind::Pyramid,
+            MeshKind::Sphere,
+            MeshKind::Capsule,
+            MeshKind::Cylinder,
+            MeshKind::Cone,
+            MeshKind::Torus,
+        ] {
+            let mesh = build_primitive(kind);
+            assert!(!mesh.vertices.is_empty());
+            assert!(!mesh.indices.is_empty());
+            assert_eq!(mesh.indices.len() % 3, 0);
+            for v in &mesh.vertices {
+                let nlen = glam::Vec3::from_array(v.normal).length();
+                assert!((nlen - 1.0).abs() < 0.05);
+            }
+        }
+
+        let mut world = EngineWorld::new();
+        world.view_mode = ViewMode::Mode3D;
+        let mut sphere = EntityData::new_empty(0, "TargetSphere");
+        sphere.transform.position = [0.0, 0.0, -5.0];
+        sphere.mesh = Some(Mesh3D {
+            kind: MeshKind::Sphere,
+            ..Default::default()
+        });
+        sphere.material3d = Some(Material3D::default());
+        sphere.light3d = Some(Light3D::default());
+        let sid = world.spawn_from_data(sphere);
+
+        let ray = Ray3D {
+            origin: [0.0, 0.0, 0.0],
+            dir: [0.0, 0.0, -1.0],
+        };
+        let hit = pick_entity_3d(&world, ray, 100.0).unwrap();
+        assert_eq!(hit.entity_id, sid);
+        assert!((hit.distance - 4.5).abs() < 0.1);
+
+        let scene = world.to_scene_data();
+        let ron_str = ron::to_string(&scene).unwrap();
+        let decoded: SceneData = ron::from_str(&ron_str).unwrap();
+        assert_eq!(decoded.entities.len(), 1);
+        assert!(decoded.entities[0].material3d.is_some());
+        assert!(decoded.entities[0].light3d.is_some());
+
+        let positions: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut bin = Vec::new();
+        for f in positions {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"meshes":[{{"name":"Tri","primitives":[{{"attributes":{{"POSITION":0}}}}]}}]}}"#,
+            bin.len(),
+            bin.len()
+        );
+        let mut json_bytes = json.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+
+        let asset = parse_gltf_bytes(&glb, None).unwrap();
+        assert_eq!(asset.meshes.len(), 1);
+        assert_eq!(asset.meshes[0].primitives[0].mesh.vertices.len(), 3);
+        assert_eq!(asset.meshes[0].primitives[0].mesh.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn world_3d_physics_and_character_work() {
+        let mut world = EngineWorld::new();
+        world.view_mode = ViewMode::Mode3D;
+
+        let mut floor = EntityData::new_empty(0, "Floor3D");
+        floor.transform.position = [0.0, -0.5, 0.0];
+        floor.collider3d = Some(Collider3D {
+            shape: ColliderShape3D::Box {
+                half_extents: [10.0, 0.5, 10.0],
+            },
+            is_static: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(floor);
+
+        let mut ball = EntityData::new_empty(0, "Ball");
+        ball.transform.position = [0.0, 2.0, 0.0];
+        ball.collider3d = Some(Collider3D {
+            shape: ColliderShape3D::Sphere { radius: 0.5 },
+            ..Default::default()
+        });
+        ball.rigidbody3d = Some(RigidBody3D::default());
+        ball.velocity = Some(Velocity::default());
+        let bid = world.spawn_from_data(ball);
+
+        for _ in 0..90 {
+            world.step_physics(1.0 / 60.0);
+        }
+        assert!(world.is_entity_grounded_3d(bid));
+        let b_pos = world.get_entity_data(bid).unwrap().transform.position;
+        assert!(b_pos[1] >= 0.45 && b_pos[1] < 0.7);
+    }
+
+    #[test]
+    fn legacy_material3d_ron_without_stylize_fields_deserializes() {
+        let legacy_ron = r#"(
+            base_color: (0.8, 0.4, 0.2, 1.0),
+            metallic: 0.1,
+            roughness: 0.7,
+            toon_steps: 3,
+        )"#;
+        let mat: Material3D = ron::from_str(legacy_ron).unwrap();
+        assert_eq!(mat.toon_steps, 3);
+        assert!(mat.shadow_color.is_none());
+        assert_eq!(mat.outline_width, 0.0);
+        assert!((mat.outline_color[0] - 0.12).abs() < 1e-4);
+        assert_eq!(mat.clearcoat, 0.0);
+        assert!((mat.clearcoat_roughness - 0.15).abs() < 1e-4);
+        assert_eq!(mat.subsurface, 0.0);
+        assert_eq!(mat.sheen, 0.0);
+    }
+
+    #[test]
+    fn environment3d_presets_and_tonemap_modes_work() {
+        let studio = Environment3D::from_preset("studio").unwrap();
+        assert_eq!(studio.tonemap, TonemapMode3D::AgX);
+        assert_eq!(studio.sky_mode, SkyMode3D::Gradient);
+        assert!(Environment3D::from_preset("daylight").is_some());
+        let stylized = Environment3D::from_preset("stylized").unwrap();
+        assert_eq!(stylized.tonemap, TonemapMode3D::Neutral);
+        assert!(Environment3D::from_preset("sci-fi").is_some());
+        assert!(Environment3D::from_preset("unknown").is_none());
     }
 }
