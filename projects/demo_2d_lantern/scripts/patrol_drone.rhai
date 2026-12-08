@@ -30,6 +30,7 @@ fn on_update(dt) {
     }
     set_state("t", t);
     set_state("dir", dir);
+    set_flip_x(dir < 0.0);
     let ny = by + t.sin() * 3.5;
     set_position_2d(nx, ny);
 }

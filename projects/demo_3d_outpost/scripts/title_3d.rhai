@@ -7,12 +7,12 @@ fn on_start() {
 }
 
 fn on_update(dt) {
-    let t = get_state_or("t", 0.0) + dt * 0.24;
+    let t = get_state_or("t", 0.0) + dt * 0.22;
     set_state("t", t);
-    let radius = 10.5;
+    let radius = 12.2;
     let cx = t.sin() * radius;
-    let cz = t.cos() * radius - 1.0;
-    set_camera_3d_pose(cx, 4.2, cz, 0.0, 1.6, -1.2, 50.0);
+    let cz = t.cos() * radius + 0.5;
+    set_camera_3d_pose(cx, 3.1, cz, 0.0, 1.8, -1.6, 52.0);
 
     if !is_transitioning() && (is_action_just_pressed("action") || is_action_just_pressed("jump")) {
         play_sfx("assets/audio/ui_click.wav", 0.6);
