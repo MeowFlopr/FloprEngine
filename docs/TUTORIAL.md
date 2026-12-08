@@ -6,7 +6,7 @@ Flopr supports both **2D** (`Mode2D` + `Ortho2D`) and **3D** (`Mode3D` + `Perspe
 
 ## 1. Create a Project
 
-Open `flopr_editor` (`cargo run --release --bin flopr_editor`), click **New Project**, choose a template (Empty, Top-Down, or Platformer), or open the bundled [`projects/demo_2d_lantern`](../projects/demo_2d_lantern) (2D pixel-art platformer) or [`projects/demo_3d_outpost`](../projects/demo_3d_outpost) (3D exploration mini-adventure).
+Open `flopr_editor` (`cargo run --release --bin flopr_editor`), click **New Project**, and choose a template (Blank 2D, Platformer 2D, Top-Down 2D, or 3D Sandbox).
 
 A project directory has the following structure:
 

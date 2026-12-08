@@ -13,14 +13,7 @@ Flopr is not just an engine with an AI wrapper bolted on — every layer is stru
 - **All-in-One Procedural Asset Suite**: generate programmable/SDF 3D `.glb` models (`generate_model3d` with `.model3d.rhai` DSL, Surface Nets SDF, `BranchLoft`/`SectionLoft`, hard-surface bevels, PBR surface maps, skeletal skinning, and animation presets), pixel-art spritesheets (`generate_pixel_sprite`), stylized HD 2D SDF/vector art (`generate_art`), procedural sound effects (`generate_sfx`), and seamless looping stereo music (`generate_music`) straight into project `assets/` — zero external asset editors required.
 - **One-Call Export**: package standalone Windows/Linux/macOS (`game.fpk` bundles), Web (`wasm`), or Android (`apk`) builds directly via MCP or the visual editor.
 
-## Playable Samples & Showcase
-
-The repository includes two playable sample projects ready to open in the Project Hub or run directly in `flopr_player`:
-
-- **[`projects/demo_2d_lantern`](projects/demo_2d_lantern) (*Lantern Foundry*)** — a 2D pixel-art platformer featuring custom 9-slice brass UI frames, animated sprite sheets, moving platforms, dynamic 2D lighting, and procedural SFX/music.
-- **[`projects/demo_3d_outpost`](projects/demo_3d_outpost) (*Solar Outpost 3D*)** — a 3D exploration mini-adventure featuring `Terrain3D` alpine valley terrain, procedural sky with clouds & horizon haze, PBR stone/grass materials, a rigged `.model3d.rhai` hero bot (`scout_bot`), third-person camera & physics, and interactive beacons.
-
-### Showcase: Made with AI in Flopr — *«До первого звонка» (Before the First Bell)*
+## Showcase: Made with AI in Flopr — *«До первого звонка» (Before the First Bell)*
 
 **[«До первого звонка» (*Before the First Bell*)](docs/showcase)** — a full narrative 2D pixel-art adventure built with AI in Flopr, featuring top-down station exploration with `y_sort` depth occlusion, dynamic 2D lighting, CRT/dialogue puzzles, a railway handcar minigame, and bullet-dodge boss encounters:
 
@@ -67,9 +60,9 @@ The repository includes two playable sample projects ready to open in the Projec
 
 ### Download Prebuilt Binaries (Windows)
 
-Ready-to-run Windows x86_64 builds — both the native **Windows Setup Installer** (`Flopr-v0.5.0-windows-x86_64-setup.exe`) and the portable ZIP (`Flopr-v0.5.0-windows-x86_64.zip`, containing `Flopr.exe`, `flopr_player.exe`, `flopr_mcp.exe`, and the `projects/demo_2d_lantern` and `projects/demo_3d_outpost` sample projects) — are published on the [GitHub Releases](https://github.com/MeowFlopr/FloprEngine/releases/latest) page.
+Ready-to-run Windows x86_64 builds — both the native **Windows Setup Installer** (`Flopr-v0.5.0-windows-x86_64-setup.exe`) and the portable ZIP (`Flopr-v0.5.0-windows-x86_64.zip`, containing `Flopr.exe`, `flopr_player.exe`, `flopr_mcp.exe`, `flopr_setup.exe`, and `skills/`) — are published on the [GitHub Releases](https://github.com/MeowFlopr/FloprEngine/releases/latest) page.
 
-The Windows setup executable installs per user and includes all files for offline installation. Choose an editor-only, compact, full, or custom install, with optional Start menu and desktop shortcuts and a configurable demo project location. Setup can register Flopr in Codex, Claude Code, Google Antigravity, OpenCode 1 or 2, and other stdio clients with an `mcpServers` JSON/JSONC configuration. For another client, enter the path to its config file and skills directory. If a selected client is running, setup can prompt you to reopen it.
+The Windows setup executable installs per user and includes all files for offline installation. Choose an editor-only, compact, full, or custom install, with optional Start menu and desktop shortcuts. Setup can register Flopr in Codex, Claude Code, Google Antigravity, OpenCode 1 or 2, and other stdio clients with an `mcpServers` JSON/JSONC configuration. For another client, enter the path to its config file and skills directory. If a selected client is running, setup can prompt you to reopen it.
 
 **Editor Settings** lets you select English or Russian, choose between Material 3 Expressive and Liquid Glass themes, pick an accent palette, and check for updates. On Windows, Flopr checks GitHub at startup by default. A newer stable release with a matching installer and SHA-256 digest can be downloaded and opened directly from the editor. Releases that only include a ZIP open on GitHub.
 
@@ -85,11 +78,10 @@ The Windows setup executable installs per user and includes all files for offlin
 cargo run --release --bin flopr_editor
 ```
 
-The repository includes two playable sample projects — **Lantern Foundry** ([`projects/demo_2d_lantern`](projects/demo_2d_lantern), a 2D pixel-art platformer) and **Solar Outpost 3D** ([`projects/demo_3d_outpost`](projects/demo_3d_outpost), a 3D exploration mini-adventure). Open either from the Project Hub or run it directly in the standalone player:
+Create a new project from the Project Hub templates (Blank 2D, Platformer 2D, Top-Down 2D, or 3D Sandbox) or run any project directly in the standalone player:
 
 ```bash
-cargo run --release --bin flopr_player -- --project projects/demo_2d_lantern
-cargo run --release --bin flopr_player -- --project projects/demo_3d_outpost
+cargo run --release --bin flopr_player -- --project path/to/your_project
 ```
 
 ### Run the Test Suite
@@ -118,17 +110,17 @@ The script writes `dist/Flopr-v<version>-windows-x86_64-setup.exe`. Keep that fi
 
 Flopr `v0.5.0` is structured as **14 focused crates** with pure-Rust 2D & 3D physics (`wgpu`, `egui`, `hecs`, `rhai`, `rodio`, `winit`), backed by **261 automated unit tests** covering 2D & 3D physics/CCD, GJK/EPA & `TriMeshBvh`, `A*` navigation, built-in controllers, dialogue/quest runners, Rhai scripting, headless offscreen 2D/3D GPU rendering, spatial audio, procedural SFX/music synthesis, pixel-art, HD 2D SDF art, `.model3d.rhai`/SDF 3D `.glb` generation, automated playtest verification, and Android/WASM project export.
 
-Measured source size across `crates/`: **139,652 lines of code** in **200 source files** (`184` Rust files — `137,610` lines, `16` WGSL shaders — `2,042` lines):
+Measured source size across `crates/`: **139,699 lines of code** in **200 source files** (`184` Rust files — `137,657` lines, `16` WGSL shaders — `2,042` lines):
 
 | Crate | Files | Lines |
 | --- | --- | --- |
 | `flopr_mesh` | 35 | 24,884 |
 | `flopr_editor` | 34 | 24,577 |
 | `flopr_core` | 22 | 19,738 |
-| `flopr_mcp` | 16 | 18,749 |
+| `flopr_mcp` | 16 | 18,782 |
 | `flopr_render` | 37 | 16,506 |
 | `flopr_script` | 9 | 10,274 |
-| `flopr_installer` | 10 | 6,961 |
+| `flopr_installer` | 10 | 6,975 |
 | `flopr_sfx` | 8 | 4,734 |
 | `flopr_art` | 6 | 3,098 |
 | `flopr_pixel` | 4 | 2,763 |
@@ -136,7 +128,7 @@ Measured source size across `crates/`: **139,652 lines of code** in **200 source
 | `flopr_physics3d` | 9 | 2,452 |
 | `flopr_audio` | 1 | 1,260 |
 | `flopr_player` | 3 | 1,097 |
-| **Total** | **200** | **139,652** |
+| **Total** | **200** | **139,699** |
 
 ## Documentation
 

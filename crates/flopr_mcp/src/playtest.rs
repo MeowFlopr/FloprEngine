@@ -1163,6 +1163,9 @@ mod tests {
         for proj in ["demo_2d_lantern", "demo_3d_outpost"] {
             let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../projects/{proj}"));
+            if !project_dir.is_dir() {
+                continue;
+            }
             let mut rt = EngineRuntime::new_headless();
             rt.open_project(&project_dir).unwrap();
             for scene in ["scenes/main.ron", "scenes/title.ron"] {

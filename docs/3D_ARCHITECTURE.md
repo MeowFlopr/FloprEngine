@@ -22,7 +22,7 @@ This document defines the mandatory architectural rules, invariants, and phased 
 
 4. **RON Schema Backward Compatibility:**
    - Every new field on `EntityData`, `SceneData`, `Mesh3D`, `Camera`, `ProjectConfig`, or other serialized structs MUST use `#[serde(default)]` (and `skip_serializing_if` where appropriate).
-   - Legacy 2D scenes and [`projects/demo_3d_outpost/scenes/main.ron`](../projects/demo_3d_outpost/scenes/main.ron) must continue to deserialize and pass tests without migration.
+   - Legacy 2D and 3D `.ron` scenes must continue to deserialize and pass tests without migration.
 
 5. **2D vs 3D Space Isolation:**
    - When `is_3d` is active (`ViewMode::Mode3D` or `CameraMode::Perspective3D`), NEVER render pixel-space `Sprite2D`, `TileMap2D`, or `ParticleEmitter2D` into the 3D perspective camera.

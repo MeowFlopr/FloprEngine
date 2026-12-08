@@ -6,7 +6,7 @@ Flopr поддерживает разработку как **2D-игр** (`Mode2
 
 ## 1. Создание проекта
 
-Запустите редактор (`cargo run --release --bin flopr_editor`), нажмите **New Project**, выберите шаблон (Empty, Top-Down или Platformer) либо откройте готовые примеры [`projects/demo_2d_lantern`](../projects/demo_2d_lantern) (2D-платформер в пиксель-арте) и [`projects/demo_3d_outpost`](../projects/demo_3d_outpost) (3D-мини-приключение).
+Запустите редактор (`cargo run --release --bin flopr_editor`), нажмите **New Project** и выберите шаблон (Blank 2D, Platformer 2D, Top-Down 2D или 3D Sandbox).
 
 Структура проекта:
 

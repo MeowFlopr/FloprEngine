@@ -115,12 +115,15 @@ struct InstallerApp {
 }
 
 impl InstallerApp {
-    fn new(mode: Mode) -> Self {
-        let (sizes, existing_version, has_existing_settings) = match &mode {
-            Mode::Install { executable, .. } => {
+    fn new(mut mode: Mode) -> Self {
+        let (sizes, existing_version, has_existing_settings) = match &mut mode {
+            Mode::Install { executable, plan } => {
                 let sizes = Bundle::open(executable)
                     .map(|b| b.group_sizes())
                     .unwrap_or_default();
+                if sizes.demo == 0 {
+                    plan.demo = false;
+                }
                 (
                     sizes,
                     install::existing_version(),
@@ -1266,7 +1269,12 @@ impl InstallerApp {
             }
 
             Page::Components => {
-                let mut preset = plan.preset();
+                let sz = self.sizes;
+                let mut preset = if sz.demo == 0 && plan.player && plan.mcp {
+                    Preset::Full
+                } else {
+                    plan.preset()
+                };
                 let changed = draw_segmented_group(
                     ui,
                     "comp_preset",
@@ -1280,10 +1288,12 @@ impl InstallerApp {
                 if changed {
                     plan.set_preset(preset);
                 }
+                if sz.demo == 0 {
+                    plan.demo = false;
+                }
                 ui.add_space(12.0);
 
                 let card_w = ((ui.available_width() - 10.0) * 0.5).max(180.0);
-                let sz = self.sizes;
                 ui.horizontal(|ui| {
                     let _ = draw_component_card(
                         ui,
@@ -1310,16 +1320,20 @@ impl InstallerApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if draw_component_card(
-                        ui,
-                        plan.demo,
-                        false,
-                        tr("Demo Projects", "Демопроекты"),
-                        tr("Ready-to-open 2D & 3D sample projects", "Готовые 2D и 3D демопроекты"),
-                        format_bytes(sz.demo),
-                        Vec2::new(card_w, 72.0),
-                    )
-                    .clicked()
+                    if sz.demo > 0
+                        && draw_component_card(
+                            ui,
+                            plan.demo,
+                            false,
+                            tr("Demo Projects", "Демопроекты"),
+                            tr(
+                                "Ready-to-open 2D & 3D sample projects",
+                                "Готовые 2D и 3D демопроекты",
+                            ),
+                            format_bytes(sz.demo),
+                            Vec2::new(card_w, 72.0),
+                        )
+                        .clicked()
                     {
                         plan.demo = !plan.demo;
                     }
