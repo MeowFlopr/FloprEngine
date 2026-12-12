@@ -114,6 +114,28 @@ The script writes `dist/Flopr-v<version>-windows-x86_64-setup.exe`. Keep that fi
 
 Flopr `v0.6.0` expands the workspace with dedicated timeline and video crates. The release adds sequence authoring and offline video export, new standalone creative studios, broader automated playtest and quality review tools, and additional 3D lighting and post-processing features. See the [changelog](CHANGELOG.md) for details.
 
+The workspace contains **16 crates** and **234 Rust/WGSL source files**: 216 Rust files (**160,802 lines**) and 18 WGSL shaders (**2,927 lines**), for **163,729 source lines** total.
+
+| Crate | Source files | Lines |
+| --- | ---: | ---: |
+| `flopr_art` | 6 | 3,277 |
+| `flopr_audio` | 1 | 1,339 |
+| `flopr_core` | 24 | 21,861 |
+| `flopr_editor` | 42 | 30,225 |
+| `flopr_installer` | 10 | 7,394 |
+| `flopr_mcp` | 24 | 23,623 |
+| `flopr_mesh` | 35 | 26,202 |
+| `flopr_music` | 6 | 2,685 |
+| `flopr_physics3d` | 9 | 2,608 |
+| `flopr_pixel` | 4 | 2,907 |
+| `flopr_player` | 3 | 1,149 |
+| `flopr_render` | 44 | 20,665 |
+| `flopr_script` | 9 | 10,903 |
+| `flopr_sfx` | 8 | 5,045 |
+| `flopr_timeline` | 5 | 2,598 |
+| `flopr_video` | 4 | 1,248 |
+| **Total** | **234** | **163,729** |
+
 ## Documentation
 
 - [2D & 3D Game Development Tutorial](docs/TUTORIAL.md) ([на русском](docs/TUTORIAL.ru.md))
