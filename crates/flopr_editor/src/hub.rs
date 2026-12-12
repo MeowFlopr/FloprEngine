@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 pub enum HubTab {
     Projects,
     Create,
+    Studio,
     Settings,
 }
 
@@ -28,6 +29,7 @@ pub struct HubState {
     pub new_template: ProjectTemplate,
     pub status_error: Option<String>,
     pub discovered: Vec<DiscoveredProject>,
+    pub studio: crate::studio::StudioState,
     dialog: Option<ProjectDialog>,
     previews: ProjectPreviews,
 }
@@ -78,6 +80,11 @@ pub enum HubAction {
         name: String,
         template: ProjectTemplate,
     },
+    OpenSpriteEditor,
+    OpenSfxEditor,
+    PlayAudioPreview(flopr_sfx::AudioBuffer, f32),
+    StopAudioPreview,
+    RequestModel3DPreview(crate::studio::Model3DPreviewRequest),
 }
 
 impl HubState {
@@ -91,6 +98,7 @@ impl HubState {
             new_template: ProjectTemplate::Platformer2D,
             status_error: None,
             discovered: settings.discover_projects(),
+            studio: crate::studio::StudioState::default(),
             dialog: None,
             previews: ProjectPreviews::default(),
         }
@@ -186,6 +194,7 @@ pub fn draw_hub(
             for (tab, icon, label) in [
                 (HubTab::Projects, Icon::Folder, "Projects"),
                 (HubTab::Create, Icon::Plus, "New Project"),
+                (HubTab::Studio, Icon::Particles, "Studio"),
                 (HubTab::Settings, Icon::Inspector, "Editor Settings"),
             ] {
                 if draw_hub_nav_item(ui, state.tab == tab, icon, tr(label)).clicked() {
@@ -254,7 +263,8 @@ pub fn draw_hub(
             let cur_tab_code = match state.tab {
                 HubTab::Projects => 0,
                 HubTab::Create => 1,
-                HubTab::Settings => 2,
+                HubTab::Studio => 2,
+                HubTab::Settings => 3,
             };
             let enter_id = egui::Id::unique("hub_tab_enter");
             if prev_tab != cur_tab_code {
@@ -280,6 +290,9 @@ pub fn draw_hub(
                 }
                 HubTab::Create => {
                     action = draw_create_project(ui, state);
+                }
+                HubTab::Studio => {
+                    action = crate::studio::draw_studio(ui, &mut state.studio, settings);
                 }
                 HubTab::Settings => {
                     egui::ScrollArea::vertical()
@@ -644,6 +657,8 @@ fn draw_template_card(
             ProjectTemplate::TopDown2D => Icon::Particles,
             ProjectTemplate::Blank2D => Icon::Scene,
             ProjectTemplate::Sandbox3D => Icon::Cube,
+            ProjectTemplate::MotionDesign2D => Icon::Sprite,
+            ProjectTemplate::Clip3D => Icon::Camera,
         };
         let badge_rect = Rect::from_min_size(rect.min + Vec2::new(14.0, 14.0), Vec2::splat(36.0));
         let badge_bg = lerp_color(p.elevated, p.primary, sel_t * 0.85);

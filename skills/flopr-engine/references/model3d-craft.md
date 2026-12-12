@@ -1,3 +1,21 @@
+## Plan and review the deployed model
+
+Include `models` in the initial `set_art_direction` call. Supply mesh entity names and optional scene paths for multi-scene projects.
+
+```json
+{"models":[
+  {"entity":"Porter","scene":"scenes/quay.ron","role":"character","silhouette":"wide hood, sloping satchel","grounded":true,"clips":["walk","idle"]},
+  {"entity":"Bell","role":"key_prop","silhouette":"flared lip and hanging pull cord"},
+  {"entity":"Beacon","role":"key_prop","silhouette":"single luminous ring","stylization":"The open centre is the alignment target"},
+  {"entity":"Paving","role":"environment"},
+  {"entity":"GateTrigger","role":"technical"}
+]}
+```
+
+Pass `role` to `generate_model3d` for new inline recipes. Read `model_quality.review` and refine the shape before adding surface detail. A grounded object needs a static collider below it. Use `mesh: {"asset_path":"assets/models/bell.glb"}` and place `animator3d` on that entity. Reserve `stylization` for an intentional design you can identify in the frame.
+
+Run `inspect_models` with the target width and height, optionally `entity` and `screenshot_path`. The unfiltered check compares up to eight featured meshes against the same view with that mesh excluded. Shadows and bloom can affect changed pixels. Check the returned image and interactions in play. Report missing GPU evidence if `rendered` is false. Use `audit_slop.metrics.model_review` for static checks.
+
 # 3D Model Craft & Primitive Selection Guide
 
 Follow this guide whenever creating 3D characters, props, weapons, or vehicles with `generate_model3d`.

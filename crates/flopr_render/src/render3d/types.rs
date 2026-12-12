@@ -3,6 +3,8 @@ use bytemuck::{Pod, Zeroable};
 pub const MAX_LIGHTS_3D: usize = 64;
 pub const SHADOW_CASCADE_COUNT: usize = 3;
 pub const SHADOW_MAP_SIZE: u32 = 2048;
+pub const MAX_LOCAL_SHADOW_LAYERS: usize = 12;
+pub const LOCAL_SHADOW_SIZE: u32 = 1024;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -85,6 +87,8 @@ pub(crate) struct Camera3DUniform {
     pub fog_end_exposure: [f32; 4],
     pub viewport_params: [f32; 4],
     pub sky_atmosphere: [f32; 4],
+    pub hdri_params: [f32; 4],
+    pub vol_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -94,6 +98,8 @@ pub(crate) struct Light3DGpu {
     pub dir_kind: [f32; 4],
     pub color_int: [f32; 4],
     pub spot_params: [f32; 4],
+    pub area_right_hw: [f32; 4],
+    pub area_up_hh: [f32; 4],
 }
 
 #[repr(C)]
@@ -111,7 +117,9 @@ impl Default for LightBufferGpu {
                 pos_range: [0.0; 4],
                 dir_kind: [0.0; 4],
                 color_int: [0.0; 4],
-                spot_params: [0.0; 4],
+                spot_params: [0.0, -1.0, 0.0015, 0.0],
+                area_right_hw: [0.0; 4],
+                area_up_hh: [0.0; 4],
             }; MAX_LIGHTS_3D],
         }
     }
@@ -122,6 +130,22 @@ impl Default for LightBufferGpu {
 pub(crate) struct ShadowUniformGpu {
     pub light_vp: [[[f32; 4]; 4]; SHADOW_CASCADE_COUNT],
     pub splits: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub(crate) struct LocalShadowUniformGpu {
+    pub light_vp: [[[f32; 4]; 4]; MAX_LOCAL_SHADOW_LAYERS],
+    pub params: [[f32; 4]; MAX_LOCAL_SHADOW_LAYERS],
+}
+
+impl Default for LocalShadowUniformGpu {
+    fn default() -> Self {
+        Self {
+            light_vp: [[[0.0; 4]; 4]; MAX_LOCAL_SHADOW_LAYERS],
+            params: [[0.0; 4]; MAX_LOCAL_SHADOW_LAYERS],
+        }
+    }
 }
 
 #[repr(C)]

@@ -1,7 +1,10 @@
 pub(crate) mod culling;
 pub(crate) mod debug_lines;
+pub(crate) mod dof;
 mod gtao;
 pub(crate) mod hdr_post;
+pub(crate) mod ibl;
+pub(crate) mod local_shadows;
 pub(crate) mod material_gpu;
 pub(crate) mod mesh_cache;
 pub(crate) mod outline;
@@ -12,12 +15,18 @@ mod tests;
 #[cfg(test)]
 mod tests_gtao;
 pub(crate) mod types;
+pub(crate) mod volumetric;
 
 use crate::texture::TextureCache;
 use crate::types::{EditorCameraOverride, RenderOptions, srgb_rgba_to_linear};
 use culling::Frustum3D;
-use debug_lines::{push_camera_frustum_gizmo, push_colliders_3d, push_light_gizmo, push_wire_aabb};
+use debug_lines::{
+    push_area_light_gizmo, push_camera_frustum_gizmo, push_colliders_3d, push_light_gizmo,
+    push_wire_aabb,
+};
 use gtao::{GtaoPass, create_scene_bg};
+use ibl::HdriIblCache;
+use local_shadows::{LocalShadowJob, LocalShadowPass};
 use flopr_core::{
     AlphaMode3D, Animator3D, Billboard3D, CameraMode, EngineWorld, EntityMeta, Light3D,
     LightKind3D, Material3D, MaterialPattern3D, Mesh3D, MeshKind, ParticleEmitter3D, Terrain3D,
@@ -35,9 +44,10 @@ use outline::{MSAA_SAMPLE_COUNT, make_outline_pipeline};
 use shadow_pass::{ShadowDrawRef, ShadowPass};
 use std::num::NonZeroU64;
 use types::{
-    BillboardVertex3D, Camera3DUniform, Light3DGpu, LightBufferGpu, LineVertex3D, MAX_LIGHTS_3D,
-    Object3DGpu, ShadowUniformGpu, Vertex3DGpu,
+    BillboardVertex3D, Camera3DUniform, Light3DGpu, LightBufferGpu, LineVertex3D,
+    LocalShadowUniformGpu, MAX_LIGHTS_3D, Object3DGpu, ShadowUniformGpu, Vertex3DGpu,
 };
+use volumetric::VolumetricPass;
 use wgpu::util::DeviceExt;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,6 +95,7 @@ pub(crate) struct Renderer3D {
     cam_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     shadow_u_buffer: wgpu::Buffer,
+    local_shadow_u_buffer: wgpu::Buffer,
     scene_bgl: wgpu::BindGroupLayout,
     scene_bg: wgpu::BindGroup,
     object_bgl: wgpu::BindGroupLayout,
@@ -110,8 +121,11 @@ pub(crate) struct Renderer3D {
     soft_particle_bg: wgpu::BindGroup,
     pub meshes: Mesh3DCache,
     pub materials: MaterialGpuCache,
+    pub ibl_cache: HdriIblCache,
     shadow_pass: ShadowPass,
+    local_shadows: LocalShadowPass,
     gtao_pass: GtaoPass,
+    volumetric_pass: VolumetricPass,
     hdr_post: HdrPostPass,
     last_scene_generation: u64,
     last_opaque_draw_calls: u32,
@@ -295,6 +309,8 @@ impl Renderer3D {
             fog_end_exposure: [180.0, 1.0, 0.0, 0.0],
             viewport_params: [1.0, 1.0, 1.0, 1.0],
             sky_atmosphere: [0.42, 0.015, 0.35, 0.0],
+            hdri_params: [0.0; 4],
+            vol_params: [0.0, 0.62, 24.0, 0.1],
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("flopr_3d_cam_u"),
@@ -313,6 +329,11 @@ impl Renderer3D {
         let shadow_u_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("flopr_3d_shadow_u"),
             contents: bytemuck::bytes_of(&init_shadow),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let local_shadow_u_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("flopr_3d_local_shadow_u"),
+            contents: bytemuck::bytes_of(&LocalShadowUniformGpu::default()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -343,7 +364,8 @@ impl Renderer3D {
         });
 
         let shadow_pass = ShadowPass::new(device, &object_bgl);
-
+        let local_shadows = LocalShadowPass::new(device, &object_bgl);
+        let ibl_cache = HdriIblCache::new(device, queue);
         let gtao_pass = GtaoPass::new(device, queue, &cam_buffer, &object_bgl);
 
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -417,6 +439,44 @@ impl Renderer3D {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<LocalShadowUniformGpu>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -428,7 +488,11 @@ impl Renderer3D {
             &shadow_u_buffer,
             &shadow_pass,
             &gtao_pass,
+            &local_shadow_u_buffer,
+            &local_shadows,
+            &ibl_cache,
         );
+        let volumetric_pass = VolumetricPass::new(device, queue, &scene_bgl);
 
         let object_cap = 256usize;
         let bone_cap = 256usize;
@@ -709,6 +773,7 @@ impl Renderer3D {
             cam_buffer,
             lights_buffer,
             shadow_u_buffer,
+            local_shadow_u_buffer,
             scene_bgl,
             scene_bg,
             object_bgl,
@@ -734,8 +799,11 @@ impl Renderer3D {
             soft_particle_bg,
             meshes,
             materials,
+            ibl_cache,
             shadow_pass,
+            local_shadows,
             gtao_pass,
+            volumetric_pass,
             hdr_post,
             last_scene_generation: 0,
             last_opaque_draw_calls: 0,
@@ -807,7 +875,10 @@ impl Renderer3D {
         let inv_view_proj = view_proj.inverse();
         let frustum = Frustum3D::from_view_proj(view_proj);
 
-        let mut env = world.env3d;
+        let mut env = world.env3d.clone();
+        let ibl_changed = self
+            .ibl_cache
+            .sync(device, queue, world, env.hdri_path.as_deref());
         let mut sun_dir = Vec3::from_array(env.sun_direction).normalize_or_zero();
         let mut sun_color = env.sun_color;
         let mut sun_intensity = env.sun_intensity;
@@ -817,6 +888,7 @@ impl Renderer3D {
         let mut light_count = 0usize;
         let mut primary_dir_found = false;
         let mut debug_verts: Vec<LineVertex3D> = Vec::new();
+        let mut local_shadow_jobs: Vec<LocalShadowJob> = Vec::new();
 
         for (meta, lgt) in world.ecs.query::<(&EntityMeta, &Light3D)>().iter() {
             if !lgt.enabled || !world.is_entity_active_in_hierarchy(meta.id) {
@@ -825,21 +897,39 @@ impl Renderer3D {
             let wt = world.world_transform(meta.id);
             let pos = Vec3::from_array(wt.position);
             let fwd = Vec3::from_array(transform_forward(&wt)).normalize_or_zero();
+            let right_v = Vec3::from_array(transform_right(&wt)).normalize_or_zero();
+            let up_v = Vec3::from_array(transform_up(&wt)).normalize_or_zero();
             let lin_col = srgb_rgba_to_linear([lgt.color[0], lgt.color[1], lgt.color[2], 1.0]);
 
             if options.show_camera_bounds {
-                let range = match lgt.kind {
-                    LightKind3D::Point { range } | LightKind3D::Spot { range, .. } => range,
-                    LightKind3D::Directional => 0.0,
-                };
-                push_light_gizmo(
-                    &mut debug_verts,
-                    pos,
-                    fwd,
-                    lgt.color,
-                    matches!(lgt.kind, LightKind3D::Directional),
-                    range,
-                );
+                match lgt.kind {
+                    LightKind3D::Area { width, height, .. } => {
+                        push_area_light_gizmo(
+                            &mut debug_verts,
+                            pos,
+                            fwd,
+                            right_v,
+                            up_v,
+                            width * 0.5,
+                            height * 0.5,
+                            lgt.color,
+                        );
+                    }
+                    _ => {
+                        let range = match lgt.kind {
+                            LightKind3D::Point { range } | LightKind3D::Spot { range, .. } => range,
+                            LightKind3D::Directional | LightKind3D::Area { .. } => 0.0,
+                        };
+                        push_light_gizmo(
+                            &mut debug_verts,
+                            pos,
+                            fwd,
+                            lgt.color,
+                            matches!(lgt.kind, LightKind3D::Directional),
+                            range,
+                        );
+                    }
+                }
             }
 
             if matches!(lgt.kind, LightKind3D::Directional) && !primary_dir_found {
@@ -854,9 +944,20 @@ impl Renderer3D {
             if light_count >= MAX_LIGHTS_3D {
                 continue;
             }
-            let (kind_f, range, inner_c, outer_c) = match lgt.kind {
-                LightKind3D::Directional => (0.0, 0.0, 0.0, 0.0),
-                LightKind3D::Point { range } => (1.0, range, 0.0, 0.0),
+            let shadow_slot = if lgt.cast_shadows && env.shadows_enabled {
+                LocalShadowPass::build_jobs_for_light(
+                    lgt.kind,
+                    pos,
+                    fwd,
+                    lgt.shadow_bias.max(0.0001),
+                    &mut local_shadow_jobs,
+                )
+            } else {
+                -1.0
+            };
+            let (kind_f, range, inner_c, outer_c, area_r, area_u) = match lgt.kind {
+                LightKind3D::Directional => (0.0, 0.0, 0.0, 0.0, [0.0; 4], [0.0; 4]),
+                LightKind3D::Point { range } => (1.0, range, 0.0, 0.0, [0.0; 4], [0.0; 4]),
                 LightKind3D::Spot {
                     range,
                     inner_cone_deg,
@@ -866,6 +967,21 @@ impl Renderer3D {
                     range,
                     inner_cone_deg.to_radians().cos(),
                     outer_cone_deg.clamp(inner_cone_deg + 0.5, 89.0).to_radians().cos(),
+                    [0.0; 4],
+                    [0.0; 4],
+                ),
+                LightKind3D::Area {
+                    width,
+                    height,
+                    range,
+                    double_sided,
+                } => (
+                    3.0,
+                    range,
+                    if double_sided { 1.0 } else { 0.0 },
+                    0.0,
+                    [right_v.x, right_v.y, right_v.z, (width * 0.5).max(0.02)],
+                    [up_v.x, up_v.y, up_v.z, (height * 0.5).max(0.02)],
                 ),
             };
             light_buf.items[light_count] = Light3DGpu {
@@ -877,11 +993,19 @@ impl Renderer3D {
                     lin_col[2] * lgt.intensity,
                     inner_c,
                 ],
-                spot_params: [outer_c, 0.0, 0.0, 0.0],
+                spot_params: [
+                    outer_c,
+                    shadow_slot,
+                    lgt.shadow_bias.max(0.0001),
+                    lgt.volumetric.max(0.0),
+                ],
+                area_right_hw: area_r,
+                area_up_hh: area_u,
             };
             light_count += 1;
         }
         light_buf.count[0] = light_count as u32;
+        let local_shadow_u = LocalShadowPass::make_uniform(&local_shadow_jobs);
 
         if options.show_camera_bounds {
             for (meta, cam) in world.ecs.query::<(&EntityMeta, &flopr_core::Camera)>().iter() {
@@ -943,6 +1067,7 @@ impl Renderer3D {
             flopr_core::SkyMode3D::Procedural => 0.0,
             flopr_core::SkyMode3D::Gradient => 1.0,
             flopr_core::SkyMode3D::SolidColor => 2.0,
+            flopr_core::SkyMode3D::Hdri => 3.0,
         };
         let cam_u = Camera3DUniform {
             view_proj: view_proj.to_cols_array_2d(),
@@ -979,6 +1104,18 @@ impl Renderer3D {
                 env.horizon_haze.clamp(0.0, 1.0),
                 0.0,
             ],
+            hdri_params: [
+                if self.ibl_cache.has_hdri() { 1.0 } else { 0.0 },
+                env.hdri_rotation_deg.to_radians(),
+                env.fog_height_falloff.max(0.0),
+                env.fog_base_height,
+            ],
+            vol_params: [
+                env.volumetric_intensity.max(0.0),
+                env.volumetric_anisotropy.clamp(-0.85, 0.92),
+                env.volumetric_steps.clamp(8, 48) as f32,
+                near,
+            ],
         };
 
         let shadow_u = self.shadow_pass.compute_cascades(
@@ -994,6 +1131,11 @@ impl Renderer3D {
         queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(&cam_u));
         queue.write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&light_buf));
         queue.write_buffer(&self.shadow_u_buffer, 0, bytemuck::bytes_of(&shadow_u));
+        queue.write_buffer(
+            &self.local_shadow_u_buffer,
+            0,
+            bytemuck::bytes_of(&local_shadow_u),
+        );
 
         let mut asset_paths: Vec<String> = Vec::new();
         for (meta, mesh) in world.ecs.query::<(&EntityMeta, &Mesh3D)>().iter() {
@@ -1029,7 +1171,7 @@ impl Renderer3D {
             )>()
             .iter()
         {
-            if !world.is_entity_active_in_hierarchy(meta.id) {
+            if options.exclude_mesh_id == Some(meta.id) || !world.is_entity_active_in_hierarchy(meta.id) {
                 continue;
             }
             let model = world.world_matrix(meta.id);
@@ -1336,11 +1478,22 @@ impl Renderer3D {
             queue.write_buffer(&self.bone_buffer, 0, bytemuck::cast_slice(&gpu_bones));
         }
 
-        if shadows_enabled && !opaque_items.is_empty() {
+        if (shadows_enabled || !local_shadow_jobs.is_empty()) && !opaque_items.is_empty() {
             let shadow_draws =
                 build_coalesced_depth_draws(&opaque_items, &self.meshes, |it| it.cast_shadows);
-            self.shadow_pass
-                .render(queue, encoder, &self.object_bg, &shadow_u, &shadow_draws);
+            if shadows_enabled {
+                self.shadow_pass
+                    .render(queue, encoder, &self.object_bg, &shadow_u, &shadow_draws);
+            }
+            if !local_shadow_jobs.is_empty() {
+                self.local_shadows.render(
+                    queue,
+                    encoder,
+                    &self.object_bg,
+                    &local_shadow_jobs,
+                    &shadow_draws,
+                );
+            }
         }
 
         let mut bb_verts: Vec<BillboardVertex3D> = Vec::new();
@@ -1443,7 +1596,8 @@ impl Renderer3D {
             }
         }
 
-        if self.gtao_pass.ensure_targets(device, w, h) {
+        let gtao_rebuilt = self.gtao_pass.ensure_targets(device, w, h);
+        if gtao_rebuilt || ibl_changed {
             self.scene_bg = create_scene_bg(
                 device,
                 &self.scene_bgl,
@@ -1452,12 +1606,26 @@ impl Renderer3D {
                 &self.shadow_u_buffer,
                 &self.shadow_pass,
                 &self.gtao_pass,
+                &self.local_shadow_u_buffer,
+                &self.local_shadows,
+                &self.ibl_cache,
             );
         }
         let depth_draws = build_coalesced_depth_draws(&opaque_items, &self.meshes, |it| {
             it.visible_cam && !it.alpha_masked
         });
         self.gtao_pass.render(encoder, &self.object_bg, &depth_draws);
+        self.volumetric_pass.render(
+            device,
+            queue,
+            encoder,
+            w,
+            h,
+            &env,
+            &self.scene_bg,
+            self.gtao_pass.depth_view(),
+            gtao_rebuilt,
+        );
 
         let (hdr_view, msaa_hdr_view, msaa_depth_view) = self.hdr_post.ensure_msaa_targets(device, w, h);
         {
@@ -1645,8 +1813,21 @@ impl Renderer3D {
             }
         }
 
-        self.hdr_post
-            .render_composite(queue, encoder, target_view, w, h, &env, &world.post_process);
+        self.hdr_post.render_composite(
+            device,
+            queue,
+            encoder,
+            target_view,
+            w,
+            h,
+            &env,
+            &world.post_process,
+            self.gtao_pass.depth_view(),
+            self.volumetric_pass.view(),
+            inv_view_proj.to_cols_array_2d(),
+            cam_pos.to_array(),
+            world.elapsed as f32,
+        );
     }
 }
 

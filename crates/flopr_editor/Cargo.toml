@@ -10,12 +10,17 @@ bytemuck.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
+flopr_art = { path = "../flopr_art" }
 flopr_core = { path = "../flopr_core" }
 flopr_mcp = { path = "../flopr_mcp" }
+flopr_mesh = { path = "../flopr_mesh" }
+flopr_music = { path = "../flopr_music" }
 flopr_pixel = { path = "../flopr_pixel" }
 flopr_render = { path = "../flopr_render" }
 flopr_script = { path = "../flopr_script" }
 flopr_sfx = { path = "../flopr_sfx" }
+flopr_timeline = { path = "../flopr_timeline" }
+flopr_video = { path = "../flopr_video" }
 glam.workspace = true
 image.workspace = true
 pollster.workspace = true

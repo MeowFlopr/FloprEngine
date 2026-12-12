@@ -147,6 +147,32 @@ pub(crate) fn push_light_gizmo(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_area_light_gizmo(
+    verts: &mut Vec<LineVertex3D>,
+    pos: Vec3,
+    normal: Vec3,
+    right: Vec3,
+    up: Vec3,
+    hw: f32,
+    hh: f32,
+    color: [f32; 3],
+) {
+    let c = [color[0], color[1], color[2], 0.9];
+    let p0 = pos - right * hw - up * hh;
+    let p1 = pos + right * hw - up * hh;
+    let p2 = pos + right * hw + up * hh;
+    let p3 = pos - right * hw + up * hh;
+    push_line(verts, p0, p1, c);
+    push_line(verts, p1, p2, c);
+    push_line(verts, p2, p3, c);
+    push_line(verts, p3, p0, c);
+    let n = normal.normalize_or_zero();
+    if n.length_squared() > 1e-5 {
+        push_line(verts, pos, pos + n * 0.85, c);
+    }
+}
+
 pub(crate) fn push_camera_frustum_gizmo(
     verts: &mut Vec<LineVertex3D>,
     pos: Vec3,

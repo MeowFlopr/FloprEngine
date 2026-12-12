@@ -1,4 +1,4 @@
-# <img src="assets/brand/flopr_logo_512.png" alt="Flopr" width="36" valign="middle" /> Flopr `v0.5.0`
+# <img src="assets/brand/flopr_logo_512.png" alt="Flopr" width="36" valign="middle" /> Flopr `v0.6.0`
 
 [English](README.md) | [Русский](README.ru.md)
 
@@ -12,6 +12,8 @@ Flopr — это не просто классический движок, к к�
 - **Замкнутая визуальная, композиционная и геймплейная проверка**: агент может делать headless-скриншоты напрямую с GPU (`screenshot` с сеткой и коллайдерами), получать многоракурсные превью 3D-моделей и анимаций (`turnaround`, `character_sheet`, `anim_strip_dual`), запускать аудит раскладки и анти-слоп гейты (`inspect_scene_layout`, `inspect_ui_layout`, `audit_slop`), проверять достижимость и темп (`simulate_pacing`), прогонять автоплейтесты (`verify_playtest`, `run_input_sequence`, `simulate_input`, `step_simulation`) и читать логи (`get_logs`).
 - **Встроенная генерация всех 2D/3D ассетов**: процедурные 3D-модели в `.glb` (`generate_model3d` через программируемый `.model3d.rhai` DSL, Surface Nets SDF, `BranchLoft`/`SectionLoft`, hard-surface примитивы, PBR-карты, скелет и пресеты анимаций), пиксель-арт и спрайтшиты (`generate_pixel_sprite`), стилизованный HD 2D SDF/векторный арт (`generate_art`), синтез звуковых эффектов (`generate_sfx`) и бесшовной зацикленной стерео-музыки (`generate_music`) сразу в `assets/` проекта — без внешних редакторов.
 - **Экспорт в один вызов**: сборка под Windows/Linux/macOS (единый пакет `game.fpk`), Web (`wasm`) и Android (`apk`) прямо из MCP или визуального редактора.
+- **Таймлайн и видеостудия**: создание детерминированных 2D/3D-последовательностей с ключевыми кадрами камеры, скелетной анимацией, shape-треками, оверлеями и аудио; предпросмотр и экспорт в MP4, WebM, GIF или последовательность PNG, включая прозрачность и размытие движения.
+- **Расширенное 3D-освещение и постобработка**: image-based lighting, глубина резкости, объёмное освещение, локальные тени и настройки ambient occlusion.
 
 ## Пример игры, созданной с ИИ на Flopr — *«До первого звонка» (FlaSy)*
 
@@ -34,7 +36,7 @@ Flopr — это не просто классический движок, к к�
 - **Система UI (`ui_pass` + `flopr_core`)**: адаптивное масштабирование (`ui_reference_size`, `ui_scale`) и якоря, `Panel` (скругление, `chamfer`-фаски, градиенты, 9-slice), `Label` (перенос строк, выравнивание, печатная машинка `visible_chars`, `[color=...]` rich-text), `Image`, `Button`, `ProgressBar`, `Slider`, `Toggle`, `TextInput`, контейнеры `HBox`, `VBox`, `GridContainer`, `ScrollContainer`, `Margin`, `UiAlign` (`Start`/`Center`/`End`/`Stretch`), навигация фокусом и генератор экранов `build_ui_screen`.
 - **Аудиосистема, процедурные SFX и музыка (`flopr_audio`, `flopr_sfx`, `flopr_music`, `rodio`)**: неблокирующий аудиопоток, воспроизведение WAV, OGG Vorbis, `.sfx.ron` и `.music.ron`, раздельные каналы громкости, кроссфейд музыки, эмбиент-каналы, ограничение голосов, 2D-панорамирование и 3D-пространственный звук (`play_sfx_spatial_3d`, `set_listener_3d`), процедурный синтез SFX (`flopr_sfx`: 16 пресетов и DSP-эффекты) и процедурная стерео-музыка (`flopr_music`: 8 жанровых пресетов, step-секвенсор и драм-сетки).
 - **Процедурные 3D-модели, Pixel Art и HD 2D Art (`flopr_mesh`, `flopr_pixel`, `flopr_art`)**: программируемый `.model3d.rhai` `bmesh` DSL, Surface Nets SDF, `BranchLoft`/`SectionLoft`/`Lathe`/`Loft`/hard-surface билдеры, запекание UV/AO и экспорт `.glb` (`flopr_mesh`); пиксель-арт генератор и упаковщик спрайтшитов (`flopr_pixel`); HD 2D SDF/векторный рендерер с SSAA (`flopr_art`).
-- **Визуальный редактор и нативный установщик Windows (`flopr_editor`, `flopr_installer`, `egui`)**: темы Material 3 Expressive и GPU **Liquid Glass** с палитрами акцента, русский и английский интерфейсы, менеджер проектов, 2D- и 3D-вьюпорты с гизмо и пикингом, кнопки «Snap to Surface» и «Fit to Mesh», лента AI Activity, редактор скриптов Rhai, пиксель-арт редактор, SFX Studio, live-профайлер, дифф-Undo/Redo, окно экспорта, проверка обновлений на GitHub и нативный установщик Windows в стиле Liquid Glass (`flopr_installer`).
+- **Визуальный редактор и нативный установщик Windows (`flopr_editor`, `flopr_installer`, `egui`)**: темы Material 3 Expressive и GPU **Liquid Glass** с палитрами акцента, русский и английский интерфейсы, менеджер проектов, 2D- и 3D-вьюпорты с гизмо и пикингом, кнопки «Snap to Surface» и «Fit to Mesh», лента AI Activity, редактор Rhai, редактор пиксель-арта, Art Studio, Model Studio, Music Studio, таймлайн, SFX Studio, live-профайлер, дифф-Undo/Redo, окно экспорта, проверка обновлений на GitHub и нативный установщик Windows в стиле Liquid Glass (`flopr_installer`).
 - **MCP-сервер и AI-скиллы (`flopr_mcp`)**: stdio JSON-RPC MCP-сервер и скиллы в [`skills/flopr-engine`](skills/flopr-engine/SKILL.md) и [`skills/flopr-engine-dev`](skills/flopr-engine-dev/SKILL.md).
 
 ## Архитектура workspace
@@ -51,8 +53,10 @@ Flopr — это не просто классический движок, к к�
 | [`crates/flopr_pixel`](crates/flopr_pixel) | Процедурный генератор пиксель-арта по палитрам, примитивам, дизерингу, selective outlines и спрайтшитам |
 | [`crates/flopr_art`](crates/flopr_art) | Процедурный рендерер стилизованного HD 2D SDF/векторного арта с SSAA, шейдингом и анимацией |
 | [`crates/flopr_mesh`](crates/flopr_mesh) | Процедурный генератор 3D `.glb` (`.model3d.rhai` DSL, Surface Nets SDF, `BranchLoft`, `SectionLoft`, hard-surface, декали, скиннинг, походки/анимации) |
+| [`crates/flopr_timeline`](crates/flopr_timeline) | Детерминированные последовательности, анимационные треки, кривые и Rhai DSL |
+| [`crates/flopr_video`](crates/flopr_video) | Офлайн-рендер последовательностей, сведение аудио и кодирование MP4/WebM/GIF/PNG |
 | [`crates/flopr_mcp`](crates/flopr_mcp) | Runtime движка, MCP-инструменты (`build_scene_blueprint`, `build_ui_screen`, `verify_playtest`, `audit_slop` и др.), экспортёр под Desktop / WASM / Android |
-| [`crates/flopr_editor`](crates/flopr_editor) | Визуальная 2D/3D IDE на `egui`, темы Material 3 Expressive и Liquid Glass, локализация EN/RU, Project Hub, редактор спрайтов, SFX Studio, автообновление |
+| [`crates/flopr_editor`](crates/flopr_editor) | Визуальная 2D/3D IDE на `egui`, темы Material 3 Expressive и Liquid Glass, локализация EN/RU, Project Hub, творческие студии, таймлайн, SFX Studio, автообновление |
 | [`crates/flopr_installer`](crates/flopr_installer) | Автономный установщик и деинсталлятор Windows в стиле GPU Liquid Glass с настройкой MCP и скиллов |
 | [`crates/flopr_player`](crates/flopr_player) | Автономный раннер игры (десктопный exe и Android `NativeActivity` `cdylib`) |
 
@@ -60,7 +64,7 @@ Flopr — это не просто классический движок, к к�
 
 ### Скачать готовую сборку (Windows)
 
-Готовые сборки для Windows x86_64 — нативный **установщик** (`Flopr-v0.5.0-windows-x86_64-setup.exe`) и портативный архив (`Flopr-v0.5.0-windows-x86_64.zip`, включающий `Flopr.exe`, `flopr_player.exe`, `flopr_mcp.exe`, `flopr_setup.exe` и `skills/`) — доступны на странице [GitHub Releases](https://github.com/MeowFlopr/FloprEngine/releases/latest).
+Готовые сборки для Windows x86_64 — нативный **установщик** и портативный архив — доступны на странице [GitHub Releases](https://github.com/MeowFlopr/FloprEngine/releases/latest).
 
 Установщик Windows содержит все файлы для установки без интернета и устанавливает Flopr для текущего пользователя. Можно выбрать полную, компактную или выборочную установку либо только редактор и добавить ярлыки в меню «Пуск» и на рабочий стол. Поддерживаются Codex, Claude Code, Google Antigravity, OpenCode 1 и 2 и другие stdio-клиенты с секцией `mcpServers` в JSON или JSONC. Для стороннего клиента укажите путь к его конфигу и папке навыков. Если установщик обнаружит запущенный клиент, он предложит его перезапустить.
 
@@ -108,27 +112,7 @@ cargo test --workspace
 
 ## Процесс разработки и объём кода
 
-Flopr `v0.5.0` построен на чистом Rust и разбит на **14 независимых крейтов** поверх `wgpu`, `egui`, `hecs`, `rhai`, `rodio` и `winit`, а стабильность проверяется набором из **261 автотеста** (2D и 3D-физика и CCD, GJK/EPA и `TriMeshBvh`, поиск пути `A*`, встроенные контроллеры, диалоги и квесты, Rhai-рантайм, headless-рендер 2D/3D на GPU, пространственный звук, процедурный синтез SFX и музыки, генератор пиксель-арта, HD 2D SDF-арта и `.model3d.rhai`/SDF 3D `.glb`, авто-верификатор плейтеста и экспорт под Android/WASM).
-
-Текущий объём кодовой базы в `crates/`: **139 699 строк** в **200 исходных файлах** (`184` файла `.rs` — `137 657` строк и `16` WGSL-шейдеров — `2 042` строки):
-
-| Крейт | Файлов | Строк |
-| --- | --- | --- |
-| `flopr_mesh` | 35 | 24 884 |
-| `flopr_editor` | 34 | 24 577 |
-| `flopr_core` | 22 | 19 738 |
-| `flopr_mcp` | 16 | 18 782 |
-| `flopr_render` | 37 | 16 506 |
-| `flopr_script` | 9 | 10 274 |
-| `flopr_installer` | 10 | 6 975 |
-| `flopr_sfx` | 8 | 4 734 |
-| `flopr_art` | 6 | 3 098 |
-| `flopr_pixel` | 4 | 2 763 |
-| `flopr_music` | 6 | 2 559 |
-| `flopr_physics3d` | 9 | 2 452 |
-| `flopr_audio` | 1 | 1 260 |
-| `flopr_player` | 3 | 1 097 |
-| **Итого** | **200** | **139 699** |
+Flopr `v0.6.0` расширяет workspace отдельными крейтами для таймлайна и видео. В релиз входят создание последовательностей и офлайн-экспорт видео, новые творческие студии, расширенные инструменты автоплейтеста и проверки качества, а также новые возможности 3D-освещения и постобработки. Подробности — в [чейнджлоге](CHANGELOG.md).
 
 ## Документация
 
@@ -136,6 +120,7 @@ Flopr `v0.5.0` построен на чистом Rust и разбит на **14
 - [Архитектура и правила 3D-подсистемы](docs/3D_ARCHITECTURE.md)
 - [Гайд по сборке под Android и мультитачу](docs/ANDROID.ru.md) ([English](docs/ANDROID.md))
 - [Скилл для AI-агентов (`skills/flopr-engine`)](skills/flopr-engine/SKILL.md)
+- [Чейнджлог](CHANGELOG.md)
 
 ## Лицензия
 

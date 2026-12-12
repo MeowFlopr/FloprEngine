@@ -1,8 +1,9 @@
 use flopr_core::{
-    Camera, Collider2D, EntityData, ProjectConfig, RigidBody2D,
-    SceneData, Script, ScriptValue, Sprite2D, TileMap2D, UiAnchor, UiElement, UiKind, UiTextAlign,
-    Velocity, ViewMode,
+    Camera, CameraMode, Collider2D, EntityData, Environment3D, Light3D, LightKind3D, Material3D,
+    Mesh3D, MeshKind, ProjectConfig, RigidBody2D, SceneData, Script, ScriptValue, Shape2D,
+    ShapeKind2D, Sprite2D, TileMap2D, UiAnchor, UiElement, UiKind, UiTextAlign, Velocity, ViewMode,
 };
+use flopr_timeline::compile_rhai_sequence;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,14 +14,18 @@ pub enum ProjectTemplate {
     Platformer2D,
     TopDown2D,
     Sandbox3D,
+    MotionDesign2D,
+    Clip3D,
 }
 
 impl ProjectTemplate {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::Platformer2D,
         Self::TopDown2D,
-        Self::Blank2D,
+        Self::MotionDesign2D,
         Self::Sandbox3D,
+        Self::Clip3D,
+        Self::Blank2D,
     ];
 
     pub fn label(self) -> &'static str {
@@ -29,6 +34,8 @@ impl ProjectTemplate {
             Self::Platformer2D => "Platformer 2D",
             Self::TopDown2D => "Top-Down 2D",
             Self::Sandbox3D => "3D Sandbox",
+            Self::MotionDesign2D => "Motion Design 2D",
+            Self::Clip3D => "3D Clip Studio",
         }
     }
 
@@ -38,12 +45,14 @@ impl ProjectTemplate {
             Self::Platformer2D => "Player with jump, TileMap floor, one-way platform, pickup, and HUD.",
             Self::TopDown2D => "Zero-gravity arena, 8-way player movement, shooting prefab, and camera follow.",
             Self::Sandbox3D => "3D perspective camera, ground plane, and rotating lit cube.",
+            Self::MotionDesign2D => "Vector Shape2D + Trim Paths, kinetic UI titles, and starter intro timeline.",
+            Self::Clip3D => "Golden-hour lighting, SplineCamera + CameraCut rig, and DoF showcase timeline.",
         }
     }
 
     pub fn view_mode(self) -> ViewMode {
         match self {
-            Self::Sandbox3D => ViewMode::Mode3D,
+            Self::Sandbox3D | Self::Clip3D => ViewMode::Mode3D,
             _ => ViewMode::Mode2D,
         }
     }
@@ -69,6 +78,7 @@ pub fn create_project_from_template(
         "scenes",
         "scripts",
         "prefabs",
+        "sequences",
         "assets/textures",
         "assets/audio",
     ] {
@@ -117,6 +127,18 @@ pub fn create_project_from_template(
             fs::write(root.join("scripts/spin.rhai"), SPIN_3D_SCRIPT)
                 .map_err(|e| e.to_string())?;
             build_sandbox_3d_scene()
+        }
+        ProjectTemplate::MotionDesign2D => {
+            let seq = compile_rhai_sequence(MOTION_2D_SEQUENCE_RHAI).map_err(|e| e.to_string())?;
+            seq.save_file(root.join("sequences/intro.seq.ron"))
+                .map_err(|e| e.to_string())?;
+            build_motion_design_2d_scene()
+        }
+        ProjectTemplate::Clip3D => {
+            let seq = compile_rhai_sequence(CLIP_3D_SEQUENCE_RHAI).map_err(|e| e.to_string())?;
+            seq.save_file(root.join("sequences/showcase.seq.ron"))
+                .map_err(|e| e.to_string())?;
+            build_clip_3d_scene()
         }
     };
 
@@ -435,6 +457,205 @@ fn on_update(dt) {
 }
 "#;
 
+const MOTION_2D_SEQUENCE_RHAI: &str = r#"sequence("MotionIntro", 60, 4.0);
+resolution(1280, 720);
+marker(0.0, "Start");
+marker(1.2, "TitleReveal");
+let ring_trim = track_prop("AccentRing", "trim_end", [
+    [0.0, 0.0, "ease_out"],
+    [1.4, 1.0, "linear"]
+]);
+add_oscillate(ring_trim, 0.25, 0.02, 0.0);
+track_rot("AccentRing", [[0.0, [0.0, 0.0, 0.0]], [4.0, [0.0, 0.0, 180.0]]]);
+text_stagger(["TitleWord", "SubWord"], 0.6, 0.35, 0.7, 18.0);
+"#;
+
+const CLIP_3D_SEQUENCE_RHAI: &str = r#"sequence("ClipShowcase", 30, 5.0);
+resolution(1280, 720);
+marker(0.0, "WideOrbit");
+marker(2.6, "CloseDetail");
+camera_cut("CamWide", 0.0, 2.6);
+camera_cut("CamClose", 2.6, 5.0);
+spline_camera("CamWide",
+    [[0.0, [-5.0, 2.8, 7.5]], [1.3, [0.0, 3.2, 6.2]], [2.6, [5.0, 2.5, 6.8]]],
+    [[0.0, [0.0, 0.9, 0.0]], [2.6, [0.0, 1.1, 0.0]]],
+    [[0.0, 52.0], [2.6, 42.0]]
+);
+track_rot("Centerpiece", [[0.0, [0.0, 0.0, 0.0]], [5.0, [0.0, 220.0, 0.0]]]);
+env_track("dof_focus_distance", [[0.0, 7.5], [2.6, 4.2], [5.0, 3.6]]);
+"#;
+
+fn build_motion_design_2d_scene() -> SceneData {
+    let mut cam = EntityData::new_empty(1, "MainCamera");
+    cam.tag = String::from("camera");
+    cam.camera = Some(Camera {
+        clear_color: [0.06, 0.08, 0.13, 1.0],
+        ..Default::default()
+    });
+
+    let mut ring = EntityData::new_empty(2, "AccentRing");
+    ring.shape2d = Some(Shape2D {
+        kind: ShapeKind2D::Ring {
+            outer_radius: 170.0,
+            inner_radius: 146.0,
+            segments: 64,
+        },
+        fill_color: [0.18, 0.72, 0.82, 0.25],
+        stroke_color: [0.32, 0.88, 0.95, 1.0],
+        stroke_width: 6.0,
+        trim_end: 0.85,
+        layer: 1,
+        ..Default::default()
+    });
+
+    let mut badge = EntityData::new_empty(3, "CenterBadge");
+    badge.shape2d = Some(Shape2D {
+        kind: ShapeKind2D::Rect {
+            size: [260.0, 110.0],
+            corner_radius: 22.0,
+        },
+        fill_color: [0.12, 0.16, 0.26, 0.92],
+        stroke_color: [0.42, 0.65, 1.0, 0.9],
+        stroke_width: 3.0,
+        layer: 2,
+        ..Default::default()
+    });
+
+    let mut title = EntityData::new_empty(4, "TitleWord");
+    title.ui = Some(UiElement {
+        anchor: UiAnchor::Center,
+        offset: [0.0, -14.0],
+        size: [420.0, 48.0],
+        layer: 5,
+        kind: UiKind::Label {
+            text: String::from("FLOPR STUDIO"),
+            font_size: 36.0,
+            color: [0.96, 0.98, 1.0, 1.0],
+            font: None,
+            align: UiTextAlign::Center,
+            wrap: false,
+            visible_chars: None,
+            shadow_color: Some([0.0, 0.0, 0.0, 0.65]),
+            shadow_offset: [2.0, 2.0],
+            outline_color: None,
+            outline_width: 0.0,
+        },
+        ..Default::default()
+    });
+
+    let mut sub = EntityData::new_empty(5, "SubWord");
+    sub.ui = Some(UiElement {
+        anchor: UiAnchor::Center,
+        offset: [0.0, 24.0],
+        size: [420.0, 30.0],
+        layer: 5,
+        kind: UiKind::Label {
+            text: String::from("MOTION TIMELINE & VIDEO"),
+            font_size: 16.0,
+            color: [0.45, 0.85, 0.95, 1.0],
+            font: None,
+            align: UiTextAlign::Center,
+            wrap: false,
+            visible_chars: None,
+            shadow_color: None,
+            shadow_offset: [0.0, 0.0],
+            outline_color: None,
+            outline_width: 0.0,
+        },
+        ..Default::default()
+    });
+
+    SceneData {
+        name: String::from("MotionIntro"),
+        view_mode: ViewMode::Mode2D,
+        entities: vec![cam, ring, badge, title, sub],
+        ..Default::default()
+    }
+}
+
+fn build_clip_3d_scene() -> SceneData {
+    let mut env3d = Environment3D::from_preset("golden_hour").unwrap_or_default();
+    env3d.dof_enabled = true;
+    env3d.dof_focus_distance = 7.5;
+    env3d.dof_focus_range = 3.5;
+    env3d.dof_bokeh_radius = 6.0;
+
+    let mut cam_wide = EntityData::new_empty(1, "CamWide");
+    cam_wide.transform.position = [-5.0, 2.8, 7.5];
+    cam_wide.transform.rotation_deg = [-16.0, -32.0, 0.0];
+    cam_wide.camera = Some(Camera {
+        active: true,
+        mode: CameraMode::Perspective3D {
+            fov_deg: 52.0,
+            target: [0.0, 1.0, 0.0],
+        },
+        ..Default::default()
+    });
+
+    let mut cam_close = EntityData::new_empty(2, "CamClose");
+    cam_close.transform.position = [1.8, 1.9, 3.6];
+    cam_close.transform.rotation_deg = [-14.0, 26.0, 0.0];
+    cam_close.camera = Some(Camera {
+        active: false,
+        mode: CameraMode::Perspective3D {
+            fov_deg: 36.0,
+            target: [0.0, 1.2, 0.0],
+        },
+        ..Default::default()
+    });
+
+    let mut floor = EntityData::new_empty(3, "StageFloor");
+    floor.transform.scale = [18.0, 1.0, 18.0];
+    floor.mesh = Some(Mesh3D {
+        kind: MeshKind::Plane,
+        ..Default::default()
+    });
+    floor.material3d = Some(Material3D {
+        base_color: [0.22, 0.24, 0.29, 1.0],
+        roughness: 0.45,
+        metallic: 0.15,
+        ..Default::default()
+    });
+
+    let mut centerpiece = EntityData::new_empty(4, "Centerpiece");
+    centerpiece.transform.position = [0.0, 1.2, 0.0];
+    centerpiece.transform.scale = [1.4, 1.4, 1.4];
+    centerpiece.mesh = Some(Mesh3D {
+        kind: MeshKind::Cube,
+        ..Default::default()
+    });
+    centerpiece.material3d = Some(Material3D {
+        base_color: [0.95, 0.68, 0.28, 1.0],
+        metallic: 0.85,
+        roughness: 0.22,
+        ..Default::default()
+    });
+
+    let mut spot = EntityData::new_empty(5, "RimSpot");
+    spot.transform.position = [3.5, 4.8, -3.5];
+    spot.transform.rotation_deg = [-42.0, 135.0, 0.0];
+    spot.light3d = Some(Light3D {
+        kind: LightKind3D::Spot {
+            range: 18.0,
+            inner_cone_deg: 18.0,
+            outer_cone_deg: 36.0,
+        },
+        color: [1.0, 0.86, 0.65],
+        intensity: 6.0,
+        cast_shadows: true,
+        volumetric: 0.8,
+        ..Default::default()
+    });
+
+    SceneData {
+        name: String::from("ClipShowcase"),
+        view_mode: ViewMode::Mode3D,
+        env3d,
+        entities: vec![cam_wide, cam_close, floor, centerpiece, spot],
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +680,12 @@ mod tests {
                 for entry in entries.flatten() {
                     let src = fs::read_to_string(entry.path()).unwrap();
                     host.validate_source(&src).unwrap();
+                }
+            }
+            let seq_dir = dir.join("sequences");
+            if let Ok(entries) = fs::read_dir(seq_dir) {
+                for entry in entries.flatten() {
+                    flopr_timeline::Sequence::load_file(entry.path()).unwrap();
                 }
             }
         }

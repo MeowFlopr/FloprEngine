@@ -318,6 +318,16 @@ pub enum LightKind3D {
         #[serde(default = "default_spot_outer")]
         outer_cone_deg: f32,
     },
+    Area {
+        #[serde(default = "default_area_width")]
+        width: f32,
+        #[serde(default = "default_area_height")]
+        height: f32,
+        #[serde(default = "default_point_range")]
+        range: f32,
+        #[serde(default)]
+        double_sided: bool,
+    },
 }
 
 fn default_point_range() -> f32 {
@@ -330,6 +340,18 @@ fn default_spot_inner() -> f32 {
 
 fn default_spot_outer() -> f32 {
     38.0
+}
+
+fn default_area_width() -> f32 {
+    2.0
+}
+
+fn default_area_height() -> f32 {
+    1.0
+}
+
+fn default_local_shadow_bias() -> f32 {
+    0.0015
 }
 
 impl Default for LightKind3D {
@@ -352,6 +374,10 @@ pub struct Light3D {
     pub cast_shadows: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub volumetric: f32,
+    #[serde(default = "default_local_shadow_bias")]
+    pub shadow_bias: f32,
 }
 
 impl Default for Light3D {
@@ -364,6 +390,8 @@ impl Default for Light3D {
             intensity: 2.0,
             cast_shadows: false,
             enabled: true,
+            volumetric: 0.0,
+            shadow_bias: default_local_shadow_bias(),
         }
     }
 }
@@ -374,6 +402,7 @@ pub enum SkyMode3D {
     Procedural,
     Gradient,
     SolidColor,
+    Hdri,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -386,7 +415,7 @@ pub enum TonemapMode3D {
     Neutral,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Environment3D {
     #[serde(default)]
     pub sky_mode: SkyMode3D,
@@ -432,6 +461,44 @@ pub struct Environment3D {
     pub cloud_speed: f32,
     #[serde(default = "default_horizon_haze")]
     pub horizon_haze: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdri_path: Option<String>,
+    #[serde(default)]
+    pub hdri_rotation_deg: f32,
+    #[serde(default)]
+    pub fog_height_falloff: f32,
+    #[serde(default)]
+    pub fog_base_height: f32,
+    #[serde(default)]
+    pub volumetric_intensity: f32,
+    #[serde(default = "default_volumetric_anisotropy")]
+    pub volumetric_anisotropy: f32,
+    #[serde(default = "default_volumetric_steps")]
+    pub volumetric_steps: u32,
+    #[serde(default)]
+    pub dof_enabled: bool,
+    #[serde(default = "default_dof_focus_distance")]
+    pub dof_focus_distance: f32,
+    #[serde(default = "default_dof_focus_range")]
+    pub dof_focus_range: f32,
+    #[serde(default = "default_dof_bokeh_radius")]
+    pub dof_bokeh_radius: f32,
+    #[serde(default)]
+    pub grade_temperature: f32,
+    #[serde(default)]
+    pub grade_tint: f32,
+    #[serde(default = "default_one")]
+    pub grade_saturation: f32,
+    #[serde(default = "default_one")]
+    pub grade_contrast: f32,
+    #[serde(default)]
+    pub grade_lift: [f32; 3],
+    #[serde(default = "default_rgb_one")]
+    pub grade_gamma: [f32; 3],
+    #[serde(default = "default_rgb_one")]
+    pub grade_gain: [f32; 3],
+    #[serde(default)]
+    pub film_grain: f32,
 }
 
 fn default_sun_intensity() -> f32 {
@@ -456,6 +523,30 @@ fn default_cloud_speed() -> f32 {
 
 fn default_horizon_haze() -> f32 {
     0.35
+}
+
+fn default_volumetric_anisotropy() -> f32 {
+    0.62
+}
+
+fn default_volumetric_steps() -> u32 {
+    24
+}
+
+fn default_dof_focus_distance() -> f32 {
+    8.0
+}
+
+fn default_dof_focus_range() -> f32 {
+    4.0
+}
+
+fn default_dof_bokeh_radius() -> f32 {
+    6.0
+}
+
+fn default_rgb_one() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
 }
 
 impl Default for Environment3D {
@@ -483,6 +574,25 @@ impl Default for Environment3D {
             cloud_coverage: default_cloud_coverage(),
             cloud_speed: default_cloud_speed(),
             horizon_haze: default_horizon_haze(),
+            hdri_path: None,
+            hdri_rotation_deg: 0.0,
+            fog_height_falloff: 0.0,
+            fog_base_height: 0.0,
+            volumetric_intensity: 0.0,
+            volumetric_anisotropy: default_volumetric_anisotropy(),
+            volumetric_steps: default_volumetric_steps(),
+            dof_enabled: false,
+            dof_focus_distance: default_dof_focus_distance(),
+            dof_focus_range: default_dof_focus_range(),
+            dof_bokeh_radius: default_dof_bokeh_radius(),
+            grade_temperature: 0.0,
+            grade_tint: 0.0,
+            grade_saturation: 1.0,
+            grade_contrast: 1.0,
+            grade_lift: [0.0, 0.0, 0.0],
+            grade_gamma: [1.0, 1.0, 1.0],
+            grade_gain: [1.0, 1.0, 1.0],
+            film_grain: 0.0,
         }
     }
 }
@@ -551,6 +661,68 @@ impl Environment3D {
                 env.exposure = 1.05;
                 env.cloud_coverage = 0.0;
                 env.horizon_haze = 0.15;
+                Some(env)
+            }
+            "golden_hour" | "goldenhour" => {
+                env.sky_mode = SkyMode3D::Procedural;
+                env.sky_top_color = [0.22, 0.36, 0.64];
+                env.sky_horizon_color = [0.96, 0.68, 0.42];
+                env.sky_ground_color = [0.20, 0.14, 0.10];
+                env.sun_direction = [-0.62, -0.24, -0.74];
+                env.sun_color = [1.0, 0.78, 0.48];
+                env.sun_intensity = 3.1;
+                env.ambient_intensity = 0.42;
+                env.ibl_intensity = 0.80;
+                env.fog_enabled = true;
+                env.fog_color = [0.92, 0.68, 0.45];
+                env.fog_density = 0.015;
+                env.fog_start = 16.0;
+                env.fog_end = 160.0;
+                env.fog_height_falloff = 0.08;
+                env.volumetric_intensity = 0.35;
+                env.grade_temperature = 0.14;
+                env.tonemap = TonemapMode3D::AgX;
+                env.cloud_coverage = 0.35;
+                env.horizon_haze = 0.65;
+                Some(env)
+            }
+            "noir" => {
+                env.sky_mode = SkyMode3D::Gradient;
+                env.sky_top_color = [0.05, 0.06, 0.09];
+                env.sky_horizon_color = [0.14, 0.16, 0.21];
+                env.sky_ground_color = [0.03, 0.04, 0.06];
+                env.sun_direction = [-0.55, -0.62, -0.56];
+                env.sun_color = [0.88, 0.92, 1.0];
+                env.sun_intensity = 2.0;
+                env.ambient_intensity = 0.14;
+                env.ibl_intensity = 0.35;
+                env.fog_enabled = true;
+                env.fog_color = [0.10, 0.12, 0.16];
+                env.fog_density = 0.022;
+                env.volumetric_intensity = 0.30;
+                env.grade_saturation = 0.18;
+                env.grade_contrast = 1.22;
+                env.film_grain = 0.06;
+                env.tonemap = TonemapMode3D::AgX;
+                Some(env)
+            }
+            "neon_club" | "neonclub" => {
+                env.sky_mode = SkyMode3D::Gradient;
+                env.sky_top_color = [0.03, 0.02, 0.08];
+                env.sky_horizon_color = [0.10, 0.04, 0.18];
+                env.sky_ground_color = [0.02, 0.02, 0.05];
+                env.sun_direction = [-0.30, -0.80, -0.52];
+                env.sun_color = [0.65, 0.72, 1.0];
+                env.sun_intensity = 0.4;
+                env.ambient_intensity = 0.16;
+                env.ibl_intensity = 0.55;
+                env.fog_enabled = true;
+                env.fog_color = [0.08, 0.05, 0.14];
+                env.fog_density = 0.02;
+                env.volumetric_intensity = 0.45;
+                env.grade_contrast = 1.12;
+                env.grade_saturation = 1.18;
+                env.tonemap = TonemapMode3D::AgX;
                 Some(env)
             }
             _ => None,
@@ -810,7 +982,7 @@ pub fn rotation_deg_looking_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::Material3D;
+    use super::{Environment3D, Light3D, LightKind3D, Material3D, SkyMode3D, TonemapMode3D};
 
     #[test]
     fn legacy_material3d_ron_defaults_pixel_art_false() {
@@ -818,5 +990,62 @@ mod tests {
         let mat: Material3D = ron::from_str(legacy).unwrap();
         assert!(!mat.pixel_art);
         assert!((mat.roughness - 0.7).abs() < 1e-5);
+    }
+
+    #[test]
+    fn legacy_env3d_and_light3d_ron_deserialize_with_defaults() {
+        let legacy_env = r#"(
+            sky_mode: Gradient,
+            sun_intensity: 1.8,
+            fog_enabled: true,
+        )"#;
+        let env: Environment3D = ron::from_str(legacy_env).unwrap();
+        assert_eq!(env.sky_mode, SkyMode3D::Gradient);
+        assert!((env.sun_intensity - 1.8).abs() < 1e-5);
+        assert!(env.fog_enabled);
+        assert!(env.hdri_path.is_none());
+        assert!((env.grade_saturation - 1.0).abs() < 1e-5);
+        assert!((env.grade_contrast - 1.0).abs() < 1e-5);
+        assert_eq!(env.volumetric_steps, 24);
+        assert!(!env.dof_enabled);
+
+        let legacy_light = r#"(
+            kind: Spot(range: 18.0, inner_cone_deg: 15.0, outer_cone_deg: 30.0),
+            intensity: 4.5,
+        )"#;
+        let lgt: Light3D = ron::from_str(legacy_light).unwrap();
+        assert!((lgt.intensity - 4.5).abs() < 1e-5);
+        assert!((lgt.volumetric - 0.0).abs() < 1e-5);
+        assert!((lgt.shadow_bias - 0.0015).abs() < 1e-5);
+
+        let area = Light3D {
+            kind: LightKind3D::Area {
+                width: 3.0,
+                height: 1.5,
+                range: 14.0,
+                double_sided: true,
+            },
+            ..Default::default()
+        };
+        let area_ron = ron::to_string(&area).unwrap();
+        let area_back: Light3D = ron::from_str(&area_ron).unwrap();
+        assert_eq!(area, area_back);
+    }
+
+    #[test]
+    fn cinematic_env3d_presets_load_cleanly() {
+        let gh = Environment3D::from_preset("golden_hour").unwrap();
+        assert!(gh.fog_enabled);
+        assert!(gh.fog_height_falloff > 0.0);
+        assert!(gh.volumetric_intensity > 0.0);
+        assert_eq!(gh.tonemap, TonemapMode3D::AgX);
+
+        let noir = Environment3D::from_preset("noir").unwrap();
+        assert!(noir.grade_saturation < 0.3);
+        assert!(noir.grade_contrast > 1.1);
+        assert!(noir.film_grain > 0.0);
+
+        let club = Environment3D::from_preset("neon_club").unwrap();
+        assert!(club.volumetric_intensity > 0.3);
     }
 }

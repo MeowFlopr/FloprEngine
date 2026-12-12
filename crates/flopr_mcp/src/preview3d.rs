@@ -42,6 +42,7 @@ fn spawn_directional_light(
         intensity,
         cast_shadows,
         enabled: true,
+        ..Default::default()
     });
     pw.spawn_from_data(ent);
 }

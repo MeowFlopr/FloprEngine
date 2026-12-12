@@ -21,8 +21,10 @@ mod script_editor;
 mod settings_ui;
 mod sfx_editor;
 mod sprite_editor;
+mod studio;
 mod templates;
 mod theme;
+mod timeline;
 mod theme_widgets;
 mod undo;
 #[cfg(windows)]
@@ -89,6 +91,7 @@ pub(crate) enum BottomTab {
     Console,
     Assets,
     Profiler,
+    Timeline,
     AiActivity,
 }
 
@@ -288,6 +291,8 @@ pub(crate) struct EditorApp {
     pub(crate) hovered_drop_files: bool,
     pub(crate) undo_history: undo::UndoHistory,
     pub(crate) dragging_entity: Option<EntityDrag>,
+    pub(crate) timeline: timeline::TimelineEditorState,
+    pub(crate) pending_video_export: Option<flopr_video::VideoExportConfig>,
     last_frame: Instant,
     last_dt: f32,
     accum_dt: f32,
@@ -428,6 +433,8 @@ impl EditorApp {
             hovered_drop_files: false,
             undo_history: undo::UndoHistory::new(),
             dragging_entity: None,
+            timeline: timeline::TimelineEditorState::default(),
+            pending_video_export: None,
             last_frame: Instant::now(),
             last_dt: 1.0 / 60.0,
             accum_dt: 0.0,
@@ -471,6 +478,7 @@ impl EditorApp {
     }
 
     fn open_project_into_editor(&mut self, path: PathBuf) -> Result<(), String> {
+        self.timeline.exit_preview(&mut self.runtime.world);
         self.runtime.stop_play();
         self.runtime.audio.clear_cache();
         if let Some(gpu) = self.gpu.as_mut() {
@@ -501,6 +509,21 @@ impl EditorApp {
         self.script_editor = script_editor::ScriptEditorState::default();
         self.export_state = ExportModalState::default();
         self.project_settings_state = ProjectSettingsState::default();
+        self.timeline = timeline::TimelineEditorState::default();
+        if let Some(seq_dir) = self.runtime.world.project_root.as_ref().map(|r| r.join("sequences"))
+            && let Ok(entries) = std::fs::read_dir(seq_dir)
+        {
+            let mut seq_files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ron"))
+                .collect();
+            seq_files.sort();
+            if let Some(first_seq) = seq_files.into_iter().next() {
+                self.timeline
+                    .load_sequence_from_path(&mut self.runtime.world, first_seq);
+            }
+        }
         let first_id = self.runtime.world.list_entities().first().map(|e| e.id);
         self.select_single(first_id);
         self.viewport_tab = ViewportTab::Scene;
@@ -539,6 +562,21 @@ impl EditorApp {
         self.script_editor = script_editor::ScriptEditorState::default();
         self.export_state = ExportModalState::default();
         self.project_settings_state = ProjectSettingsState::default();
+        self.timeline = timeline::TimelineEditorState::default();
+        if let Some(seq_dir) = self.runtime.world.project_root.as_ref().map(|r| r.join("sequences"))
+            && let Ok(entries) = std::fs::read_dir(seq_dir)
+        {
+            let mut seq_files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ron"))
+                .collect();
+            seq_files.sort();
+            if let Some(first_seq) = seq_files.into_iter().next() {
+                self.timeline
+                    .load_sequence_from_path(&mut self.runtime.world, first_seq);
+            }
+        }
         let first_id = self.runtime.world.list_entities().first().map(|e| e.id);
         self.select_single(first_id);
         self.viewport_tab = ViewportTab::Scene;
@@ -696,6 +734,7 @@ impl EditorApp {
     }
 
     fn save_current_scene(&mut self) {
+        self.timeline.exit_preview(&mut self.runtime.world);
         match self.runtime.world.save_scene_file(None) {
             Ok(p) => {
                 self.scene_dirty = false;
@@ -955,6 +994,21 @@ impl EditorApp {
                     self.script_editor = script_editor::ScriptEditorState::default();
                     self.export_state = ExportModalState::default();
                     self.project_settings_state = ProjectSettingsState::default();
+        self.timeline = timeline::TimelineEditorState::default();
+        if let Some(seq_dir) = self.runtime.world.project_root.as_ref().map(|r| r.join("sequences"))
+            && let Ok(entries) = std::fs::read_dir(seq_dir)
+        {
+            let mut seq_files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ron"))
+                .collect();
+            seq_files.sort();
+            if let Some(first_seq) = seq_files.into_iter().next() {
+                self.timeline
+                    .load_sequence_from_path(&mut self.runtime.world, first_seq);
+            }
+        }
                     if self.screen == AppScreen::Editor {
                         let first_id = self.runtime.world.list_entities().first().map(|e| e.id);
                         self.select_single(first_id);
@@ -1070,6 +1124,9 @@ impl EditorApp {
             }
         }
 
+        if self.screen == AppScreen::Editor && !self.runtime.world.playing {
+            self.timeline.tick_playback(&mut self.runtime.world, dt);
+        }
         let mut sim_ms = 0.0f32;
         if self.screen == AppScreen::Editor && self.runtime.world.playing && !self.play_paused {
             #[cfg(not(target_arch = "wasm32"))]
@@ -1114,6 +1171,38 @@ impl EditorApp {
             return;
         };
 
+        if let Some(cfg) = self.pending_video_export.take() {
+            self.timeline.exit_preview(&mut self.runtime.world);
+            match flopr_video::export_sequence_video_with_renderer(
+                &gpu.device,
+                &gpu.queue,
+                &mut gpu.scene_renderer,
+                &mut self.runtime.world,
+                &self.timeline.sequence,
+                &cfg,
+                |_, _| {},
+            ) {
+                Ok(rep) => {
+                    let msg = format!(
+                        "Exported {} frames ({}x{} {}) in {}ms -> {}",
+                        rep.frames,
+                        rep.width,
+                        rep.height,
+                        rep.format.as_str(),
+                        rep.elapsed_ms,
+                        rep.output_path.display()
+                    );
+                    self.timeline.export_modal.last_report = Some(msg.clone());
+                    self.runtime.world.log(LogLevel::Info, "video", msg);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.timeline.export_modal.last_error = Some(msg.clone());
+                    self.runtime.world.log(LogLevel::Error, "video", msg);
+                }
+            }
+        }
+
         if desired_title != self.last_window_title {
             gpu.window.set_title(&desired_title);
             self.last_window_title = desired_title;
@@ -1133,10 +1222,17 @@ impl EditorApp {
         if self.screen == AppScreen::Hub
             && self.startup_intro_elapsed.is_none()
             && self.window_revealed
-            && let Some(path) = self.hub.next_preview()
-            && let Some(image) = project_preview(&mut gpu, &path)
         {
-            self.hub.finish_preview(&gpu.egui_ctx, path, image);
+            if let Some(req) = self.hub.studio.pending_model_preview.take()
+                && let Some(image) = render_studio_model_preview(&mut gpu, &req)
+            {
+                self.hub.studio.model3d.finish_preview(&gpu.egui_ctx, image);
+            }
+            if let Some(path) = self.hub.next_preview()
+                && let Some(image) = project_preview(&mut gpu, &path)
+            {
+                self.hub.finish_preview(&gpu.egui_ctx, path, image);
+            }
         }
 
         let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
@@ -1283,6 +1379,7 @@ impl EditorApp {
                     } else {
                         None
                     },
+                    exclude_mesh_id: None,
                     selected_entity_ids: if scene_visible && !self.runtime.world.playing {
                         self.selected_ids.iter().copied().collect()
                     } else {
@@ -1546,7 +1643,25 @@ impl EditorApp {
                         self.hub.status_error = Some(err);
                     }
                 }
+                HubAction::OpenSpriteEditor => {
+                    self.sprite_editor.open = true;
+                }
+                HubAction::OpenSfxEditor => {
+                    self.sfx_editor.open = true;
+                }
+                HubAction::PlayAudioPreview(buffer, vol) => {
+                    self.runtime.audio.stop_all();
+                    let _ = self.runtime.audio.play_sfx_buffer(&buffer, vol);
+                }
+                HubAction::StopAudioPreview => {
+                    self.runtime.audio.stop_all();
+                }
+                HubAction::RequestModel3DPreview(req) => {
+                    self.hub.studio.pending_model_preview = Some(req);
+                }
             }
+            self.draw_sprite_editor_window(ui.ctx(), self.last_dt);
+            self.draw_sfx_editor_window(ui.ctx());
             self.draw_ai_offer_overlay(ui);
             self.draw_startup_and_loading_overlays(ui);
             let fg_sp = ui.ctx().layer_painter(egui::LayerId::new(
@@ -1921,6 +2036,12 @@ impl EditorApp {
         }
         self.draw_sprite_editor_window(ctx, self.last_dt);
         self.draw_sfx_editor_window(ctx);
+        let exp_dir = self.settings.exports_dir.clone();
+        if let timeline::TimelineAction::ExportVideo(cfg) =
+            self.timeline.draw_windows(ctx, &mut self.runtime.world, &exp_dir)
+        {
+            self.pending_video_export = Some(cfg);
+        }
     }
 
     pub(crate) fn select_viewport(&mut self, tab: ViewportTab) {
@@ -2254,6 +2375,7 @@ impl EditorApp {
                     if self.settings.auto_save_on_play && self.scene_dirty {
                         self.save_current_scene();
                     }
+                    self.timeline.exit_preview(&mut self.runtime.world);
                     self.runtime.start_play();
                     self.play_state_changed();
                 }
@@ -2433,6 +2555,7 @@ impl EditorApp {
                         (BottomTab::Console, Icon::Console, console.as_str()),
                         (BottomTab::Assets, Icon::Folder, "Assets"),
                         (BottomTab::Profiler, Icon::Frame, "Profiler"),
+                        (BottomTab::Timeline, Icon::Play, tr("Timeline")),
                         (BottomTab::AiActivity, Icon::Agent, ai_label.as_str()),
                     ] {
                         if editor_tab(ui, open && self.bottom_tab == tab, Some(icon), label)
@@ -2480,6 +2603,17 @@ impl EditorApp {
                 BottomTab::Console => self.draw_console(ui),
                 BottomTab::Assets => self.draw_assets_panel(ui),
                 BottomTab::Profiler => self.profiler.draw(ui, self.runtime.world.playing),
+                BottomTab::Timeline => {
+                    let exp_dir = self.settings.exports_dir.clone();
+                    if let timeline::TimelineAction::ExportVideo(cfg) = self.timeline.draw_panel(
+                        ui,
+                        &mut self.runtime.world,
+                        self.selected_id,
+                        &exp_dir,
+                    ) {
+                        self.pending_video_export = Some(cfg);
+                    }
+                }
                 BottomTab::AiActivity => {
                     if self.ai_activity.draw_ai_activity_panel(
                         ui,
@@ -2845,6 +2979,103 @@ fn project_preview(gpu: &mut GpuState, path: &std::path::Path) -> Option<egui::C
     if rgba.pixels().all(|pixel| *pixel == first_pixel) {
         return None;
     }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        rgba.as_raw(),
+    ))
+}
+
+fn render_studio_model_preview(
+    gpu: &mut GpuState,
+    req: &studio::Model3DPreviewRequest,
+) -> Option<egui::ColorImage> {
+    use flopr_core::{
+        CameraMode, Environment3D, Light3D, LightKind3D, Mesh3D, MeshKind, TonemapMode3D,
+        rotation_deg_looking_at,
+    };
+
+    let key = req.path.to_string_lossy().into_owned();
+    gpu.scene_renderer.invalidate_texture(None, &key);
+
+    let mut world = EngineWorld::new();
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d = Environment3D::from_preset("studio").unwrap_or_default();
+    world.env3d.tonemap = TonemapMode3D::AgX;
+    world.post_process.bloom_threshold = 1.05;
+    world.post_process.bloom_intensity = 0.2;
+
+    for (name, dir, col, int, shadows) in [
+        ("KeyLight", world.env3d.sun_direction, world.env3d.sun_color, world.env3d.sun_intensity, true),
+        ("FillLight", [0.60, -0.30, -0.74], [0.76, 0.85, 1.0], 0.60, false),
+        ("RimLight", [-0.20, -0.42, 0.88], [0.92, 0.95, 1.0], 0.90, false),
+    ] {
+        let mut l_ent = EntityData::new_empty(0, name);
+        l_ent.transform.rotation_deg = rotation_deg_looking_at([0.0, 0.0, 0.0], dir, [0.0, 1.0, 0.0]);
+        l_ent.light3d = Some(Light3D {
+            kind: LightKind3D::Directional,
+            color: col,
+            intensity: int,
+            cast_shadows: shadows,
+            enabled: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(l_ent);
+    }
+
+    let center = [
+        (req.aabb_min[0] + req.aabb_max[0]) * 0.5,
+        (req.aabb_min[1] + req.aabb_max[1]) * 0.5,
+        (req.aabb_min[2] + req.aabb_max[2]) * 0.5,
+    ];
+    let ext_x = (req.aabb_max[0] - req.aabb_min[0]).abs();
+    let ext_y = (req.aabb_max[1] - req.aabb_min[1]).abs();
+    let ext_z = (req.aabb_max[2] - req.aabb_min[2]).abs();
+    let radius = (ext_x * ext_x + ext_y * ext_y + ext_z * ext_z).sqrt().max(0.4) * 0.5;
+    let dist = (radius / 20.0_f32.to_radians().tan()).max(1.2) * 1.25;
+    let yaw = req.yaw_deg.to_radians();
+    let pitch = req.pitch_deg.to_radians();
+    let cam_pos = [
+        center[0] + dist * pitch.cos() * yaw.sin(),
+        center[1] + dist * pitch.sin(),
+        center[2] + dist * pitch.cos() * yaw.cos(),
+    ];
+
+    let mut cam = EntityData::new_empty(0, "StudioCam");
+    cam.transform.position = cam_pos;
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 40.0,
+            target: center,
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut model = EntityData::new_empty(0, "StudioModel");
+    model.mesh = Some(Mesh3D {
+        kind: MeshKind::Asset,
+        asset_path: Some(key),
+        ..Default::default()
+    });
+    world.spawn_from_data(model);
+
+    let [width, height] = [512, 512];
+    world.viewport_size = [width, height];
+    let png = gpu
+        .scene_renderer
+        .render_to_png(
+            &gpu.device,
+            &gpu.queue,
+            &world,
+            width,
+            height,
+            RenderOptions::default(),
+        )
+        .ok()?;
+    let rgba = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
         rgba.as_raw(),

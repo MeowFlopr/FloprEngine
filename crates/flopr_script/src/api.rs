@@ -2377,6 +2377,13 @@ pub(crate) fn register_api(
     }
     {
         let s = Arc::clone(&shared);
+        engine.register_fn("transition_to_scene", move |path: &str| {
+            s.lock().unwrap().pending_scene_transition =
+                Some((path.to_owned(), 0.4, [0.0, 0.0, 0.0, 1.0]));
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
         engine.register_fn("transition_to_scene", move |path: &str, duration: f64| {
             s.lock().unwrap().pending_scene_transition = Some((
                 path.to_string(),
@@ -2405,8 +2412,15 @@ pub(crate) fn register_api(
     }
     {
         let s = Arc::clone(&shared);
+        engine.register_fn("skip_scene_transition", move || {
+            s.lock().unwrap().skip_scene_transition = true;
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
         engine.register_fn("is_transitioning", move || -> bool {
-            s.lock().unwrap().is_transitioning
+            let frame = s.lock().unwrap();
+            frame.is_transitioning || frame.pending_scene_transition.is_some()
         });
     }
     {
@@ -3188,7 +3202,7 @@ pub fn rhai_api_reference() -> Value {
             "spawn_sprite(name, x, y, w, h, r, g, b) -> id / spawn_prefab(path, x, y[, name][, params]) -> id",
             "spawn_particle_burst(x, y, count[, opts_map]) -> id",
             "load_scene(path) / load_scene_additive(path) / unload_scene(path)",
-            "transition_to_scene(path, duration[, r, g, b]) / is_transitioning() -> bool",
+            "transition_to_scene(path) fades over 0.4s including restarts / transition_to_scene(path, duration[, r, g, b]) / skip_scene_transition() / is_transitioning() -> bool",
             "despawn_by_id(id) / despawn_by_name(name)",
             "emit(name, data) / emit_to(target_id, name, data) / get_global(key) / get_global_or(key, fallback) / set_global(key, val)",
             "log(msg) / log_warn(msg)"

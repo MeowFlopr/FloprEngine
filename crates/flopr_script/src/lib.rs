@@ -902,6 +902,7 @@ impl ScriptHost {
         frame.pending_scene_load = None;
         frame.pending_additive_scenes.clear();
         frame.pending_scene_unloads.clear();
+        frame.skip_scene_transition = false;
         frame.pending_scene_transition = None;
         frame.is_transitioning = world.scene_transition.is_some();
         frame.is_cutscene_active = world.cutscene.is_active();
@@ -991,7 +992,11 @@ impl ScriptHost {
         world
             .pending_scene_unloads
             .extend(out.pending_scene_unloads);
-        if let Some(tr) = out.pending_scene_transition {
+        if out.skip_scene_transition {
+            if let Some(path) = world.skip_scene_transition() {
+                world.pending_scene_load = Some(path);
+            }
+        } else if let Some(tr) = out.pending_scene_transition {
             world.pending_scene_transition = Some(tr);
         }
         for cm in out.cinematic_mutations {

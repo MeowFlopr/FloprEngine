@@ -228,6 +228,7 @@ impl EditorApp {
         let (_, _, _, textures, _) = self.collect_project_assets();
         let mut open = self.sprite_editor.open;
         let mut save_requested = false;
+        let mut export_as_requested = false;
         let mut load_rel_requested: Option<String> = None;
 
         egui::Window::new(tr("Sprite Editor"))
@@ -269,6 +270,9 @@ impl EditorApp {
                         .clicked()
                     {
                         save_requested = true;
+                    }
+                    if ui.button(tr("Export As...")).clicked() {
+                        export_as_requested = true;
                     }
                     if !self.sprite_editor.status.is_empty() {
                         ui.label(
@@ -725,29 +729,87 @@ impl EditorApp {
         }
 
         if save_requested {
-            self.save_sprite_editor_png();
+            self.save_sprite_editor_png(None);
+        }
+        if export_as_requested {
+            let base_dir = self
+                .runtime
+                .world
+                .project_root
+                .as_ref()
+                .map(|r| r.join("assets").join("textures"))
+                .unwrap_or_else(|| PathBuf::from(&self.settings.exports_dir).join("sprites"));
+            let default_name = Path::new(self.sprite_editor.save_path.trim())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if s.to_ascii_lowercase().ends_with(".png") {
+                        s.to_string()
+                    } else {
+                        format!("{s}.png")
+                    }
+                })
+                .unwrap_or_else(|| String::from("sprite.png"));
+            if let Some(chosen) =
+                crate::config::save_file_dialog(&base_dir, &default_name, "PNG Image", &["png"])
+            {
+                self.save_sprite_editor_png(Some(chosen));
+            }
         }
     }
 
-    fn save_sprite_editor_png(&mut self) {
-        let Some(root) = self.runtime.world.project_root.clone() else {
-            self.sprite_editor.status = String::from("[ERR] No project loaded");
-            return;
-        };
-        let raw_rel = self.sprite_editor.save_path.trim().replace('\\', "/");
-        let rel = if raw_rel.is_empty() {
-            String::from("assets/textures/new_sprite.png")
-        } else if raw_rel.contains('/') {
-            if raw_rel.to_ascii_lowercase().ends_with(".png") {
-                raw_rel
-            } else {
-                format!("{raw_rel}.png")
-            }
+    fn save_sprite_editor_png(&mut self, explicit_path: Option<PathBuf>) {
+        let project_root = self.runtime.world.project_root.clone();
+        let (full, rel_display) = if let Some(abs) = explicit_path {
+            let disp = abs.display().to_string();
+            (abs, disp)
         } else {
-            let stem = sanitize_asset_stem(raw_rel.trim_end_matches(".png"));
-            format!("assets/textures/{stem}.png")
+            let raw = self.sprite_editor.save_path.trim();
+            let raw_path = Path::new(raw);
+            if raw_path.is_absolute() {
+                let mut p = raw_path.to_path_buf();
+                if p.extension().is_none() {
+                    p.set_extension("png");
+                }
+                let disp = p.display().to_string();
+                (p, disp)
+            } else if let Some(root) = &project_root {
+                let raw_rel = raw.replace('\\', "/");
+                let rel = if raw_rel.is_empty() {
+                    String::from("assets/textures/new_sprite.png")
+                } else if raw_rel.contains('/') {
+                    if raw_rel.to_ascii_lowercase().ends_with(".png") {
+                        raw_rel
+                    } else {
+                        format!("{raw_rel}.png")
+                    }
+                } else {
+                    let stem = sanitize_asset_stem(raw_rel.trim_end_matches(".png"));
+                    format!("assets/textures/{stem}.png")
+                };
+                (root.join(&rel), rel)
+            } else {
+                let name_part = raw_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("new_sprite");
+                let stem = sanitize_asset_stem(name_part);
+                let out = PathBuf::from(&self.settings.exports_dir)
+                    .join("sprites")
+                    .join(format!("{stem}.png"));
+                let disp = out.display().to_string();
+                (out, disp)
+            }
         };
-        let full = root.join(&rel);
+        if let Some(parent) = full.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            self.sprite_editor.status = format!("[ERR] {err}");
+            return;
+        }
         let save_res = if self.sprite_editor.frames.len() <= 1 {
             if let Some(frame) = self.sprite_editor.frames.first() {
                 frame.save_png(&full).map(|()| ([1, 1], frame.width(), frame.height()))
@@ -760,14 +822,16 @@ impl EditorApp {
         };
         match save_res {
             Ok((grid, w, h)) => {
-                self.sprite_editor.save_path = rel.clone();
+                self.sprite_editor.save_path = rel_display.clone();
                 self.sprite_editor.status = format!("Saved {w}x{h} grid [{}, {}]", grid[0], grid[1]);
                 self.egui_textures.remove(&full);
-                self.pending_texture_invalidations.push(rel.clone());
+                if project_root.is_some() {
+                    self.pending_texture_invalidations.push(rel_display.clone());
+                }
                 self.runtime.world.log(
                     LogLevel::Info,
                     "sprite_editor",
-                    format!("Saved {rel} ({w}x{h})"),
+                    format!("Saved {rel_display} ({w}x{h})"),
                 );
             }
             Err(err) => {

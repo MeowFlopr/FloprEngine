@@ -12,7 +12,7 @@ use std::path::PathBuf;
 mod model_sources;
 mod schema;
 
-pub(crate) use schema::{engine_api_3d_section, tool_definition_generate_model3d};
+pub(crate) use schema::{mesh_schema, engine_api_3d_section, tool_definition_generate_model3d};
 
 fn v2(val: &Value) -> Option<[f32; 2]> {
     let arr = val.as_array()?;
@@ -65,10 +65,13 @@ fn opt_str(val: &Value) -> Option<String> {
 }
 
 pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Result<(), String> {
-    if let Some(m_val) = args.get("mesh")
-        && !m_val.is_null()
-    {
+    if args.get("mesh").is_some_and(Value::is_null) {
+        data.mesh = None;
+    } else if let Some(m_val) = args.get("mesh") {
+        if !m_val.is_object() { return Err("mesh must be an object or null".into()); }
         let mut m = data.mesh.clone().unwrap_or_default();
+        if let Some(color) = m_val.get("color").and_then(crate::parse_color) { m.color = color; }
+        if let Some(unlit) = m_val.get("unlit").and_then(Value::as_bool) { m.unlit = unlit; }
         if let Some(kind_str) = m_val.get("kind").and_then(|v| v.as_str()) {
             m.kind = match kind_str.trim().to_ascii_lowercase().as_str() {
                 "plane" => MeshKind::Plane,
@@ -79,7 +82,8 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
                 "cone" => MeshKind::Cone,
                 "torus" => MeshKind::Torus,
                 "asset" | "gltf" | "glb" => MeshKind::Asset,
-                _ => MeshKind::Cube,
+                "cube" => MeshKind::Cube,
+                other => return Err(format!("Unknown mesh kind '{other}'. Use an engine primitive or asset with asset_path.")),
             };
         }
         if let Some(ap) = m_val.get("asset_path") {
@@ -331,6 +335,21 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
                             .and_then(|v| v.as_f64())
                             .unwrap_or(38.0) as f32,
                     },
+                    "area" | "rect" => LightKind3D::Area {
+                        width: lv
+                            .get("width")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(2.0) as f32,
+                        height: lv
+                            .get("height")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(1.0) as f32,
+                        range: range.max(0.5),
+                        double_sided: lv
+                            .get("double_sided")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    },
                     _ => LightKind3D::Point {
                         range: range.max(0.5),
                     },
@@ -339,7 +358,25 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
                 match &mut l.kind {
                     LightKind3D::Point { range: r } => *r = (range as f32).max(0.5),
                     LightKind3D::Spot { range: r, .. } => *r = (range as f32).max(0.5),
+                    LightKind3D::Area { range: r, .. } => *r = (range as f32).max(0.5),
                     LightKind3D::Directional => {}
+                }
+            }
+            if let LightKind3D::Area {
+                width,
+                height,
+                double_sided,
+                ..
+            } = &mut l.kind
+            {
+                if let Some(w) = lv.get("width").and_then(|v| v.as_f64()) {
+                    *width = (w as f32).max(0.05);
+                }
+                if let Some(h) = lv.get("height").and_then(|v| v.as_f64()) {
+                    *height = (h as f32).max(0.05);
+                }
+                if let Some(ds) = lv.get("double_sided").and_then(|v| v.as_bool()) {
+                    *double_sided = ds;
                 }
             }
             if let Some(c) = lv.get("color").and_then(v3) {
@@ -353,6 +390,12 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
             }
             if let Some(en) = lv.get("enabled").and_then(|v| v.as_bool()) {
                 l.enabled = en;
+            }
+            if let Some(vol) = lv.get("volumetric").and_then(|v| v.as_f64()) {
+                l.volumetric = (vol as f32).clamp(0.0, 10.0);
+            }
+            if let Some(sb) = lv.get("shadow_bias").and_then(|v| v.as_f64()) {
+                l.shadow_bias = (sb as f32).clamp(0.0001, 0.05);
             }
             data.light3d = Some(l);
         }
@@ -605,6 +648,7 @@ pub(crate) fn apply_scene_settings_3d(world: &mut EngineWorld, args: &Value) {
         e.sky_mode = match sm.trim().to_ascii_lowercase().as_str() {
             "gradient" => SkyMode3D::Gradient,
             "solid" | "solid_color" | "solidcolor" => SkyMode3D::SolidColor,
+            "hdri" => SkyMode3D::Hdri,
             _ => SkyMode3D::Procedural,
         };
     }
@@ -677,6 +721,67 @@ pub(crate) fn apply_scene_settings_3d(world: &mut EngineWorld, args: &Value) {
     if let Some(v) = ev.get("horizon_haze").and_then(|v| v.as_f64()) {
         e.horizon_haze = (v as f32).clamp(0.0, 1.0);
     }
+    if let Some(hp) = ev.get("hdri_path") {
+        e.hdri_path = hp
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(v) = ev.get("hdri_rotation_deg").and_then(|v| v.as_f64()) {
+        e.hdri_rotation_deg = v as f32;
+    }
+    if let Some(v) = ev.get("fog_height_falloff").and_then(|v| v.as_f64()) {
+        e.fog_height_falloff = (v as f32).max(0.0);
+    }
+    if let Some(v) = ev.get("fog_base_height").and_then(|v| v.as_f64()) {
+        e.fog_base_height = v as f32;
+    }
+    if let Some(v) = ev.get("volumetric_intensity").and_then(|v| v.as_f64()) {
+        e.volumetric_intensity = (v as f32).clamp(0.0, 5.0);
+    }
+    if let Some(v) = ev.get("volumetric_anisotropy").and_then(|v| v.as_f64()) {
+        e.volumetric_anisotropy = (v as f32).clamp(-0.85, 0.92);
+    }
+    if let Some(v) = ev.get("volumetric_steps").and_then(|v| v.as_u64()) {
+        e.volumetric_steps = (v as u32).clamp(8, 48);
+    }
+    if let Some(v) = ev.get("dof_enabled").and_then(|v| v.as_bool()) {
+        e.dof_enabled = v;
+    }
+    if let Some(v) = ev.get("dof_focus_distance").and_then(|v| v.as_f64()) {
+        e.dof_focus_distance = (v as f32).max(0.1);
+    }
+    if let Some(v) = ev.get("dof_focus_range").and_then(|v| v.as_f64()) {
+        e.dof_focus_range = (v as f32).max(0.25);
+    }
+    if let Some(v) = ev.get("dof_bokeh_radius").and_then(|v| v.as_f64()) {
+        e.dof_bokeh_radius = (v as f32).clamp(0.0, 24.0);
+    }
+    if let Some(v) = ev.get("grade_temperature").and_then(|v| v.as_f64()) {
+        e.grade_temperature = (v as f32).clamp(-1.0, 1.0);
+    }
+    if let Some(v) = ev.get("grade_tint").and_then(|v| v.as_f64()) {
+        e.grade_tint = (v as f32).clamp(-1.0, 1.0);
+    }
+    if let Some(v) = ev.get("grade_saturation").and_then(|v| v.as_f64()) {
+        e.grade_saturation = (v as f32).clamp(0.0, 3.0);
+    }
+    if let Some(v) = ev.get("grade_contrast").and_then(|v| v.as_f64()) {
+        e.grade_contrast = (v as f32).clamp(0.2, 3.0);
+    }
+    if let Some(c) = ev.get("grade_lift").and_then(v3) {
+        e.grade_lift = c;
+    }
+    if let Some(c) = ev.get("grade_gamma").and_then(v3) {
+        e.grade_gamma = c;
+    }
+    if let Some(c) = ev.get("grade_gain").and_then(v3) {
+        e.grade_gain = c;
+    }
+    if let Some(v) = ev.get("film_grain").and_then(|v| v.as_f64()) {
+        e.film_grain = (v as f32).clamp(0.0, 0.4);
+    }
 }
 
 fn normalize_model3d_args(args: &Value, rel: &str) -> Value {
@@ -720,7 +825,8 @@ pub(crate) fn execute_generate_model3d(
         .and_then(|v| v.as_u64())
         .map(|n| n as u32)
         .filter(|&n| n > 0);
-    let character_ov = args.get("character").and_then(|v| v.as_bool());
+    let actor = args["role"] == "character";
+    let character_ov = args.get("character").and_then(Value::as_bool).or(actor.then_some(true));
     let (mut spec, mut compiled, source_paths, is_rhai_script) =
         if let Some(sf_val) = args.get("script_file").and_then(|v| v.as_str()) {
             let sf = sf_val.trim();
@@ -728,7 +834,7 @@ pub(crate) fn execute_generate_model3d(
                 return Err(String::from("script_file must not be empty"));
             }
             let p = std::path::Path::new(sf);
-            let script_src = if p.is_absolute() {
+            let script_src = if p.is_absolute() || world.project_root.is_none() {
                 fs::read_to_string(p)
                     .map_err(|e| format!("Could not read script_file '{sf}': {e}"))?
             } else {
@@ -764,18 +870,24 @@ pub(crate) fn execute_generate_model3d(
             inline_rhai_script = Some(script_src.to_string());
             (spec, compiled, Vec::new(), true)
         } else {
-            let (spec, source_paths) = if let Some(files) = args.get("spec_files") {
+            let (mut spec, source_paths) = if let Some(files) = args.get("spec_files") {
                 model_sources::load(world, args, files)?
             } else if let Some(ron_str) = args.get("spec_ron").and_then(|v| v.as_str()) {
                 let spec =
                     Model3DSpec::from_ron(ron_str).map_err(|e| format!("Invalid spec_ron: {e}"))?;
                 (spec, Vec::new())
             } else {
-                let norm = normalize_model3d_args(args, rel);
+                let mut norm = normalize_model3d_args(args, rel);
+                if args["role"] != "environment" && args.get("resolution").is_none() {
+                    norm["resolution"] = json!(if character_ov == Some(true) { 56 } else { 40 });
+                }
                 let spec = serde_json::from_value(norm)
                     .map_err(|e| format!("Invalid model3d spec: {e}"))?;
                 (spec, Vec::new())
             };
+            if let Some(character) = character_ov {
+                spec.character = character;
+            }
             let compiled = flopr_mesh::compile_spec_with_root(&spec, world.project_root.as_deref())
                 .map_err(|e| e.to_string())?;
             (spec, compiled, source_paths, false)
@@ -802,6 +914,8 @@ pub(crate) fn execute_generate_model3d(
     } else {
         None
     };
+    let role = if check_character { "character" } else { args["role"].as_str().unwrap_or("key_prop") };
+    let model_quality = crate::model_review::generation(&spec, role);
     let proportions = parsed_asset.as_ref().map(|asset| {
         crate::character_quality::compute_proportions(asset, compiled.aabb_min, compiled.aabb_max)
     });
@@ -859,9 +973,14 @@ pub(crate) fn execute_generate_model3d(
     };
     let preview_path = args.get("preview_path").and_then(Value::as_str).map(|value| {
         let path = PathBuf::from(value);
-        match &world.project_root {
-            Some(root) if !path.is_absolute() => root.join(path),
-            _ => path,
+        if path.is_absolute() {
+            path
+        } else if let Some(root) = &world.project_root {
+            root.join(path)
+        } else if let Some(parent) = full_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            parent.join(path)
+        } else {
+            path
         }
     });
     model_sources::check_output(&full_path, &source_paths)?;
@@ -887,9 +1006,14 @@ pub(crate) fn execute_generate_model3d(
         None
     };
 
+    let preview_asset_key = if world.project_root.is_some() {
+        rel.to_string()
+    } else {
+        full_path.to_string_lossy().into_owned()
+    };
     let mut gpu = gpu;
     if let Some((_, _, renderer)) = gpu.as_mut() {
-        renderer.invalidate_texture(world.project_root.as_deref(), rel);
+        renderer.invalidate_texture(world.project_root.as_deref(), &preview_asset_key);
     }
 
     let anim_duration = preview_anim
@@ -904,9 +1028,16 @@ pub(crate) fn execute_generate_model3d(
         .filter(|s| !s.is_empty())
         .map(|value| {
             let path = PathBuf::from(value);
-            match &world.project_root {
-                Some(root) if !path.is_absolute() => root.join(path),
-                _ => path,
+            if path.is_absolute() {
+                path
+            } else if let Some(root) = &world.project_root {
+                root.join(path)
+            } else {
+                full_path
+                    .parent()
+                    .map(|p| p.join(&path))
+                    .filter(|p| p.exists())
+                    .unwrap_or(path)
             }
         });
 
@@ -947,7 +1078,7 @@ pub(crate) fn execute_generate_model3d(
     let (preview_png, preview_mode_used) = if want_preview {
         let (png, mode_used) = crate::preview3d::render_model3d_preview(
             world,
-            rel,
+            &preview_asset_key,
             &spec.name,
             compiled.aabb_min,
             compiled.aabb_max,
@@ -984,6 +1115,7 @@ pub(crate) fn execute_generate_model3d(
         json!({
             "path": rel,
             "saved_path": full_path.display().to_string(),
+            "standalone": world.project_root.is_none(),
             "spec_path": spec_path,
             "preview_path": preview_saved,
             "preview_mode": preview_mode_used,
@@ -1000,6 +1132,7 @@ pub(crate) fn execute_generate_model3d(
             "proportions": proportions,
             "animation_clips": compiled.animation_clips,
             "character_quality": character_quality,
+            "model_quality": model_quality,
             "warnings": compiled.warnings,
             "glb_bytes": compiled.glb_bytes.len(),
         }),
@@ -1545,6 +1678,99 @@ mod tests {
                 (1536, 1024)
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_3d_stage2_area_light_and_cinematic_env3d() {
+        let dir = std::env::temp_dir().join(format!(
+            "flopr_mcp_stage2_3d_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut rt = EngineRuntime::new_headless();
+        let created = rt.execute_tool(
+            "create_project",
+            &json!({ "path": dir.display().to_string(), "name": "Stage2Test", "view_mode": "3d" }),
+            None,
+        );
+        assert!(created.ok, "{:?}", created.error);
+
+        let env_res = rt.execute_tool(
+            "set_scene_settings",
+            &json!({
+                "env3d": {
+                    "preset": "noir",
+                    "dof_enabled": true,
+                    "dof_focus_distance": 6.0,
+                    "volumetric_intensity": 0.5,
+                    "fog_height_falloff": 0.2,
+                    "grade_temperature": -0.1
+                }
+            }),
+            None,
+        );
+        assert!(env_res.ok, "{:?}", env_res.error);
+        assert!(rt.world.env3d.dof_enabled);
+        assert!((rt.world.env3d.dof_focus_distance - 6.0).abs() < 1e-4);
+        assert!((rt.world.env3d.volumetric_intensity - 0.5).abs() < 1e-4);
+        assert!((rt.world.env3d.fog_height_falloff - 0.2).abs() < 1e-4);
+        assert!((rt.world.env3d.grade_temperature - (-0.1)).abs() < 1e-4);
+
+        let area_res = rt.execute_tool(
+            "spawn_entity",
+            &json!({
+                "name": "Softbox",
+                "position": [0.0, 3.0, 2.0],
+                "light3d": {
+                    "kind": "area",
+                    "width": 3.5,
+                    "height": 1.5,
+                    "range": 14.0,
+                    "double_sided": true,
+                    "volumetric": 1.2,
+                    "intensity": 5.0
+                }
+            }),
+            None,
+        );
+        assert!(area_res.ok, "{:?}", area_res.error);
+        let area_id = area_res.result["id"].as_u64().unwrap();
+        let area_ent = rt.world.get_entity_data(area_id).unwrap();
+        let lgt = area_ent.light3d.unwrap();
+        assert_eq!(
+            lgt.kind,
+            flopr_core::LightKind3D::Area {
+                width: 3.5,
+                height: 1.5,
+                range: 14.0,
+                double_sided: true,
+            }
+        );
+        assert!((lgt.volumetric - 1.2).abs() < 1e-4);
+
+        let spot_res = rt.execute_tool(
+            "spawn_entity",
+            &json!({
+                "name": "KeySpot",
+                "position": [2.0, 4.0, 2.0],
+                "light3d": {
+                    "kind": "spot",
+                    "range": 18.0,
+                    "cast_shadows": true,
+                    "shadow_bias": 0.002,
+                    "volumetric": 0.9
+                }
+            }),
+            None,
+        );
+        assert!(spot_res.ok, "{:?}", spot_res.error);
+        let spot_id = spot_res.result["id"].as_u64().unwrap();
+        let spot_lgt = rt.world.get_entity_data(spot_id).unwrap().light3d.unwrap();
+        assert!(spot_lgt.cast_shadows);
+        assert!((spot_lgt.shadow_bias - 0.002).abs() < 1e-5);
+        assert!((spot_lgt.volumetric - 0.9).abs() < 1e-4);
 
         let _ = fs::remove_dir_all(&dir);
     }

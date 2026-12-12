@@ -3,14 +3,16 @@ use serde_json::{Value, json};
 pub(crate) fn tool_definition_generate_model3d() -> Value {
     json!({
         "name": "generate_model3d",
-        "description": "Procedurally build a multi-part 3D model and export binary glTF 2.0 (.glb). Primary workflow for characters, stylized mascots, creatures, and custom hero assets: pass 'script' or 'script_file' (.model3d.rhai programmable bmesh-style Rhai DSL with variables, loops, loft, shell, ribbon, subdiv_cube.deform, extrude_2d, bevel_box, bevel_cylinder, mesh_vf/mesh_vfu, raycast project_poly/project_stroke, cel_mat/clay_mat/ink_mat/mat, analytical bind_weights, and bone animation). Also supports declarative JSON/RON specs (BevelBox, BevelCylinder, PanelFrame, OpticLens + Bevel for crisp hard-surface props, Surface Nets SDF with MaterialZone/PaintZone, SectionLoft, Lathe, PBR maps, contact AO, decals, skeleton skinning).",
+        "description": "Procedurally build a multi-part 3D model and export binary glTF 2.0 (.glb). Works standalone without an open game project (accepts absolute path, optional output_dir, or saves under FloprExports/models). Primary workflow for characters, stylized mascots, creatures, and custom hero assets: pass 'script' or 'script_file' (.model3d.rhai programmable bmesh-style Rhai DSL with variables, loops, loft, shell, ribbon, subdiv_cube.deform, extrude_2d, bevel_box, bevel_cylinder, mesh_vf/mesh_vfu, raycast project_poly/project_stroke, cel_mat/clay_mat/ink_mat/mat, analytical bind_weights, and bone animation). Also supports declarative JSON/RON specs (BevelBox, BevelCylinder, PanelFrame, OpticLens + Bevel for crisp hard-surface props, Surface Nets SDF with MaterialZone/PaintZone, SectionLoft, Lathe, PBR maps, contact AO, decals, skeleton skinning).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Relative output .glb path (e.g. 'assets/models/hero.glb')" },
+                "path": { "type": "string", "description": "Output .glb path (project-relative, absolute, or filename with optional output_dir)" },
+                "output_dir": { "type": "string", "description": "Optional base directory for relative output paths (works with or without an open project)." },
                 "script": { "type": "string", "description": "Recommended for 3D characters, creatures, and hero assets: Rhai 3D modeling script (.model3d.rhai DSL with v3, math/curves, loft, shell, ribbon, sweep, branch_loft, subdiv_cube, extrude_2d, bevel_box, bevel_cylinder, mesh_vf/mesh_vfu, project_poly, project_stroke, .subdivide/.solidify/.crease_normals/.weld/.bend/.taper, .uv_planar/.uv_cylindrical/.uv_box/.uv_rect, cel_mat/clay_mat/ink_mat/mat with pixel_art, analytical bind_weights, and bone animation)." },
                 "script_file": { "type": "string", "description": "Path to a .model3d.rhai modeling script file (project-relative or absolute)." },
                 "spec_files": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Ordered project-relative RON sources. First file is the base Model3DSpec. Later fragments add materials, skeleton, parts and animations. Use in place of inline model fields or spec_ron." },
+                "role":{"type":"string","enum":["character","key_prop","environment"],"description":"Defaults to a featured prop for new inline recipes. Use character for actors. Check model_quality and inspect_models after placing."},
                 "character": { "type": "boolean", "description": "Set true for playable characters and NPCs. Saves the editable spec by default, marks the exported GLB for audit and reports character_quality." },
                 "spec_ron": { "type": "string", "description": "Optional Model3DSpec in RON format instead of JSON fields" },
                 "name": { "type": "string" },
@@ -45,13 +47,24 @@ pub(crate) fn tool_definition_generate_model3d() -> Value {
     })
 }
 
+pub(crate) fn mesh_schema(nullable:bool)->Value {
+    let mut schema=json!({"type":"object","properties":{
+        "kind":{"type":"string","enum":["cube","plane","pyramid","sphere","capsule","cylinder","cone","torus","asset","gltf","glb"]},
+        "color":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":4},"unlit":{"type":"boolean"},
+        "asset_path":{"type":["string","null"],"description":"Project-relative GLB. Implies asset kind."},
+        "submesh":{"type":"integer","minimum":0},"cast_shadows":{"type":"boolean"},"receive_shadows":{"type":"boolean"}
+    }});
+    if nullable { schema["type"]=json!(["object","null"]); }
+    schema
+}
+
 pub(crate) fn engine_api_3d_section() -> Value {
     json!({
         "spawn_entity_3d_fields": {
-            "mesh": { "kind": "cube|plane|pyramid|sphere|capsule|cylinder|cone|torus|asset", "color": "[r, g, b, a]", "unlit": "bool", "asset_path": "string|null", "submesh": "u32", "cast_shadows": "bool", "receive_shadows": "bool" },
+            "mesh": { "kind": "cube|plane|pyramid|sphere|capsule|cylinder|cone|torus|asset|gltf|glb", "color": "[r, g, b, a]", "unlit": "bool", "asset_path": "string|null", "submesh": "u32", "cast_shadows": "bool", "receive_shadows": "bool" },
             "terrain3d": { "preset": "flat|rolling_hills|alpine_valley|island|canyon|mesa", "width": "f32", "depth": "f32", "height_scale": "f32", "resolution_x": "u32 (4..192)", "resolution_z": "u32 (4..192)", "seed": "u32", "noise_frequency": "f32", "octaves": "1..8", "uv_tile": "f32", "flatten_zones": "[{ center: [x, z], radius, height, blend }]", "low_color": "[r,g,b]", "mid_color": "[r,g,b]", "slope_color": "[r,g,b]", "high_color": "[r,g,b]", "cast_shadows": "bool", "receive_shadows": "bool", "collider": "bool (auto TriMesh physics collider)" },
             "material3d": { "base_color": "[r, g, b, a]", "albedo_texture": "string|null", "metallic": "0..1", "roughness": "0.04..1", "clearcoat": "0..1", "clearcoat_roughness": "0.04..1", "subsurface": "0..1", "subsurface_color": "[r, g, b]", "sheen": "0..1", "metallic_roughness_texture": "string|null", "normal_texture": "string|null", "normal_scale": "f32", "ao_texture": "string|null", "ao_strength": "f32", "emissive": "[r, g, b]", "emissive_strength": "f32", "emissive_texture": "string|null", "alpha_mode": "opaque|mask|blend", "alpha_cutoff": "f32", "double_sided": "bool", "unlit": "bool", "uv_scale": "[u, v]", "uv_offset": "[u, v]", "pattern": "none|grass|stone|brick|wood|metal|sand|snow|cobble|grid", "pattern_scale": "f32", "pattern_strength": "f32 (0..2 normal relief)", "toon_steps": "u8 (0=PBR/Clay, 2..16=cel)", "diffuse_wrap": "f32 (0..1, soft Clay/Vinyl wrap lighting when toon_steps<=1)", "rim_strength": "f32", "rim_color": "[r, g, b]", "shadow_color": "[r, g, b]|null", "outline_width": "f32", "outline_color": "[r, g, b]" },
-            "light3d": { "kind": "directional|point|spot", "color": "[r, g, b]", "intensity": "f32", "range": "f32", "inner_cone_deg": "f32", "outer_cone_deg": "f32", "cast_shadows": "bool", "enabled": "bool" },
+            "light3d": { "kind": "directional|point|spot|area", "color": "[r, g, b]", "intensity": "f32", "range": "f32", "inner_cone_deg": "f32", "outer_cone_deg": "f32", "width": "f32 (area)", "height": "f32 (area)", "double_sided": "bool (area)", "cast_shadows": "bool (sun, spot, point)", "shadow_bias": "f32", "volumetric": "f32 (spot/sun god-rays)", "enabled": "bool" },
             "billboard3d": { "size": "[w, h]", "color": "[r, g, b, a]", "texture": "string|null", "pixel_art": "bool", "cylindrical": "bool", "unlit": "bool" },
             "particles3d": { "emitting": "bool", "one_shot": "bool", "rate": "f32", "max_particles": "u32", "lifetime": "[min, max]", "speed": "[min, max]", "spread_deg": "f32", "direction": "[x,y,z]", "gravity": "[x,y,z]", "size_start": "f32", "size_end": "f32", "color_start": "[r,g,b,a]", "color_end": "[r,g,b,a]", "local_space": "bool" },
             "animator3d": { "current_clip": "string", "playing": "bool", "looping": "bool", "speed": "f32" },
@@ -61,33 +74,61 @@ pub(crate) fn engine_api_3d_section() -> Value {
             "camera_3d_extras": { "mode": "perspective3d", "fov_deg": "f32", "target": "[x, y, z]", "near": "f32", "far": "f32", "use_transform_rotation": "bool" },
             "spatial_spawn_options": { "snap_to_surface": "bool (snap world bottom onto static surface below or y=0)", "surface_offset": "f32", "auto_collider3d": "bool | 'box'|'sphere'|'cylinder'|'capsule'|'trimesh'" }
         },
-        "env3d_fields": {
-            "preset": "optional studio|daylight|stylized|scifi (applied before individual overrides)",
-            "sky_mode": "procedural|gradient|solid_color",
-            "sky_top_color": "[r, g, b]",
-            "sky_horizon_color": "[r, g, b]",
-            "sky_ground_color": "[r, g, b]",
-            "sun_direction": "[x, y, z]",
-            "sun_color": "[r, g, b]",
-            "sun_intensity": "f32",
-            "ambient_intensity": "f32",
-            "ibl_intensity": "f32",
-            "fog_enabled": "bool",
-            "fog_color": "[r, g, b]",
-            "fog_density": "f32",
-            "fog_start": "f32",
-            "fog_end": "f32",
-            "exposure": "f32",
-            "tonemap": "agx|aces|neutral|reinhard|none",
-            "shadows_enabled": "bool",
-            "shadow_distance": "f32",
-            "shadow_bias": "f32",
-            "cloud_coverage": "f32 (0..1 procedural clouds in Procedural sky)",
-            "cloud_speed": "f32 (cloud drift speed)",
-            "horizon_haze": "f32 (0..1 atmospheric horizon scatter)"
-        },
+        "env3d_fields": env3d_fields_docs(),
         "model3d": model3d_api_docs()
     })
+}
+
+fn env3d_fields_docs() -> Value {
+    let entries: &[(&str, &str)] = &[
+        ("preset", "optional studio|daylight|stylized|scifi|golden_hour|noir|neon_club (applied before individual overrides)"),
+        ("sky_mode", "procedural|gradient|solid_color|hdri"),
+        ("hdri_path", "optional .hdr (Radiance RGBE) or panorama image path for IBL & sky"),
+        ("hdri_rotation_deg", "f32"),
+        ("sky_top_color", "[r, g, b]"),
+        ("sky_horizon_color", "[r, g, b]"),
+        ("sky_ground_color", "[r, g, b]"),
+        ("sun_direction", "[x, y, z]"),
+        ("sun_color", "[r, g, b]"),
+        ("sun_intensity", "f32"),
+        ("ambient_intensity", "f32"),
+        ("ibl_intensity", "f32"),
+        ("fog_enabled", "bool"),
+        ("fog_color", "[r, g, b]"),
+        ("fog_density", "f32"),
+        ("fog_start", "f32"),
+        ("fog_end", "f32"),
+        ("fog_height_falloff", "f32"),
+        ("fog_base_height", "f32"),
+        ("volumetric_intensity", "f32"),
+        ("volumetric_anisotropy", "f32 (-0.85..0.92)"),
+        ("volumetric_steps", "u32 (8..48)"),
+        ("dof_enabled", "bool"),
+        ("dof_focus_distance", "f32"),
+        ("dof_focus_range", "f32"),
+        ("dof_bokeh_radius", "f32 (0..24)"),
+        ("grade_temperature", "f32 (-1..1)"),
+        ("grade_tint", "f32 (-1..1)"),
+        ("grade_saturation", "f32 (0..3)"),
+        ("grade_contrast", "f32 (0.2..3)"),
+        ("grade_lift", "[r, g, b]"),
+        ("grade_gamma", "[r, g, b]"),
+        ("grade_gain", "[r, g, b]"),
+        ("film_grain", "f32 (0..0.4)"),
+        ("exposure", "f32"),
+        ("tonemap", "agx|aces|neutral|reinhard|none"),
+        ("shadows_enabled", "bool"),
+        ("shadow_distance", "f32"),
+        ("shadow_bias", "f32"),
+        ("cloud_coverage", "f32 (0..1 procedural clouds in Procedural sky)"),
+        ("cloud_speed", "f32 (cloud drift speed)"),
+        ("horizon_haze", "f32 (0..1 atmospheric horizon scatter)"),
+    ];
+    let map: serde_json::Map<String, Value> = entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), Value::String((*v).to_string())))
+        .collect();
+    Value::Object(map)
 }
 
 fn model3d_api_docs() -> Value {
@@ -297,7 +338,7 @@ fn model3d_api_docs() -> Value {
                 { "name": "fire", "material": "flame", "geometry": { "Sdf": { "SmoothUnion": { "k": 0.08, "children": [{ "Sphere": { "center": [0.0, 0.28, 0.0], "radius": 0.22 } }, { "Cone": { "base": [0.0, 0.22, 0.0], "radius": 0.18, "height": 0.45 } }] } } } }
             ]
         },
-        "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "preview_path": "string|null", "preview_mode": "string|null", "vertex_count": "usize", "triangle_count": "usize", "part_count": "usize", "part_triangles": "{ part_name: usize }", "proportions": "{ total_size, head_size?, head_to_body_ratio?, head_aspect_h_w?, head_depth_to_width?, total_width_to_head_ratio? }", "character_quality": "optional exported rig and clip diagnostics", "aabb_min": "[x,y,z]", "aabb_max": "[x,y,z]", "size": "[w,h,d]", "bottom_y": "f32", "animation_clips": "string[]", "warnings": "string[]", "glb_bytes": "usize" }
+        "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "preview_path": "string|null", "preview_mode": "string|null", "vertex_count": "usize", "triangle_count": "usize", "part_count": "usize", "part_triangles": "{ part_name: usize }", "proportions": "{ total_size, head_size?, head_to_body_ratio?, head_aspect_h_w?, head_depth_to_width?, total_width_to_head_ratio? }", "character_quality": "optional exported rig and clip diagnostics", "model_quality":"role, resolution, materials and craft review", "aabb_min": "[x,y,z]", "aabb_max": "[x,y,z]", "size": "[w,h,d]", "bottom_y": "f32", "animation_clips": "string[]", "warnings": "string[]", "glb_bytes": "usize" }
     })
 }
 

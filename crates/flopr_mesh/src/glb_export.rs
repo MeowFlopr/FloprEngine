@@ -932,6 +932,9 @@ pub(crate) fn export_to_glb_report(
     if spec.character {
         gltf_doc["extras"] = json!({"flopr_character": true});
     }
+    if spec.single_primitive() {
+        gltf_doc["extras"]["flopr_single_primitive"] = json!(true);
+    }
     let mut extensions_used = Vec::new();
     if used_emissive_strength {
         extensions_used.push("KHR_materials_emissive_strength");

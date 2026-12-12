@@ -13,6 +13,8 @@ struct Camera3DUniform {
     fog_end_exposure: vec4<f32>,
     viewport_params: vec4<f32>,
     sky_atmosphere: vec4<f32>,
+    hdri_params: vec4<f32>,
+    vol_params: vec4<f32>,
 };
 
 struct Object3DGpu {

@@ -1345,6 +1345,22 @@ impl Default for Model3DSpec {
 }
 
 impl Model3DSpec {
+    pub fn single_primitive(&self) -> bool {
+        let [part] = self.parts.as_slice() else { return false };
+        part.repeat.is_none() && part.modifiers.is_empty() && matches!(
+            part.geometry,
+            PartGeometrySpec::SubdivBox { .. }
+                | PartGeometrySpec::BevelBox { .. }
+                | PartGeometrySpec::BevelCylinder { .. }
+                | PartGeometrySpec::Sdf(
+                    Sdf3DNode::Box { .. } | Sdf3DNode::RoundedBox { .. }
+                        | Sdf3DNode::Sphere { .. } | Sdf3DNode::Ellipsoid { .. }
+                        | Sdf3DNode::Capsule { .. } | Sdf3DNode::Cylinder { .. }
+                        | Sdf3DNode::Cone { .. } | Sdf3DNode::Torus { .. }
+                )
+        )
+    }
+
     pub fn from_ron(raw: &str) -> Result<Self, ron::error::SpannedError> {
         ron::from_str(raw)
     }

@@ -1,7 +1,10 @@
+use crate::render3d::ibl::HdriIblCache;
+use crate::render3d::local_shadows::LocalShadowPass;
 use crate::render3d::shadow_pass::{ShadowDrawRef, ShadowPass};
 use crate::render3d::types::{Camera3DUniform, Vertex3DGpu};
 use std::num::NonZeroU64;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_scene_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -10,6 +13,9 @@ pub(crate) fn create_scene_bg(
     shadow_u_buffer: &wgpu::Buffer,
     shadow_pass: &ShadowPass,
     gtao_pass: &GtaoPass,
+    local_shadow_u_buffer: &wgpu::Buffer,
+    local_shadows: &LocalShadowPass,
+    ibl_cache: &HdriIblCache,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("flopr_3d_scene_bg"),
@@ -43,6 +49,22 @@ pub(crate) fn create_scene_bg(
                 binding: 6,
                 resource: wgpu::BindingResource::Sampler(&gtao_pass.sampler_linear),
             },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: local_shadow_u_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&local_shadows.shadow_array_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(ibl_cache.view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::Sampler(&ibl_cache.sampler),
+            },
         ],
     })
 }
@@ -57,6 +79,7 @@ pub(crate) struct GtaoPass {
     blur_v_pipe: wgpu::RenderPipeline,
     pub sampler_linear: wgpu::Sampler,
     white_view: wgpu::TextureView,
+    fallback_depth_view: wgpu::TextureView,
     size: (u32, u32),
     prepass_depth_tex: Option<wgpu::Texture>,
     prepass_depth_view: Option<wgpu::TextureView>,
@@ -261,6 +284,22 @@ impl GtaoPass {
             },
         );
         let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let fallback_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("flopr_gtao_fallback_depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let fallback_depth_view =
+            fallback_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         Self {
             cam_bg,
@@ -272,6 +311,7 @@ impl GtaoPass {
             blur_v_pipe,
             sampler_linear,
             white_view,
+            fallback_depth_view,
             size: (0, 0),
             prepass_depth_tex: None,
             prepass_depth_view: None,
@@ -289,6 +329,12 @@ impl GtaoPass {
 
     pub fn ao_view(&self) -> &wgpu::TextureView {
         self.final_ao_view.as_ref().unwrap_or(&self.white_view)
+    }
+
+    pub fn depth_view(&self) -> &wgpu::TextureView {
+        self.prepass_depth_view
+            .as_ref()
+            .unwrap_or(&self.fallback_depth_view)
     }
 
     pub fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) -> bool {
@@ -398,6 +444,21 @@ impl GtaoPass {
         };
 
         if opaque_draws.is_empty() {
+            {
+                let _depth_clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("flopr_depth_prepass_clear"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
             let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("flopr_gtao_clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

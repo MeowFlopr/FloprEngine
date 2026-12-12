@@ -11,6 +11,8 @@ members = [
     "crates/flopr_pixel",
     "crates/flopr_art",
     "crates/flopr_mesh",
+    "crates/flopr_timeline",
+    "crates/flopr_video",
     "crates/flopr_mcp",
     "crates/flopr_editor",
     "crates/flopr_installer",
@@ -19,7 +21,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.5.0"
+version = "0.6.0"
 license = "MIT"
 
 [workspace.dependencies]

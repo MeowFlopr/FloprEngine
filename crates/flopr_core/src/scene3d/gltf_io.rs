@@ -89,6 +89,7 @@ pub struct GltfNode {
 #[derive(Debug, Clone, Default)]
 pub struct GltfSceneAsset {
     pub character: bool,
+    pub single_primitive: bool,
     pub meshes: Vec<GltfMeshEntry>,
     pub materials: Vec<GltfMaterialEntry>,
     pub textures: Vec<GltfTextureBytes>,
@@ -1117,6 +1118,7 @@ pub fn parse_gltf_bytes(
     }
 
     Ok(GltfSceneAsset {
+        single_primitive: raw_doc.extras.as_ref().and_then(|e| e.get("flopr_single_primitive")).and_then(|v| v.as_bool()).unwrap_or(false),
         character: raw_doc.extras.as_ref().and_then(|e| e.get("flopr_character")).and_then(|v| v.as_bool()).unwrap_or(false),
         meshes,
         materials,

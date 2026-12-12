@@ -98,6 +98,9 @@ pub struct EngineWorld {
     pub pending_additive_scenes: Vec<String>,
     pub pending_scene_unloads: Vec<String>,
     pub additive_scene_entities: HashMap<String, Vec<u64>>,
+    pub scene_load_count: u64,
+    pub scene_skip_count: u64,
+    pub cutscene_skip_count: u64,
     pub scene_transition: Option<SceneTransitionState>,
     pub pending_scene_transition: Option<(String, f32, [f32; 4])>,
     pub screen_overlay: crate::cinematics::ScreenOverlayState,
@@ -115,6 +118,7 @@ pub struct EngineWorld {
     pub hovered_ui_elements: BTreeSet<String>,
     pub hovered_ui_ids: BTreeSet<u64>,
     pub focused_ui_id: Option<u64>,
+    pub(crate) ui_motion: HashMap<u64, crate::ui_motion::UiMotion>,
     pub logs: VecDeque<LogEntry>,
     pub project_root: Option<PathBuf>,
     pub user_data_dir: Option<PathBuf>,
@@ -122,6 +126,7 @@ pub struct EngineWorld {
     pub project_config: Option<ProjectConfig>,
     pub active_scene_path: Option<PathBuf>,
     max_logs: usize,
+    logged_errors: u64,
 }
 
 impl Default for EngineWorld {
@@ -186,6 +191,9 @@ impl EngineWorld {
             pending_additive_scenes: Vec::new(),
             pending_scene_unloads: Vec::new(),
             additive_scene_entities: HashMap::new(),
+            scene_load_count: 0,
+            scene_skip_count: 0,
+            cutscene_skip_count: 0,
             scene_transition: None,
             pending_scene_transition: None,
             screen_overlay: crate::cinematics::ScreenOverlayState::default(),
@@ -203,6 +211,7 @@ impl EngineWorld {
             hovered_ui_elements: BTreeSet::new(),
             hovered_ui_ids: BTreeSet::new(),
             focused_ui_id: None,
+            ui_motion: HashMap::new(),
             logs: VecDeque::with_capacity(256),
             project_root: None,
             user_data_dir: None,
@@ -210,10 +219,14 @@ impl EngineWorld {
             project_config: None,
             active_scene_path: None,
             max_logs: 500,
+            logged_errors: 0,
         }
     }
 
     pub fn log(&mut self, level: LogLevel, source: impl Into<String>, message: impl Into<String>) {
+        if matches!(level, LogLevel::Error) {
+            self.logged_errors += 1;
+        }
         if self.logs.len() >= self.max_logs {
             self.logs.pop_front();
         }
@@ -223,6 +236,11 @@ impl EngineWorld {
             source: source.into(),
             message: message.into(),
         });
+    }
+
+    /// Monotonic across scene loads, log eviction and clearing the editor console.
+    pub fn logged_error_count(&self) -> u64 {
+        self.logged_errors
     }
 
     pub fn clear_logs(&mut self) {
@@ -268,6 +286,7 @@ impl EngineWorld {
     }
 
     pub fn clear_runtime_events(&mut self) {
+        self.ui_motion.clear();
         self.time_scale = 1.0;
         self.quit_requested = false;
         self.camera_shake_time = 0.0;
@@ -901,6 +920,7 @@ impl EngineWorld {
         let raw = self.read_project_string(rel)?;
         let scene: SceneData = ron::from_str(&raw)?;
         self.load_scene_data_preserving_persistent(&scene);
+        self.scene_load_count += 1;
         self.active_scene_path = self.project_root.as_ref().map(|r| r.join(rel));
         Ok(())
     }
@@ -943,6 +963,9 @@ impl EngineWorld {
     }
 
     pub fn start_scene_transition(&mut self, target_scene: String, duration: f32, color: [f32; 4]) {
+        if self.scene_transition.as_ref().is_some_and(|s| s.target_scene == target_scene) {
+            return;
+        }
         let half = (duration.max(0.02) * 0.5).max(0.01);
         self.scene_transition = Some(SceneTransitionState {
             target_scene,
@@ -951,6 +974,12 @@ impl EngineWorld {
             half_duration: half,
             color,
         });
+    }
+
+    pub fn skip_scene_transition(&mut self) -> Option<String> {
+        let transition = self.scene_transition.take()?;
+        self.scene_skip_count += 1;
+        (transition.phase == SceneTransitionPhase::FadeOut).then_some(transition.target_scene)
     }
 
     pub fn scene_transition_overlay(&self) -> Option<([f32; 4], f32)> {
@@ -966,14 +995,14 @@ impl EngineWorld {
             st.elapsed += dt.max(0.0);
             match st.phase {
                 SceneTransitionPhase::FadeOut => {
-                    if st.elapsed >= st.half_duration {
+                    if st.elapsed + 1e-6 >= st.half_duration {
                         st.phase = SceneTransitionPhase::FadeIn;
                         st.elapsed = 0.0;
                         load_target = Some(st.target_scene.clone());
                     }
                 }
                 SceneTransitionPhase::FadeIn => {
-                    if st.elapsed >= st.half_duration {
+                    if st.elapsed + 1e-6 >= st.half_duration {
                         clear = true;
                     }
                 }
@@ -1145,7 +1174,7 @@ impl EngineWorld {
 
         let mut ui_nodes: HashMap<u64, (Option<u64>, UiElement)> = HashMap::new();
         for (meta, ui) in self.ecs.query::<(&EntityMeta, &UiElement)>().iter() {
-            if ui.visible && self.is_entity_active_in_hierarchy(meta.id) {
+            if ui.visible && self.ui_is_visible(meta.id) {
                 ui_nodes.insert(meta.id, (meta.parent, ui.clone()));
             }
         }
@@ -1500,11 +1529,13 @@ impl EngineWorld {
         self.light_dir = scene.light_dir;
         self.light2d_ambient = scene.light2d_ambient;
         self.post_process = scene.post_process;
-        self.env3d = scene.env3d;
+        self.env3d = scene.env3d.clone();
         self.tick = 0;
         self.elapsed = 0.0;
         self.scene_generation = self.scene_generation.wrapping_add(1);
         self.clear_runtime_events();
+        self.dialogue.ui_binding = scene.dialogue_ui.clone().unwrap_or_default();
+        self.interact_prompt_ui = scene.interact_prompt_ui.clone();
         self.clicked_ui_buttons.clear();
         self.hovered_ui_elements.clear();
         self.hovered_ui_ids.clear();
@@ -1535,7 +1566,10 @@ impl EngineWorld {
             light_dir: self.light_dir,
             light2d_ambient: self.light2d_ambient,
             post_process: self.post_process,
-            env3d: self.env3d,
+            env3d: self.env3d.clone(),
+            dialogue_ui: (self.dialogue.ui_binding != crate::DialogueUiBinding::default())
+                .then(|| self.dialogue.ui_binding.clone()),
+            interact_prompt_ui: self.interact_prompt_ui.clone(),
             entities,
         }
     }
@@ -1573,6 +1607,9 @@ impl EngineWorld {
         let entity = self.ecs.spawn((meta, data.transform));
         if let Some(sprite) = data.sprite {
             let _ = self.ecs.insert_one(entity, sprite);
+        }
+        if let Some(shape2d) = data.shape2d {
+            let _ = self.ecs.insert_one(entity, shape2d);
         }
         if let Some(animation) = data.animation {
             let _ = self.ecs.insert_one(entity, animation);
@@ -1691,6 +1728,7 @@ impl EngineWorld {
         let _ = self.ecs.insert_one(entity, data.transform);
 
         sync_optional_component(&mut self.ecs, entity, data.sprite);
+        sync_optional_component(&mut self.ecs, entity, data.shape2d);
 
         let existing_timer = self
             .ecs
@@ -2038,6 +2076,7 @@ impl EngineWorld {
             }
         }
         for rem_id in to_remove {
+            self.ui_motion.remove(&rem_id);
             if let Some(entity) = self.id_to_entity.remove(&rem_id) {
                 let _ = self.ecs.despawn(entity);
             }
@@ -2914,6 +2953,7 @@ impl EngineWorld {
         let meta = (*self.ecs.get::<&EntityMeta>(entity).ok()?).clone();
         let transform = *self.ecs.get::<&Transform>(entity).ok()?;
         let sprite = self.ecs.get::<&Sprite2D>(entity).ok().map(|v| (*v).clone());
+        let shape2d = self.ecs.get::<&crate::shape2d::Shape2D>(entity).ok().map(|v| (*v).clone());
         let animation = self.ecs.get::<&SpriteAnimation>(entity).ok().map(|v| (*v).clone());
         let anim_player = self.ecs.get::<&AnimationPlayer>(entity).ok().map(|v| (*v).clone());
         let tilemap = self.ecs.get::<&TileMap2D>(entity).ok().map(|v| (*v).clone());
@@ -2985,6 +3025,7 @@ impl EngineWorld {
             prefab_source: meta.prefab_source,
             transform,
             sprite,
+            shape2d,
             animation,
             anim_player,
             tilemap,
@@ -3042,6 +3083,22 @@ impl EngineWorld {
             });
         }
         best
+    }
+
+    pub(crate) fn set_camera_world_position(&mut self, id: u64, position: [f32; 3]) {
+        let Some(&ent) = self.id_to_entity.get(&id) else { return };
+        let parent = self.ecs.get::<&EntityMeta>(ent).ok().and_then(|m| m.parent);
+        let mut local = glam::Vec3::from_array(position);
+        if let Some(parent) = parent {
+            let matrix = self.world_matrix(parent);
+            if matrix.determinant().abs() < 1e-10 {
+                return;
+            }
+            local = matrix.inverse().transform_point3(local);
+        }
+        if local.is_finite() && let Ok(mut tr) = self.ecs.get::<&mut Transform>(ent) {
+            tr.position = local.to_array();
+        }
     }
 
     pub fn active_camera(&self) -> Option<(Transform, Camera)> {
