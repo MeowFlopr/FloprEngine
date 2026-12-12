@@ -317,6 +317,7 @@ pub(crate) fn draw_light3d_inspector(ui: &mut egui::Ui, lgt: &mut Light3D) -> bo
         LightKind3D::Directional => "Directional",
         LightKind3D::Point { .. } => "Point",
         LightKind3D::Spot { .. } => "Spot",
+        LightKind3D::Area { .. } => "Area",
     };
     egui::ComboBox::from_id_salt("lgt3d_kind")
         .selected_text(kind_lbl)
@@ -346,10 +347,25 @@ pub(crate) fn draw_light3d_inspector(ui: &mut egui::Ui, lgt: &mut Light3D) -> bo
                 };
                 changed = true;
             }
+            if ui
+                .selectable_label(matches!(lgt.kind, LightKind3D::Area { .. }), "Area")
+                .clicked()
+            {
+                lgt.kind = LightKind3D::Area {
+                    width: 2.0,
+                    height: 1.0,
+                    range: 14.0,
+                    double_sided: false,
+                };
+                changed = true;
+            }
         });
     match &mut lgt.kind {
         LightKind3D::Directional => {
             changed |= ui.checkbox(&mut lgt.cast_shadows, tr("Cast Shadows")).changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut lgt.volumetric, 0.0..=5.0).text("Volumetric"))
+                .changed();
         }
         LightKind3D::Point { range } => {
             changed |= ui
@@ -360,6 +376,17 @@ pub(crate) fn draw_light3d_inspector(ui: &mut egui::Ui, lgt: &mut Light3D) -> bo
                         .prefix("Range: "),
                 )
                 .changed();
+            changed |= ui.checkbox(&mut lgt.cast_shadows, tr("Cast Shadows")).changed();
+            if lgt.cast_shadows {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut lgt.shadow_bias)
+                            .speed(0.0002)
+                            .range(0.0001..=0.02)
+                            .prefix("Shadow Bias: "),
+                    )
+                    .changed();
+            }
         }
         LightKind3D::Spot {
             range,
@@ -390,6 +417,54 @@ pub(crate) fn draw_light3d_inspector(ui: &mut egui::Ui, lgt: &mut Light3D) -> bo
                         .prefix("Outer: "),
                 )
                 .changed();
+            changed |= ui.checkbox(&mut lgt.cast_shadows, tr("Cast Shadows")).changed();
+            if lgt.cast_shadows {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut lgt.shadow_bias)
+                            .speed(0.0002)
+                            .range(0.0001..=0.02)
+                            .prefix("Shadow Bias: "),
+                    )
+                    .changed();
+            }
+            changed |= ui
+                .add(egui::Slider::new(&mut lgt.volumetric, 0.0..=5.0).text("Volumetric"))
+                .changed();
+        }
+        LightKind3D::Area {
+            width,
+            height,
+            range,
+            double_sided,
+        } => {
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(width)
+                            .speed(0.1)
+                            .range(0.1..=40.0)
+                            .prefix("W: "),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(height)
+                            .speed(0.1)
+                            .range(0.1..=40.0)
+                            .prefix("H: "),
+                    )
+                    .changed();
+            });
+            changed |= ui
+                .add(
+                    egui::DragValue::new(range)
+                        .speed(0.25)
+                        .range(0.5..=200.0)
+                        .prefix("Range: "),
+                )
+                .changed();
+            changed |= ui.checkbox(double_sided, "Double Sided").changed();
         }
     }
     changed
@@ -703,19 +778,22 @@ fn draw_particles3d_inspector(
 }
 
 pub(crate) fn draw_environment3d_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
-    let mut env: Environment3D = app.runtime.world.env3d;
+    let mut env: Environment3D = app.runtime.world.env3d.clone();
     let mut changed = false;
 
     egui::CollapsingHeader::new(heading(tr("3D Environment & Sky"), 14.0))
         .default_open(false)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.weak("Preset:");
                 for (key, lbl) in [
                     ("studio", "Studio"),
                     ("daylight", "Daylight"),
                     ("stylized", "Stylized"),
                     ("scifi", "SciFi"),
+                    ("golden_hour", "Golden Hour"),
+                    ("noir", "Noir"),
+                    ("neon_club", "Neon Club"),
                 ] {
                     if ui.small_button(lbl).clicked()
                         && let Some(p) = Environment3D::from_preset(key)
@@ -729,6 +807,7 @@ pub(crate) fn draw_environment3d_inspector(app: &mut EditorApp, ui: &mut egui::U
                 SkyMode3D::Procedural => "Procedural",
                 SkyMode3D::Gradient => "Gradient",
                 SkyMode3D::SolidColor => "Solid Color",
+                SkyMode3D::Hdri => "HDRI",
             };
             egui::ComboBox::from_id_salt("env3d_sky_mode")
                 .selected_text(format!("Sky: {sky_lbl}"))
@@ -737,10 +816,31 @@ pub(crate) fn draw_environment3d_inspector(app: &mut EditorApp, ui: &mut egui::U
                         (SkyMode3D::Procedural, "Procedural"),
                         (SkyMode3D::Gradient, "Gradient"),
                         (SkyMode3D::SolidColor, "Solid Color"),
+                        (SkyMode3D::Hdri, "HDRI"),
                     ] {
                         changed |= ui.selectable_value(&mut env.sky_mode, m, lbl).changed();
                     }
                 });
+            ui.horizontal(|ui| {
+                ui.weak("HDRI:");
+                let mut hdri_str = env.hdri_path.clone().unwrap_or_default();
+                if ui.text_edit_singleline(&mut hdri_str).changed() {
+                    env.hdri_path = if hdri_str.trim().is_empty() {
+                        None
+                    } else {
+                        Some(hdri_str)
+                    };
+                    changed = true;
+                }
+            });
+            if env.hdri_path.is_some() {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut env.hdri_rotation_deg, -180.0..=180.0)
+                            .text("HDRI Rot"),
+                    )
+                    .changed();
+            }
             ui.horizontal(|ui| {
                 ui.weak("Top:");
                 changed |= edit_srgb_rgb(ui, &mut env.sky_top_color);
@@ -785,7 +885,68 @@ pub(crate) fn draw_environment3d_inspector(app: &mut EditorApp, ui: &mut egui::U
                         .add(egui::DragValue::new(&mut env.fog_density).speed(0.002).range(0.0..=0.5).prefix("Dens: "))
                         .changed();
                 });
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut env.fog_height_falloff).speed(0.01).range(0.0..=2.0).prefix("H-Fall: "))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut env.fog_base_height).speed(0.25).range(-200.0..=200.0).prefix("H-Base: "))
+                        .changed();
+                });
             }
+            egui::CollapsingHeader::new("Volumetric Lighting")
+                .default_open(false)
+                .show(ui, |ui| {
+                    changed |= ui
+                        .add(egui::Slider::new(&mut env.volumetric_intensity, 0.0..=3.0).text("Intensity"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut env.volumetric_anisotropy, -0.85..=0.92).text("Anisotropy"))
+                        .changed();
+                    let mut steps = env.volumetric_steps;
+                    if ui.add(egui::Slider::new(&mut steps, 8..=48).text("Steps")).changed() {
+                        env.volumetric_steps = steps;
+                        changed = true;
+                    }
+                });
+            egui::CollapsingHeader::new("Depth of Field")
+                .default_open(false)
+                .show(ui, |ui| {
+                    changed |= ui.checkbox(&mut env.dof_enabled, tr("Enabled")).changed();
+                    if env.dof_enabled {
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut env.dof_focus_distance).speed(0.2).range(0.2..=200.0).prefix("Focus Dist: "))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut env.dof_focus_range).speed(0.2).range(0.25..=100.0).prefix("Range: "))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut env.dof_bokeh_radius, 0.0..=20.0).text("Bokeh"))
+                            .changed();
+                    }
+                });
+            egui::CollapsingHeader::new("Color Grading & Film")
+                .default_open(false)
+                .show(ui, |ui| {
+                    changed |= ui
+                        .add(egui::Slider::new(&mut env.grade_temperature, -1.0..=1.0).text("Temp"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut env.grade_tint, -1.0..=1.0).text("Tint"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut env.grade_saturation, 0.0..=2.5).text("Sat"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut env.grade_contrast, 0.2..=2.5).text("Contrast"))
+                        .changed();
+                    changed |= edit_vec3(ui, "Lift", &mut env.grade_lift, 0.01);
+                    changed |= edit_vec3(ui, "Gamma", &mut env.grade_gamma, 0.02);
+                    changed |= edit_vec3(ui, "Gain", &mut env.grade_gain, 0.02);
+                    changed |= ui
+                        .add(egui::Slider::new(&mut env.film_grain, 0.0..=0.25).text("Film Grain"))
+                        .changed();
+                });
             let tm_lbl = match env.tonemap {
                 TonemapMode3D::Aces => "ACES",
                 TonemapMode3D::Reinhard => "Reinhard",

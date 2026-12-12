@@ -8,6 +8,7 @@ mod mesh3d;
 mod pipeline;
 mod postprocess;
 mod render3d;
+mod shape2d;
 mod texture;
 mod tilemap_mesh;
 mod types;
@@ -23,8 +24,8 @@ use batch2d::{
 };
 use flopr_core::{
     BlendMode2D, Camera, CameraAspectMode, CameraMode, Collider2D, ColliderShape2D, EngineWorld,
-    EntityMeta, Mesh3D, MeshKind, ParticleEmitter2D, Sprite2D, TileMap2D, UiElement, UiKind,
-    ViewMode,
+    EntityMeta, Mesh3D, MeshKind, ParticleEmitter2D, Shape2D, Sprite2D, TileMap2D, UiElement,
+    UiKind, ViewMode,
 };
 use glam::{
     Mat4, Vec3, Vec4,
@@ -44,6 +45,24 @@ use tilemap_mesh::TileMapChunkCache;
 use types::{CameraUniform, DrawBatch, GpuMeshBuffers, GpuTtfFont, UiBatchTex, Vertex};
 use ui_pass::{build_loading_overlay_geometry, build_ui_geometry};
 use wgpu::util::DeviceExt;
+
+pub struct VideoCaptureTarget {
+    target: OffscreenTarget,
+    staging: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+}
+
+impl VideoCaptureTarget {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
 
 pub struct SceneRenderer {
     pipeline_2d: wgpu::RenderPipeline,
@@ -213,6 +232,7 @@ impl SceneRenderer {
         self.textures.invalidate(project_root, rel_path);
         self.renderer_3d.materials.invalidate(rel_path);
         self.renderer_3d.meshes.invalidate(rel_path);
+        self.renderer_3d.ibl_cache.invalidate(rel_path);
     }
 
     pub fn invalidate_shader(&mut self, rel_path: &str) {
@@ -708,49 +728,64 @@ impl SceneRenderer {
         }
     }
 
-    pub fn render_to_png(
-        &mut self,
+    pub fn create_video_capture_target(
+        &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        world: &EngineWorld,
         width: u32,
         height: u32,
-        options: RenderOptions,
-    ) -> Result<Vec<u8>, RenderError> {
+    ) -> VideoCaptureTarget {
         let w = width.max(1);
         let h = height.max(1);
         let target = self.create_offscreen_target(device, w, h);
-
-        let bytes_per_pixel = 4u32;
-        let unpadded_bytes_per_row = w * bytes_per_pixel;
+        let unpadded_bytes_per_row = w * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("flopr_screenshot_staging"),
+            label: Some("flopr_video_capture_staging"),
             size: (padded_bytes_per_row * h) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        VideoCaptureTarget {
+            target,
+            staging,
+            width: w,
+            height: h,
+            padded_bytes_per_row,
+        }
+    }
+
+    pub fn render_to_rgba_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &EngineWorld,
+        capture: &VideoCaptureTarget,
+        options: RenderOptions,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(), RenderError> {
+        let w = capture.width;
+        let h = capture.height;
+        let unpadded_bytes_per_row = w * 4;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("flopr_screenshot_encoder"),
+            label: Some("flopr_capture_encoder"),
         });
 
-        self.render_world(device, queue, &mut encoder, &target.view, w, h, world, options);
+        self.render_world(device, queue, &mut encoder, &capture.target.view, w, h, world, options);
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
+                texture: &capture.target.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
+                buffer: &capture.staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
+                    bytes_per_row: Some(capture.padded_bytes_per_row),
                     rows_per_image: Some(h),
                 },
             },
@@ -763,7 +798,7 @@ impl SceneRenderer {
 
         queue.submit(Some(encoder.finish()));
 
-        let slice = staging.slice(..);
+        let slice = capture.staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -779,20 +814,35 @@ impl SceneRenderer {
         let data = slice
             .get_mapped_range()
             .map_err(|_| RenderError::BufferMap)?;
-        let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * h) as usize);
+        out_rgba.clear();
+        out_rgba.reserve((unpadded_bytes_per_row * h) as usize);
         for row in 0..h as usize {
-            let start = row * padded_bytes_per_row as usize;
+            let start = row * capture.padded_bytes_per_row as usize;
             let end = start + unpadded_bytes_per_row as usize;
-            pixels.extend_from_slice(&data[start..end]);
+            out_rgba.extend_from_slice(&data[start..end]);
         }
         drop(data);
-        staging.unmap();
+        capture.staging.unmap();
+        Ok(())
+    }
 
+    pub fn render_to_png(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &EngineWorld,
+        width: u32,
+        height: u32,
+        options: RenderOptions,
+    ) -> Result<Vec<u8>, RenderError> {
+        let capture = self.create_video_capture_target(device, width, height);
+        let mut pixels = Vec::new();
+        self.render_to_rgba_into(device, queue, world, &capture, options, &mut pixels)?;
         let mut png_bytes = Vec::new();
         PngEncoder::new(&mut png_bytes).write_image(
             &pixels,
-            w,
-            h,
+            capture.width,
+            capture.height,
             image::ExtendedColorType::Rgba8,
         )?;
         Ok(png_bytes)
@@ -1376,6 +1426,13 @@ enum DrawItem2D {
         z: f32,
         origin: [f32; 2],
     },
+    Shape2D {
+        id: u64,
+        entity: flopr_core::hecs::Entity,
+        layer: i32,
+        z: f32,
+        model: Mat4,
+    },
 }
 
 impl DrawItem2D {
@@ -1383,14 +1440,15 @@ impl DrawItem2D {
         match self {
             Self::Sprite { id, layer, .. }
             | Self::TileMap { id, layer, .. }
-            | Self::Particles { id, layer, .. } => (*layer, *id),
+            | Self::Particles { id, layer, .. }
+            | Self::Shape2D { id, layer, .. } => (*layer, *id),
         }
     }
 
     fn y_sort(&self) -> Option<f32> {
         match self {
             Self::Sprite { y_sort, .. } => *y_sort,
-            Self::TileMap { .. } | Self::Particles { .. } => None,
+            Self::TileMap { .. } | Self::Particles { .. } | Self::Shape2D { .. } => None,
         }
     }
 
@@ -1398,7 +1456,8 @@ impl DrawItem2D {
         match self {
             Self::Sprite { z, .. }
             | Self::TileMap { z, .. }
-            | Self::Particles { z, .. } => *z,
+            | Self::Particles { z, .. }
+            | Self::Shape2D { z, .. } => *z,
         }
     }
 }
@@ -1489,11 +1548,12 @@ fn build_scene_geometry(
     let mut items_2d: Vec<DrawItem2D> = Vec::new();
     let mut colliders: Vec<(flopr_core::Transform, Collider2D)> = Vec::new();
 
-    for (meta, sprite, tilemap, particles, mesh, col) in world
+    for (meta, sprite, shape2d, tilemap, particles, mesh, col) in world
         .ecs
         .query::<(
             &EntityMeta,
             Option<&Sprite2D>,
+            Option<&Shape2D>,
             Option<&TileMap2D>,
             Option<&ParticleEmitter2D>,
             Option<&Mesh3D>,
@@ -1553,6 +1613,15 @@ fn build_scene_geometry(
                 layer: em.layer,
                 z: wt.position[2],
                 origin: [wt.position[0], wt.position[1]],
+            });
+        }
+        if let Some(sh) = shape2d {
+            items_2d.push(DrawItem2D::Shape2D {
+                id: meta.id,
+                entity,
+                layer: sh.layer,
+                z: wt.position[2],
+                model,
             });
         }
         if let Some(c) = col {
@@ -1722,6 +1791,25 @@ fn build_scene_geometry(
                     emitter.pixel_art,
                     false,
                     emitter.blend_mode,
+                    None,
+                    None,
+                );
+            }
+            DrawItem2D::Shape2D { entity, model, .. } => {
+                let Ok(shape) = world.ecs.get::<&Shape2D>(*entity) else {
+                    continue;
+                };
+                let start = indices.len() as u32;
+                shape2d::push_shape2d_geometry(&mut vertices, &mut indices, *model, &shape);
+                let count = indices.len() as u32 - start;
+                push_scene_batch(
+                    &mut batches,
+                    start,
+                    count,
+                    None,
+                    false,
+                    false,
+                    shape.blend_mode,
                     None,
                     None,
                 );
@@ -2703,6 +2791,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             show_focus_ring: false,
             focus_color: None,
             ui_scale: 1.0,
+            transition_ms: 0,
         });
         world.spawn_from_data(panel);
 
@@ -2756,6 +2845,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             show_focus_ring: false,
             focus_color: None,
             ui_scale: 1.0,
+            transition_ms: 0,
         });
         let btn_id = world.spawn_from_data(btn);
         world.focused_ui_id = Some(btn_id);
@@ -2778,6 +2868,62 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         assert_eq!(left_bar.0, [0, 0, 0, 255]);
         let sky_center = decoded.get_pixel(160, 10);
         assert!(sky_center.0[2] > 100);
+    }
+
+    #[test]
+    fn ui_fade_changes_rendered_pixels_and_hides_after_exit() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        world.viewport_size = [128, 128];
+        world.playing = true;
+        let mut panel = EntityData::new_empty(0, "Fade");
+        panel.ui = Some(UiElement {
+            anchor: UiAnchor::Center,
+            offset: [0.0, 0.0],
+            size: [120.0, 120.0],
+            transition_ms: 200,
+            kind: UiKind::VBox {
+                spacing: 0.0,
+                padding: [0.0; 4],
+                bg_color: [1.0; 4],
+                align: Default::default(),
+                justify: Default::default(),
+            },
+            ..Default::default()
+        });
+        let id = world.spawn_from_data(panel);
+        let mut sample = |world: &EngineWorld| {
+            let png = renderer
+                .render_to_png(
+                    &device,
+                    &queue,
+                    world,
+                    128,
+                    128,
+                    RenderOptions {
+                        show_ui: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            image::load_from_memory(&png)
+                .unwrap()
+                .to_rgba8()
+                .get_pixel(64, 64)[0]
+        };
+        let dark = sample(&world);
+        world.step_physics(0.1);
+        let middle = sample(&world);
+        world.step_physics(0.1);
+        let bright = sample(&world);
+        assert!(dark < middle && middle < bright, "{dark} {middle} {bright}");
+        world.set_ui_visible_by_id(id, false);
+        world.step_physics(0.1);
+        assert_eq!(sample(&world), middle);
+        world.step_physics(0.1);
+        assert_eq!(sample(&world), dark);
     }
 
     #[test]

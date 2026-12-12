@@ -50,11 +50,17 @@ Guide for modifying the Flopr Rust workspace (`edition = "2024"`, `resolver = "2
    - Keep 2D and 3D render spaces strictly isolated (`Mode3D` never renders pixel-space `Sprite2D`/`TileMap2D`/`ParticleEmitter2D`).
    - Implement all 3D physics in pure Rust + `glam` (`flopr_physics3d`) with zero external physics crates.
 
+## Motion and 3D quality checks
+
+- Read `docs/AI_QUALITY_ROADMAP.ru.md` before changing the quality workflow. Keep `playtest/motion.rs` aligned with actual rendered glTF node evaluation and scene loads. Exercise interrupted crossfades, parented cameras, repeated requests and player skips at 30 and 60 fps. Keep the optional motion contract backward compatible.
+- Keep `model_review.rs`, `character_quality.rs`, `tools3d/schema.rs` and `get_engine_api` consistent. Preserve `flopr_single_primitive` and `flopr_character` in glTF extras. For the silhouette comparison exclude the mesh only in the comparison pass. Preserve the active viewport and scene. Verify behavior with and without a GPU.
+- Run `cargo test --locked -p flopr_mcp --lib playtest_regressions` and `cargo test --locked -p flopr_mcp --lib model_review`. When benchmarking, freeze the previous MCP and instructions before building and keep blind reviewer files separate from the key.
+
 ## Verification & Release Commands
 
 - Run all workspace unit tests: `cargo test --workspace`
 - Build & package release (`target\release\` + `dist\Flopr\`): `.\scripts\build_release.ps1`
-- Sync engine skills after updating `skills\`: copy `skills\flopr-engine` and `skills\flopr-engine-dev` to both `C:\Users\flopercin\.codex\skills\` and `C:\Users\flopercin\.gemini\config\skills\` and verify SHA-256 parity.
+- Sync engine skills after updating `skills\`: copy `skills\flopr-engine` and `skills\flopr-engine-dev` to `%USERPROFILE%\.codex\skills\` and `%USERPROFILE%\.gemini\config\skills\`, then verify SHA-256 parity.
 
 ## References
 

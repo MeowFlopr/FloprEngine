@@ -61,6 +61,7 @@ pub(crate) fn build_3d_entity_preset(name: &str) -> Option<EntityData> {
                 intensity: 2.4,
                 cast_shadows: true,
                 enabled: true,
+                ..Default::default()
             });
         }
         "Point Light 3D" => {
@@ -72,6 +73,7 @@ pub(crate) fn build_3d_entity_preset(name: &str) -> Option<EntityData> {
                 intensity: 3.5,
                 cast_shadows: false,
                 enabled: true,
+                ..Default::default()
             });
         }
         _ => return None,
@@ -102,6 +104,7 @@ pub(crate) fn build_sandbox_3d_pbr_scene() -> SceneData {
         intensity: 2.5,
         cast_shadows: true,
         enabled: true,
+        ..Default::default()
     });
 
     let mut floor = EntityData::new_empty(3, "Floor");

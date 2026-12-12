@@ -806,6 +806,70 @@ pub(crate) fn register_api_3d(engine: &mut Engine, shared: Arc<Mutex<SharedScrip
     }
     {
         let s = Arc::clone(&shared);
+        engine.register_fn("set_light_color_3d", move |r: f64, g: f64, b: f64| {
+            let mut f = s.lock().unwrap();
+            let id = f.self_id;
+            f.entity_mutations.push(EntityMutation::SetLight3DColor(
+                id,
+                [r as f32, g as f32, b as f32],
+            ));
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_light_color_3d_on",
+            move |id: i64, r: f64, g: f64, b: f64| {
+                if id > 0 {
+                    s.lock().unwrap().entity_mutations.push(
+                        EntityMutation::SetLight3DColor(
+                            id as u64,
+                            [r as f32, g as f32, b as f32],
+                        ),
+                    );
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_dof_3d",
+            move |enabled: bool, focus_distance: f64, focus_range: f64, bokeh_radius: f64| {
+                s.lock().unwrap().entity_mutations.push(EntityMutation::SetEnv3DDof {
+                    enabled,
+                    focus_distance: focus_distance as f32,
+                    focus_range: focus_range as f32,
+                    bokeh_radius: bokeh_radius as f32,
+                });
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("set_volumetric_3d", move |intensity: f64, anisotropy: f64| {
+            s.lock().unwrap().entity_mutations.push(EntityMutation::SetEnv3DVolumetric {
+                intensity: intensity as f32,
+                anisotropy: anisotropy as f32,
+            });
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_color_grade_3d",
+            move |temperature: f64, tint: f64, saturation: f64, contrast: f64| {
+                s.lock().unwrap().entity_mutations.push(EntityMutation::SetEnv3DColorGrade {
+                    temperature: temperature as f32,
+                    tint: tint as f32,
+                    saturation: saturation as f32,
+                    contrast: contrast as f32,
+                });
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
         engine.register_fn(
             "play_sfx_spatial_3d",
             move |path: &str, volume: f64, pitch: f64, x: f64, y: f64, z: f64, max_dist: f64| {
@@ -1044,6 +1108,46 @@ pub(crate) fn apply_entity_mutation_3d(world: &mut EngineWorld, mutation: Entity
                 l.intensity = intensity.max(0.0);
             }
         }
+        EntityMutation::SetLight3DColor(id, color) => {
+            if let Some(&ent) = world.id_to_entity.get(&id)
+                && let Ok(mut l) = world.ecs.get::<&mut Light3D>(ent)
+            {
+                l.color = [
+                    color[0].clamp(0.0, 4.0),
+                    color[1].clamp(0.0, 4.0),
+                    color[2].clamp(0.0, 4.0),
+                ];
+            }
+        }
+        EntityMutation::SetEnv3DDof {
+            enabled,
+            focus_distance,
+            focus_range,
+            bokeh_radius,
+        } => {
+            world.env3d.dof_enabled = enabled;
+            world.env3d.dof_focus_distance = focus_distance.max(0.1);
+            world.env3d.dof_focus_range = focus_range.max(0.25);
+            world.env3d.dof_bokeh_radius = bokeh_radius.clamp(0.0, 24.0);
+        }
+        EntityMutation::SetEnv3DVolumetric {
+            intensity,
+            anisotropy,
+        } => {
+            world.env3d.volumetric_intensity = intensity.clamp(0.0, 5.0);
+            world.env3d.volumetric_anisotropy = anisotropy.clamp(-0.85, 0.92);
+        }
+        EntityMutation::SetEnv3DColorGrade {
+            temperature,
+            tint,
+            saturation,
+            contrast,
+        } => {
+            world.env3d.grade_temperature = temperature.clamp(-1.0, 1.0);
+            world.env3d.grade_tint = tint.clamp(-1.0, 1.0);
+            world.env3d.grade_saturation = saturation.clamp(0.0, 3.0);
+            world.env3d.grade_contrast = contrast.clamp(0.2, 3.0);
+        }
         _ => {}
     }
 }
@@ -1067,7 +1171,8 @@ pub(crate) fn rhai_api_3d_reference() -> Value {
             "play_anim_3d(clip, looping, speed) / crossfade_anim_3d(clip, duration) / stop_anim_3d() / set_anim_speed_3d(speed) / is_anim_playing_3d() -> bool / get_anim_clip_3d() -> string (+ _on(id, ...) variants)",
             "play_anim_3d_layer(clip, weight, looping, speed[, mask_arr]) / set_anim_3d_layer_weight(weight) / stop_anim_3d_layer() (+ _on variants)",
             "set_bone_rotation_3d(bone, rx, ry, rz) / set_node_rotation_3d(node, rx, ry, rz) / set_bone_translation_3d(bone, tx, ty, tz) / set_bone_override_3d(bone, rx, ry, rz, additive, weight) / clear_bone_override_3d(bone) / clear_bone_overrides_3d() (+ _on variants)",
-            "set_material_color_3d(r, g, b, a) / set_material_pbr_3d(metallic, roughness) / set_material_surface_3d(clearcoat, clearcoat_roughness, subsurface, sheen) / set_light_intensity_3d(intensity) (+ _on variants)",
+            "set_material_color_3d(r, g, b, a) / set_material_pbr_3d(metallic, roughness) / set_material_surface_3d(clearcoat, clearcoat_roughness, subsurface, sheen) / set_light_intensity_3d(intensity) / set_light_color_3d(r, g, b) (+ _on variants)",
+            "set_dof_3d(enabled, focus_distance, focus_range, bokeh_radius) / set_volumetric_3d(intensity, anisotropy) / set_color_grade_3d(temperature, tint, saturation, contrast)",
             "play_sfx_spatial_3d(path, volume, pitch, x, y, z, max_dist) / set_listener_3d(px, py, pz, fx, fy, fz, ux, uy, uz)"
         ]
     })
@@ -1092,6 +1197,9 @@ fn on_start() {
     set_material_pbr_3d(0.85, 0.2);
     set_material_surface_3d(0.6, 0.12, 0.25, 0.3);
     set_material_color_3d(0.9, 0.3, 0.2, 1.0);
+    set_dof_3d(true, 6.5, 3.0, 8.0);
+    set_volumetric_3d(0.45, 0.7);
+    set_color_grade_3d(0.15, -0.05, 1.2, 1.1);
     set_listener_3d(0.0, 1.0, 5.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0);
     play_sfx_spatial_3d("assets/audio/hit.wav", 0.8, 1.0, 2.0, 1.0, 0.0, 20.0);
 }
@@ -1148,6 +1256,11 @@ fn on_update(dt) {
         assert!((mat.subsurface - 0.25).abs() < 0.01);
         assert!((mat.sheen - 0.3).abs() < 0.01);
         assert!((mat.base_color[0] - 0.9).abs() < 0.01);
+        assert!(world.env3d.dof_enabled);
+        assert!((world.env3d.dof_focus_distance - 6.5).abs() < 0.01);
+        assert!((world.env3d.volumetric_intensity - 0.45).abs() < 0.01);
+        assert!((world.env3d.grade_temperature - 0.15).abs() < 0.01);
+        assert!((world.env3d.grade_contrast - 1.1).abs() < 0.01);
         assert!(
             world
                 .pending_audio

@@ -4,9 +4,9 @@ use crate::{EditorApp, MUTED, ParamKind, editor_panel, heading};
 use flopr_core::{
     AnimClip, AnimEvent, AnimKeyframe, AnimTrack, AnimTrackTarget, AnimationPlayer, BlendMode2D,
     Camera, CameraMode, Collider2D, ColliderShape2D, EasingKind, EntityData, KeyframeValue,
-    LogLevel, Mesh3D, ParticleEmitter2D, PointLight2D, RigidBody2D, Script, ScriptValue,
-    Sprite2D, SpriteAnimClip, SpriteAnimation, TileMap2D, UiAnchor, UiElement, UiKind, UiTextAlign,
-    Velocity,
+    LogLevel, Mesh3D, ParticleEmitter2D, PointLight2D, RigidBody2D, Script, ScriptValue, Shape2D,
+    ShapeKind2D, Sprite2D, SpriteAnimClip, SpriteAnimation, TileMap2D, UiAnchor, UiElement, UiKind,
+    UiTextAlign, Velocity,
 };
 use std::collections::BTreeMap;
 
@@ -1387,7 +1387,7 @@ impl EditorApp {
                                                 });
                                             changed |= edit_vec2(ui, "Offset", &mut u.offset, 1.0);
                                             changed |= edit_vec2(ui, "Size", &mut u.size, 1.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 changed |= ui
                                                     .checkbox(&mut u.visible, "Visible")
                                                     .changed();
@@ -1397,6 +1397,11 @@ impl EditorApp {
                                                             .prefix(tr("Layer: ")),
                                                     )
                                                     .changed();
+                                                changed |= ui.add(
+                                                    egui::DragValue::new(&mut u.transition_ms)
+                                                        .prefix(tr("Fade "))
+                                                        .suffix(" ms"),
+                                                ).changed();
                                                 changed |= ui
                                                     .checkbox(&mut u.show_focus_ring, "Focus Ring")
                                                     .changed();
@@ -2361,6 +2366,99 @@ impl EditorApp {
                                     });
                             }
 
+                            if data.shape2d.is_some() {
+                                egui::CollapsingHeader::new(heading("Shape2D", 14.0))
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        if let Some(ref mut sh) = data.shape2d {
+                                            let kind_lbl = match sh.kind {
+                                                ShapeKind2D::Rect { .. } => "Rect",
+                                                ShapeKind2D::Circle { .. } => "Circle",
+                                                ShapeKind2D::Ring { .. } => "Ring",
+                                                ShapeKind2D::Polygon { .. } => "Polygon",
+                                                ShapeKind2D::Star { .. } => "Star",
+                                                ShapeKind2D::Polyline { .. } => "Polyline",
+                                            };
+                                            egui::ComboBox::from_label("Shape")
+                                                .selected_text(kind_lbl)
+                                                .show_ui(ui, |ui| {
+                                                    if ui.selectable_label(matches!(sh.kind, ShapeKind2D::Rect { .. }), "Rect").clicked() {
+                                                        sh.kind = ShapeKind2D::Rect { size: [160.0, 160.0], corner_radius: 16.0 };
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
+                                                    if ui.selectable_label(matches!(sh.kind, ShapeKind2D::Circle { .. }), "Circle").clicked() {
+                                                        sh.kind = ShapeKind2D::Circle { radius: 80.0, segments: 48 };
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
+                                                    if ui.selectable_label(matches!(sh.kind, ShapeKind2D::Ring { .. }), "Ring").clicked() {
+                                                        sh.kind = ShapeKind2D::Ring { outer_radius: 90.0, inner_radius: 60.0, segments: 48 };
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
+                                                    if ui.selectable_label(matches!(sh.kind, ShapeKind2D::Polygon { .. }), "Polygon").clicked() {
+                                                        sh.kind = ShapeKind2D::Polygon { radius: 80.0, sides: 6 };
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
+                                                    if ui.selectable_label(matches!(sh.kind, ShapeKind2D::Star { .. }), "Star").clicked() {
+                                                        sh.kind = ShapeKind2D::Star { outer_radius: 88.0, inner_radius: 40.0, points: 5 };
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
+                                                });
+                                            match &mut sh.kind {
+                                                ShapeKind2D::Rect { size, corner_radius } => {
+                                                    changed |= edit_vec2(ui, "Size", size, 1.0);
+                                                    changed |= ui.add(egui::DragValue::new(corner_radius).range(0.0..=200.0).speed(0.5).prefix("Radius: ")).changed();
+                                                }
+                                                ShapeKind2D::Circle { radius, segments } => {
+                                                    changed |= ui.add(egui::DragValue::new(radius).range(1.0..=1000.0).speed(1.0).prefix("Radius: ")).changed();
+                                                    changed |= ui.add(egui::DragValue::new(segments).range(8..=128).prefix("Segments: ")).changed();
+                                                }
+                                                ShapeKind2D::Ring { outer_radius, inner_radius, segments } => {
+                                                    changed |= ui.add(egui::DragValue::new(outer_radius).range(2.0..=1000.0).speed(1.0).prefix("Outer: ")).changed();
+                                                    changed |= ui.add(egui::DragValue::new(inner_radius).range(0.0..=999.0).speed(1.0).prefix("Inner: ")).changed();
+                                                    changed |= ui.add(egui::DragValue::new(segments).range(8..=128).prefix("Segments: ")).changed();
+                                                }
+                                                ShapeKind2D::Polygon { radius, sides } => {
+                                                    changed |= ui.add(egui::DragValue::new(radius).range(1.0..=1000.0).speed(1.0).prefix("Radius: ")).changed();
+                                                    changed |= ui.add(egui::DragValue::new(sides).range(3..=64).prefix("Sides: ")).changed();
+                                                }
+                                                ShapeKind2D::Star { outer_radius, inner_radius, points } => {
+                                                    changed |= ui.add(egui::DragValue::new(outer_radius).range(2.0..=1000.0).speed(1.0).prefix("Outer: ")).changed();
+                                                    changed |= ui.add(egui::DragValue::new(inner_radius).range(1.0..=999.0).speed(1.0).prefix("Inner: ")).changed();
+                                                    changed |= ui.add(egui::DragValue::new(points).range(3..=32).prefix("Points: ")).changed();
+                                                }
+                                                ShapeKind2D::Polyline { points, closed } => {
+                                                    ui.label(format!("Points: {}", points.len()));
+                                                    changed |= ui.checkbox(closed, "Closed").changed();
+                                                }
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.label("Fill:");
+                                                changed |= edit_srgb_rgba(ui, &mut sh.fill_color);
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Stroke:");
+                                                changed |= edit_srgb_rgba(ui, &mut sh.stroke_color);
+                                            });
+                                            changed |= ui.add(egui::DragValue::new(&mut sh.stroke_width).range(0.0..=64.0).speed(0.25).prefix("Stroke W: ")).changed();
+                                            changed |= ui.add(egui::Slider::new(&mut sh.trim_start, 0.0..=1.0).text("Trim Start")).changed();
+                                            changed |= ui.add(egui::Slider::new(&mut sh.trim_end, 0.0..=1.0).text("Trim End")).changed();
+                                            changed |= ui.add(egui::DragValue::new(&mut sh.trim_offset).speed(0.01).prefix("Trim Offset: ")).changed();
+                                            changed |= ui.add(egui::DragValue::new(&mut sh.layer).prefix(tr("Layer: "))).changed();
+                                            changed |= ui.checkbox(&mut sh.visible, tr("Visible")).changed();
+                                        }
+                                        if ui.add(egui::Button::new(tr("Remove")).frame_when_inactive(false)).clicked() {
+                                            data.shape2d = None;
+                                            undo_needed = true;
+                                            changed = true;
+                                        }
+                                    });
+                            }
+
                             if data.mesh.is_some() {
                                 egui::CollapsingHeader::new(heading("Mesh3D", 14.0))
                                     .default_open(true)
@@ -2842,6 +2940,7 @@ impl EditorApp {
                             ui.menu_button((Icon::Plus.atom(), "Add Component"), |ui| {
                                 let mut all_opts = vec![
                                     ("Sprite2D", data.sprite.is_none()),
+                                    ("Shape2D", data.shape2d.is_none()),
                                     ("SpriteAnimation", data.animation.is_none()),
                                     ("AnimationPlayer", data.anim_player.is_none()),
                                     ("TileMap2D", data.tilemap.is_none()),
@@ -2873,6 +2972,7 @@ impl EditorApp {
                                     }
                                     match label {
                                         "Sprite2D" => data.sprite = Some(Sprite2D::default()),
+                                        "Shape2D" => data.shape2d = Some(Shape2D::default()),
                                         "SpriteAnimation" => {
                                             data.animation = Some(SpriteAnimation::default())
                                         }

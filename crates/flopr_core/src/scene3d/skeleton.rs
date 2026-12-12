@@ -125,6 +125,8 @@ pub struct Animator3D {
     #[serde(skip)]
     pub blend_from_time: f32,
     #[serde(skip)]
+    pub interrupted_blends: Vec<(String, f32, f32)>,
+    #[serde(skip)]
     pub blend_elapsed: f32,
     #[serde(skip)]
     pub blend_duration: f32,
@@ -154,6 +156,7 @@ impl Default for Animator3D {
             time: 0.0,
             blend_from_clip: None,
             blend_from_time: 0.0,
+            interrupted_blends: Vec::new(),
             blend_elapsed: 0.0,
             blend_duration: 0.0,
             overlay_clip: None,
@@ -174,6 +177,7 @@ impl Animator3D {
             self.time = 0.0;
         }
         self.blend_from_clip = None;
+        self.interrupted_blends.clear();
         self.blend_elapsed = 0.0;
         self.blend_duration = 0.0;
         self.playing = true;
@@ -188,6 +192,13 @@ impl Animator3D {
             self.play(clip);
             return;
         }
+        if let Some(previous) = self.blend_from_clip.take() {
+            let weight = self.blend_weight();
+            if self.interrupted_blends.len() >= 16 {
+                self.interrupted_blends.remove(0);
+            }
+            self.interrupted_blends.push((previous, self.blend_from_time, weight));
+        }
         self.blend_from_clip = Some(self.current_clip.clone());
         self.blend_from_time = self.time;
         self.blend_elapsed = 0.0;
@@ -197,10 +208,16 @@ impl Animator3D {
         self.playing = true;
     }
 
+    fn blend_weight(&self) -> f32 {
+        let t = (self.blend_elapsed / self.blend_duration.max(1e-4)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
     pub fn stop(&mut self) {
         self.playing = false;
         self.time = 0.0;
         self.blend_from_clip = None;
+        self.interrupted_blends.clear();
         self.blend_elapsed = 0.0;
         self.blend_duration = 0.0;
     }
@@ -270,8 +287,12 @@ impl Animator3D {
         }
         self.time += dt * self.speed;
         if self.blend_from_clip.is_some() {
+            if self.interrupted_blends.is_empty() {
+                self.blend_from_time += dt * self.speed;
+            }
             self.blend_elapsed += dt;
-            if self.blend_elapsed >= self.blend_duration {
+            if self.blend_elapsed + 1e-6 >= self.blend_duration {
+                self.interrupted_blends.clear();
                 self.blend_from_clip = None;
                 self.blend_elapsed = 0.0;
                 self.blend_duration = 0.0;
@@ -554,20 +575,39 @@ fn evaluate_poses_in_place<'a>(
     );
 
     if let Some(prev) = prev_clip
-        && let Some(mut prev_pose) = if ov_clip.is_some() {
+        && let Some(mut prev_pose) = if ov_clip.is_some() || !anim.interrupted_blends.is_empty() {
             rest_snapshot.clone()
         } else {
             rest_snapshot.take()
         }
     {
-        apply_clip_channels(
-            &mut prev_pose,
-            Some(prev),
-            channels_fn,
-            anim.blend_from_time + anim.blend_elapsed,
-            anim.looping,
-        );
-        let alpha = (anim.blend_elapsed / anim.blend_duration).clamp(0.0, 1.0);
+        if let Some(rest) = &rest_snapshot
+            && let Some((first, time, _)) = anim.interrupted_blends.first()
+        {
+            apply_clip_channels(&mut prev_pose, find_primary(first), channels_fn, *time, anim.looping);
+            let mut source = rest.clone();
+            for (i, (_, _, weight)) in anim.interrupted_blends.iter().enumerate() {
+                let (clip, time) = anim.interrupted_blends.get(i + 1)
+                    .map(|(name, time, _)| (find_primary(name), *time))
+                    .unwrap_or((Some(prev), anim.blend_from_time));
+                source.clone_from(rest);
+                apply_clip_channels(&mut source, clip, channels_fn, time, anim.looping);
+                for (dst, &(t, r, s)) in prev_pose.iter_mut().zip(&source) {
+                    dst.0 = dst.0.lerp(t, *weight);
+                    dst.1 = slerp_shortest(dst.1, r, *weight);
+                    dst.2 = dst.2.lerp(s, *weight);
+                }
+            }
+        } else {
+            apply_clip_channels(
+                &mut prev_pose,
+                Some(prev),
+                channels_fn,
+                anim.blend_from_time,
+                anim.looping,
+            );
+        }
+        let alpha = anim.blend_weight();
         for (dst, &(t0, r0, s0)) in pose.iter_mut().zip(prev_pose.iter()) {
             dst.0 = t0.lerp(dst.0, alpha);
             dst.1 = slerp_shortest(r0, dst.1, alpha);
@@ -877,7 +917,24 @@ mod tests {
 
         anim.crossfade("idle", 1.0);
         anim.step(0.75);
-        let blended = evaluate_node_matrices(&nodes, &[clip_a, clip_b], Some(&anim));
+        let clips = [clip_a, clip_b];
+        let blended = evaluate_node_matrices(&nodes, &clips, Some(&anim));
+        for fps in [30, 60] {
+            let mut state = Animator3D { current_clip: "move".into(), time: 0.3, speed: 0.5, ..Default::default() };
+            for next in ["idle", "move", "idle"] {
+                let before = evaluate_node_matrices(&nodes, &clips, Some(&state));
+                state.crossfade(next, 0.4);
+                let after = evaluate_node_matrices(&nodes, &clips, Some(&state));
+                assert!(before.iter().zip(after).all(|(a,b)| a.abs_diff_eq(b, 1e-5)));
+                for _ in 0..fps / 10 {
+                    state.crossfade(next, 0.4);
+                    state.step(1.0 / fps as f32);
+                }
+            }
+            assert_eq!(state.interrupted_blends.len(), 2);
+            state.step(0.31);
+            assert!(state.interrupted_blends.is_empty());
+        }
         let blended_pos = blended[0].w_axis.truncate();
         assert!(blended_pos.x > 2.01 && blended_pos.x < 2.9);
     }

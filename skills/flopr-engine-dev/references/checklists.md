@@ -48,4 +48,4 @@
 3. Run:
    - `cargo test --workspace`
    - `.\scripts\build_release.ps1`
-   - Copy `skills\flopr-engine` and `skills\flopr-engine-dev` to `C:\Users\flopercin\.codex\skills\` and `C:\Users\flopercin\.gemini\config\skills\`, confirming identical SHA-256 hashes.
+   - Copy `skills\flopr-engine` and `skills\flopr-engine-dev` to `%USERPROFILE%\.codex\skills\` and `%USERPROFILE%\.gemini\config\skills\`, confirming identical SHA-256 hashes.

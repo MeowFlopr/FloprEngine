@@ -1,0 +1,17 @@
+[package]
+name = "flopr_video"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+flopr_core = { path = "../flopr_core" }
+flopr_render = { path = "../flopr_render" }
+flopr_timeline = { path = "../flopr_timeline" }
+flopr_sfx = { path = "../flopr_sfx" }
+flopr_music = { path = "../flopr_music" }
+image = { version = "0.25", default-features = false, features = ["png", "gif"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

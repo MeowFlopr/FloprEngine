@@ -856,3 +856,209 @@ fn terrain3d_and_procedural_pbr_pattern_render_non_empty() {
     let sky_px = img.get_pixel(80, 12).0;
     assert_ne!(ground_px, sky_px, "expected terrain silhouette distinct from sky");
 }
+
+#[test]
+fn spot_light_local_shadow_occludes_floor_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let mut world = EngineWorld::new();
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sky_horizon_color = [0.02, 0.02, 0.03];
+    world.env3d.sun_intensity = 0.0;
+    world.env3d.ambient_intensity = 0.0;
+    world.env3d.ibl_intensity = 0.0;
+    world.env3d.shadows_enabled = true;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 5.5, 6.5];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 50.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut floor = EntityData::new_empty(0, "Floor");
+    floor.transform.scale = [12.0, 1.0, 12.0];
+    floor.mesh = Some(Mesh3D {
+        kind: MeshKind::Plane,
+        ..Default::default()
+    });
+    floor.material3d = Some(Material3D {
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        roughness: 0.9,
+        ..Default::default()
+    });
+    world.spawn_from_data(floor);
+
+    let mut cube = EntityData::new_empty(0, "Occluder");
+    cube.transform.position = [-0.6, 1.35, 0.0];
+    cube.transform.scale = [1.1, 1.1, 1.1];
+    cube.mesh = Some(Mesh3D {
+        kind: MeshKind::Cube,
+        ..Default::default()
+    });
+    cube.material3d = Some(Material3D::default());
+    world.spawn_from_data(cube);
+
+    let mut spot = EntityData::new_empty(0, "Spot");
+    spot.transform.position = [-0.6, 5.2, 0.0];
+    spot.transform.rotation_deg = [-90.0, 0.0, 0.0];
+    spot.light3d = Some(flopr_core::Light3D {
+        kind: flopr_core::LightKind3D::Spot {
+            range: 20.0,
+            inner_cone_deg: 28.0,
+            outer_cone_deg: 50.0,
+        },
+        color: [1.0, 1.0, 1.0],
+        intensity: 8.0,
+        cast_shadows: true,
+        enabled: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(spot);
+
+    let png_shadowed = renderer
+        .render_to_png(&device, &queue, &world, 160, 120, RenderOptions::default())
+        .unwrap();
+    let img_s = image::load_from_memory(&png_shadowed).unwrap().to_rgba8();
+
+    let mut luma_lit_max = 0u16;
+    let mut luma_shadow_min = 255u16;
+    for x in 25..135 {
+        let p = img_s.get_pixel(x, 82).0;
+        let l = (p[0] as u16 + p[1] as u16 + p[2] as u16) / 3;
+        luma_lit_max = luma_lit_max.max(l);
+        luma_shadow_min = luma_shadow_min.min(l);
+    }
+    assert!(
+        luma_lit_max > 80 && luma_lit_max > luma_shadow_min + 45,
+        "expected spot shadow contrast on floor, got lit_max={luma_lit_max}, shadow_min={luma_shadow_min}"
+    );
+}
+
+#[test]
+fn area_light_illuminates_surface_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let mut world = EngineWorld::new();
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sky_horizon_color = [0.0, 0.0, 0.0];
+    world.env3d.sun_intensity = 0.0;
+    world.env3d.ambient_intensity = 0.0;
+    world.env3d.ibl_intensity = 0.0;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 3.0, 5.0];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 50.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut floor = EntityData::new_empty(0, "Floor");
+    floor.transform.scale = [10.0, 1.0, 10.0];
+    floor.mesh = Some(Mesh3D {
+        kind: MeshKind::Plane,
+        ..Default::default()
+    });
+    floor.material3d = Some(Material3D {
+        base_color: [0.9, 0.9, 0.9, 1.0],
+        roughness: 0.35,
+        ..Default::default()
+    });
+    world.spawn_from_data(floor);
+
+    let mut area = EntityData::new_empty(0, "Softbox");
+    area.transform.position = [0.0, 2.5, 0.0];
+    area.transform.rotation_deg = [-90.0, 0.0, 0.0];
+    area.light3d = Some(flopr_core::Light3D {
+        kind: flopr_core::LightKind3D::Area {
+            width: 3.0,
+            height: 2.0,
+            range: 16.0,
+            double_sided: true,
+        },
+        color: [0.4, 0.9, 1.0],
+        intensity: 6.0,
+        ..Default::default()
+    });
+    world.spawn_from_data(area);
+
+    let png = renderer
+        .render_to_png(&device, &queue, &world, 128, 96, RenderOptions::default())
+        .unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let px = img.get_pixel(64, 60).0;
+    assert!(
+        px[2] > 70 && px[2] > px[0] + 15,
+        "expected area light cyan illumination on floor, got {px:?}"
+    );
+}
+
+#[test]
+fn cinematic_dof_volumetric_height_fog_and_color_grading_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let mut world = EngineWorld::new();
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d = flopr_core::Environment3D::from_preset("golden_hour").unwrap();
+    world.env3d.dof_enabled = true;
+    world.env3d.dof_focus_distance = 5.0;
+    world.env3d.dof_focus_range = 2.0;
+    world.env3d.dof_bokeh_radius = 6.0;
+    world.env3d.volumetric_intensity = 0.45;
+    world.env3d.fog_enabled = true;
+    world.env3d.fog_height_falloff = 0.25;
+    world.env3d.grade_saturation = 0.0;
+    world.env3d.film_grain = 0.0;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 2.0, 5.0];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 50.0,
+            target: [0.0, 0.5, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut cube = EntityData::new_empty(0, "RedCube");
+    cube.transform.position = [0.0, 0.5, 0.0];
+    cube.transform.scale = [2.0, 2.0, 2.0];
+    cube.mesh = Some(Mesh3D {
+        kind: MeshKind::Cube,
+        ..Default::default()
+    });
+    cube.material3d = Some(Material3D {
+        base_color: [0.95, 0.12, 0.12, 1.0],
+        ..Default::default()
+    });
+    world.spawn_from_data(cube);
+
+    let png = renderer
+        .render_to_png(&device, &queue, &world, 128, 96, RenderOptions::default())
+        .unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let center = img.get_pixel(64, 48).0;
+    assert!(
+        center[0].abs_diff(center[1]) <= 3 && center[1].abs_diff(center[2]) <= 3,
+        "expected desaturated grayscale output from grade_saturation=0.0, got {center:?}"
+    );
+}

@@ -113,6 +113,8 @@ pub struct EditorSettings {
     pub recent_projects: Vec<RecentProject>,
     #[serde(default = "default_projects_dir_str")]
     pub projects_dir: String,
+    #[serde(default = "default_exports_dir_str")]
+    pub exports_dir: String,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
     #[serde(default)]
@@ -149,6 +151,7 @@ impl Default for EditorSettings {
         Self {
             recent_projects: Vec::new(),
             projects_dir: default_projects_dir_str(),
+            exports_dir: default_exports_dir_str(),
             ui_scale: 1.0,
             auto_save_on_play: false,
             default_show_grid: true,
@@ -202,6 +205,23 @@ fn default_projects_dir_str() -> String {
     default_projects_dir().display().to_string()
 }
 
+pub fn default_exports_dir() -> PathBuf {
+    if let Ok(val) = std::env::var("FLOPR_EXPORT_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        return PathBuf::from(home).join("Documents").join("FloprExports");
+    }
+    PathBuf::from("exports")
+}
+
+fn default_exports_dir_str() -> String {
+    default_exports_dir().display().to_string()
+}
+
 impl EditorSettings {
     pub fn settings_path() -> PathBuf {
         if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -250,6 +270,9 @@ impl EditorSettings {
                 parsed.default_snap_size = parsed.default_snap_size.clamp(1.0, 256.0);
                 if parsed.projects_dir.trim().is_empty() {
                     parsed.projects_dir = default_projects_dir_str();
+                }
+                if parsed.exports_dir.trim().is_empty() {
+                    parsed.exports_dir = default_exports_dir_str();
                 }
                 return parsed;
             }
@@ -420,6 +443,40 @@ pub fn pick_files_dialog(title: &str, filter: &str, initial_dir: Option<&str>) -
         }
     }
     dlg.pick_files().unwrap_or_default()
+}
+
+pub fn save_file_dialog(
+    default_dir: &Path,
+    default_name: &str,
+    filter_name: &str,
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    if !default_dir.as_os_str().is_empty() && !default_dir.exists() {
+        let _ = fs::create_dir_all(default_dir);
+    }
+    let mut dlg = rfd::FileDialog::new().set_file_name(default_name);
+    if default_dir.is_dir() {
+        dlg = dlg.set_directory(default_dir);
+    }
+    if !filter_name.is_empty() && !extensions.is_empty() {
+        dlg = dlg.add_filter(filter_name, extensions);
+    }
+    dlg.save_file()
+}
+
+pub fn pick_file_dialog(
+    default_dir: &Path,
+    filter_name: &str,
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new();
+    if default_dir.is_dir() {
+        dlg = dlg.set_directory(default_dir);
+    }
+    if !filter_name.is_empty() && !extensions.is_empty() {
+        dlg = dlg.add_filter(filter_name, extensions);
+    }
+    dlg.pick_file()
 }
 
 pub fn open_in_file_manager(path: &Path) {

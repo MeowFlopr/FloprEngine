@@ -38,10 +38,84 @@
 ## MCP Verification Loop
 
 1. Run `validate_project`, `inspect_scene_layout`, `inspect_ui_layout`, and `audit_slop` (`passed: true`, zero `panel_overlaps`, zero broken scene transitions, zero `.rhai` monoliths `> 750L`, zero asset/script errors).
-2. For games with `pacing_spec.ron`, run `simulate_pacing` (including `multi_scene_chain` across scenes) to verify `speedrun`/`median`/`cautious` duration vs target, BFS reachability of all scenes/victory flags, and actual `world_span`.
+2. Use `simulate_pacing` to estimate duration from the plan and check route reachability. All `victory_flags` must be obtainable together on a single route. `multi_scene_chain` tests scenes independently.
 3. Call `save_scene` to persist edits before playtesting so `stop_play` restores the clean scene.
 4. Run **`verify_playtest`** with ordered `phases` (`steps`, `click_ui`, `set_globals`) and declarative `assertions` (`grounded`/`grounded_3d`, `position`, `peak_position`, `moved_by`, `velocity`, `trigger_entered`, `global_equals`/`global_at_least`, `quest_status`, `quest_step_completed`, `dialogue_active`, `interactable_active`, `ui_visible`, `ui_text`, `ui_clicked`, `ui_layout_clean`, `no_error_logs`). `verify_playtest` automatically runs `start_play -> phases -> stop_play` and captures failure/final screenshots when requested.
 5. For manual visual passes, use `set_play_state(playing: true)` + `run_input_sequence` + `screenshot` (including `show_colliders: true` and `show_grid: true` for hitbox/layout checks, and clean captures of title, gameplay, HUD, and modal/dialogue states) + `get_logs`, then `set_play_state(playing: false)`.
+
+For real transitions run consecutive phases in a single `verify_playtest`. Start in the saved entry scene, perform the action, let the transition finish and check the destination plus a consequence. For example, adapt the names and frames to the project.
+
+```json
+{
+  "scene_path": "scenes/main.ron",
+  "phases": [
+    {"frames": 2, "assertions": [{"type":"scene_is","path":"scenes/main.ron"}]},
+    {"click_ui":"BoardTrain", "frames":45, "assertions":[
+      {"type":"scene_is","path":"scenes/station.ron"},
+      {"type":"global_equals","key":"has_ticket","value":true}
+    ]}
+  ]
+}
+```
+
+Check `passed` and every phase. Empty runs report `status: "not_run"`. Do not inject the state being tested via `set_globals`. On older servers without `scene_is`, check a unique destination entity and confirm the active save path after stopping.
+
+### Story outcomes and motion
+
+When `set_story_bible` supports act outcomes, define the expected consequences once. For example, an act about a tape recorder might include this `outcomes` array.
+
+```json
+[
+  {"id":"walk","checks":[{"type":"global_equals","key":"kept","value":true},{"type":"dialogue_active","source":"Desk","node_id":"walk"}]},
+  {"id":"ride","checks":[{"type":"global_equals","key":"kept","value":false},{"type":"quest_status","quest_id":"rail","expected":"active"}]}
+]
+```
+
+In `verify_playtest`, enter the conversation through normal input and check the result after choosing. Adapt the controls and widget names to the scene.
+
+```json
+{
+  "phases":[
+    {"steps":[{"keys_down":["e"],"frames":2},{"keys_up":["e"],"frames":10}],
+     "assertions":[{"type":"motion","property":"opacity","entity":"DialogueSpeaker","end":1}]},
+    {"steps":[{"keys_down":["1"],"frames":1},{"keys_up":["1"],"frames":1}],"expect_outcome":"walk"}
+  ]
+}
+```
+
+Repeat from the same starting scene with key 2 and `ride`. The chosen outcome must match all its checks and no sibling outcome can also match. Runs with `expect_outcome` reject `set_globals`. Test later consequences in subsequent phases.
+
+Check `get_engine_api.playtest_verifier.assertion_types` for `motion`. Measure the phase containing the change. For a default title menu run this once, then again at `dt` 0.016666667 with 12 frames per phase.
+
+```json
+{
+  "dt":0.033333333,
+  "phases":[
+    {"frames":6,"assertions":[{"type":"motion","entity":"TitleMenuTitle","property":"opacity","end":1,"max_step":0.26}]},
+    {"click_ui":"PlayButton","frames":6,"assertions":[{"type":"ui_clicked","entity":"PlayButton"},{"type":"motion","entity":"PlayButton","property":"press","end":0}]}
+  ]
+}
+```
+
+Use a button that stays on screen for the press test. For a button that changes scenes, check `{"type":"motion","property":"scene_fade","end":0}` together with `scene_is` after enough frames for the full fade. Inspect `phase_results[].motion` for intermediate values and the largest step. Check intentional cuts and reduced motion by verifying the immediate destination or UI state. On older servers inspect multiple frames manually.
+
+### Camera, clips and scene loads
+
+Set `motion_budget.require_camera_motion` for moving cameras. Set `require_ui_transitions`, `require_character_animations` and `require_scene_transitions` according to the game. Leave a category off when it genuinely has no role, such as a fixed camera or no scene changes. `verify_playtest` reports `motion_budget.verified`, `unverified`, `exceptions` and `issues`. Use `enforce_motion_budget: true` on a complete route that exercises every required category. Short probes can report incomplete coverage. Missing evidence is never a smooth pass. Explicit assertions still run when a category is off.
+
+For a 0.4 second camera move of four metres and a simultaneous change of pose, adapt this phase and its jump limits to the game. Repeat at 60 fps with 24 frames, scaling the step limit to match the tighter interval.
+
+```json
+{"dt":0.033333333,"frames":12,"assertions":[
+  {"type":"motion","property":"camera","start":0,"middle":2,"end":4,"max_step":0.51},
+  {"type":"motion","property":"camera_lens","start":60,"middle":50,"end":40},
+  {"type":"motion","property":"pose","entity":"Porter","end_clip":"walk","max_step":0.3}
+]}
+```
+
+`camera` and `camera_target` measure distance from the initial position or look point. `camera_lens` measures FOV in degrees or 2D zoom. `pose` measures the largest displacement of a visible node's translation or basis vectors in model space. Check the actual mesh, including skinned joints. `end_clip` requires a change. Use `crossfade_anim_3d("walk", 0.18)` when the action changes. Look at the rendered frames for contact and articulation.
+
+Use `transition_to_scene(path)` for a 0.4 second fade, including retries. Earlier builds support `transition_to_scene(path, 0.4)`. Put a `scene_fade` assertion around the entire out/load/in and check `scene_is`. An intentional hard cut uses a phase field such as `"intentional_cut":"Match the clock face across years"`. For accessible skips call `skip_scene_transition()` on real player input during the fade. Use `cutscene_skip()` for skippable camera sequences. Check the destination and `motion_events` including the number of scene changes and skips. Exercise both normal and skip routes, including repeated presses. A skip or cut does not provide fade evidence.
 
 ## Export
 

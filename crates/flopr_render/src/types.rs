@@ -91,6 +91,7 @@ pub struct RenderOptions {
     pub show_ui: bool,
     pub selected_entity_id: Option<u64>,
     pub selected_entity_ids: Vec<u64>,
+    pub exclude_mesh_id: Option<u64>,
     pub camera_override: Option<EditorCameraOverride>,
 }
 

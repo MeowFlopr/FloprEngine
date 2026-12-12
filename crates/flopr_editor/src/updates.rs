@@ -350,8 +350,8 @@ mod tests {
 
     #[test]
     fn checks_stable_versions_and_only_selects_verified_setup_assets() {
-        let current = Version::parse("0.5.0").unwrap();
-        for tag in ["v0.4.9", "v0.5.0", "v0.6.0-rc.1"] {
+        let current = Version::parse("0.6.0").unwrap();
+        for tag in ["v0.4.9", "v0.5.0", "v0.6.0", "v0.6.1-rc.1"] {
             let release = Release {
                 tag_name: tag.into(),
                 draft: false,

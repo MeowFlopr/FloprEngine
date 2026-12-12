@@ -10,6 +10,7 @@ use std::fs;
 
 #[derive(Clone, Debug)]
 struct UiTheme {
+    transition_ms: u16,
     ui_archetype: String,
     bg_color: [f32; 4],
     surface_color: [f32; 4],
@@ -137,6 +138,7 @@ impl UiTheme {
             .to_ascii_lowercase();
 
         let mut out = Self {
+            transition_ms: 0,
             ui_archetype: archetype,
             bg_color: bg,
             surface_color: surface,
@@ -404,6 +406,7 @@ fn normalize_ui_node_payload(
             }
             ui.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        ui.entry(String::from("transition_ms")).or_insert(Value::from(theme.transition_ms));
         let is_heading = obj
             .get("heading")
             .and_then(|v| v.as_bool())
@@ -955,15 +958,41 @@ fn build_quest_hud_preset(args: &Value, theme: &UiTheme) -> Vec<Value> {
     vec![panel]
 }
 
-fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value> {
+fn menu_title(world: &EngineWorld, is_pause: bool, args: &Value) -> String {
+    if let Some(title) = args.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        return title.to_owned();
+    }
+    if is_pause {
+        return "PAUSED".into();
+    }
+    world.read_project_string("story_bible.ron").ok()
+        .and_then(|raw| ron::from_str::<crate::design_pipeline::StoryBibleSpec>(&raw).ok())
+        .map(|spec| spec.title)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| world.project_config.as_ref().map(|cfg| cfg.name.clone()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "UNTITLED".into())
+}
+
+fn build_menu_preset(world: &EngineWorld, is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value> {
+    let fit_label = |text: &str, width: f32, size: f32, heading: bool| {
+        let font = if heading {
+            theme.heading_font.as_ref().or(theme.font.as_ref())
+        } else {
+            theme.font.as_ref()
+        };
+        if font.is_some() {
+            return size;
+        }
+        // The built-in bitmap font advances by one font size per glyph.
+        let columns = text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+        size.min(((width - 4.0) / columns.max(1) as f32).floor().max(8.0))
+    };
     let root_name = args
         .get("root_name")
         .and_then(|v| v.as_str())
         .unwrap_or(if is_pause { "PauseModal" } else { "TitleMenu" });
-    let title = args
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or(if is_pause { "PAUSED" } else { "UNTITLED" });
+    let title = menu_title(world, is_pause, args);
     let subtitle = args
         .get("subtitle")
         .and_then(|v| v.as_str())
@@ -1005,7 +1034,7 @@ fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value
             "size": [780, 56],
             "align": "center",
             "text": title,
-            "font_size": 46,
+            "font_size": fit_label(&title, 780.0, 46.0, true),
             "heading": true,
             "color": theme.text_color,
         })];
@@ -1016,7 +1045,7 @@ fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value
                 "size": [640, 26],
                 "align": "center",
                 "text": subtitle,
-                "font_size": 17,
+                "font_size": fit_label(subtitle, 640.0, 17.0, false),
                 "color": theme.accent_color,
             }));
         }
@@ -1029,7 +1058,7 @@ fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value
             "justify": "center",
             "children": btn_nodes,
         }));
-        let h = 104.0 + if subtitle.is_empty() { 0.0 } else { 32.0 };
+        let h = 110.0 + if subtitle.is_empty() { 0.0 } else { 36.0 };
         return vec![json!({
             "name": root_name,
             "kind": "panel",
@@ -1081,7 +1110,7 @@ fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value
             "size": [bar_w - btn_w - 64.0, 38],
             "align": "left",
             "text": title,
-            "font_size": 30,
+            "font_size": fit_label(&title, bar_w - btn_w - 64.0, 30.0, true),
             "heading": true,
             "color": theme.text_color,
         })];
@@ -1092,7 +1121,7 @@ fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value
                 "size": [bar_w - btn_w - 64.0, 22],
                 "align": "left",
                 "text": subtitle,
-                "font_size": 14,
+                "font_size": fit_label(subtitle, bar_w - btn_w - 64.0, 14.0, false),
                 "color": theme.muted_color,
             }));
         }
@@ -1167,7 +1196,7 @@ fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value
         "size": [inner_w, if is_poster || is_comic { 46 } else { 38 }],
         "align": align_str,
         "text": display_title,
-        "font_size": if is_poster || is_comic { 36 } else { 28 },
+        "font_size": fit_label(&display_title, inner_w, if is_poster || is_comic { 36.0 } else { 28.0 }, true),
         "heading": true,
         "color": if is_comic || is_poster { theme.text_color } else { theme.accent_color },
     })];
@@ -1186,7 +1215,7 @@ fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value
             "size": [inner_w, 24],
             "align": align_str,
             "text": subtitle,
-            "font_size": 15,
+            "font_size": fit_label(subtitle, inner_w, 15.0, false),
             "color": theme.muted_color,
         }));
     }
@@ -1246,13 +1275,27 @@ fn build_menu_preset(is_pause: bool, args: &Value, theme: &UiTheme) -> Vec<Value
     vec![panel]
 }
 
-fn build_preset_ui_roots(preset: &str, args: &Value, theme: &UiTheme) -> Result<Vec<Value>, String> {
+fn align_preset_children(node: &mut Value) {
+    if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+        for child in children {
+            if let Some(fields) = child.as_object_mut() {
+                fields.entry("offset").or_insert_with(|| json!([0, 0]));
+                if matches!(fields.get("kind").and_then(Value::as_str), Some("vbox" | "hbox")) {
+                    fields.entry("padding").or_insert_with(|| json!(0));
+                }
+            }
+            align_preset_children(child);
+        }
+    }
+}
+
+fn build_preset_ui_roots(world: &EngineWorld, preset: &str, args: &Value, theme: &UiTheme) -> Result<Vec<Value>, String> {
     match preset.to_ascii_lowercase().as_str() {
         "hud_minimal" => Ok(build_hud_minimal_preset(args, theme)),
         "dialogue_box" => Ok(build_dialogue_box_preset(args, theme)),
         "quest_hud" => Ok(build_quest_hud_preset(args, theme)),
-        "title_menu" => Ok(build_menu_preset(false, args, theme)),
-        "pause_modal" => Ok(build_menu_preset(true, args, theme)),
+        "title_menu" => Ok(build_menu_preset(world, false, args, theme)),
+        "pause_modal" => Ok(build_menu_preset(world, true, args, theme)),
         other => Err(format!("Unknown UI preset '{other}'")),
     }
 }
@@ -1282,11 +1325,24 @@ pub(crate) fn build_ui_tree_inner(
         .get("replace")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let theme = UiTheme::from_world_and_args(&runtime.world, args.get("theme"));
+    let mut theme = UiTheme::from_world_and_args(&runtime.world, args.get("theme"));
+    let preset = args.get("preset").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    theme.transition_ms = match args.get("transition_ms") {
+        Some(ms) => crate::ui_transition_ms(ms)?,
+        None => match preset.as_str() {
+            "title_menu" => 200,
+            "pause_modal" => 160,
+            "dialogue_box" => 140,
+            _ => 0,
+        },
+    };
 
     let mut roots = Vec::new();
     if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
-        roots.extend(build_preset_ui_roots(preset, args, &theme)?);
+        roots.extend(build_preset_ui_roots(&runtime.world, preset, args, &theme)?);
+        for root in &mut roots {
+            align_preset_children(root);
+        }
     }
     if let Some(root) = args.get("root") {
         roots.push(root.clone());
@@ -1690,6 +1746,7 @@ pub(crate) fn tool_definition_build_ui_screen() -> Value {
             "type": "object",
             "properties": {
                 "preset": { "type": "string", "description": "Optional template: 'hud_minimal', 'dialogue_box', 'quest_hud', 'title_menu', or 'pause_modal'" },
+                "transition_ms": {"type":"integer","minimum":0,"maximum":65535,"description":"Fade and button feedback on all nodes. Defaults: title 200 ms, pause 160, dialogue 140, others 0. Override per node. Set 0 for instant."},
                 "replace": { "type": "boolean", "description": "Replace existing UI roots with matching names (default true)" },
                 "clear_existing_ui": { "type": "boolean" },
                 "theme": { "type": "object", "description": "Optional theme overrides (ui_archetype, surface_color, accent_color, secondary_color, text_color, muted_color, border_color, button_color, button_text_color, corner_radius, chamfer, font, heading_font, texture, button_texture, pixel_art, nine_slice, button_nine_slice, shadow_color, gradient_bottom_color)" },

@@ -1460,6 +1460,7 @@ impl EditorApp {
         let mut open = self.sfx_editor.open;
         let mut play_requested = false;
         let mut save_wav_requested = false;
+        let mut export_wav_as_requested = false;
         let mut save_ron_requested = false;
         let mut save_vars_requested = false;
         let mut load_rel_requested: Option<String> = None;
@@ -1500,6 +1501,9 @@ impl EditorApp {
                         .clicked()
                     {
                         save_wav_requested = true;
+                    }
+                    if ui.button(tr("Export WAV As...")).clicked() {
+                        export_wav_as_requested = true;
                     }
                     if ui.button(tr("Save .sfx.ron")).clicked() {
                         save_ron_requested = true;
@@ -2128,7 +2132,27 @@ impl EditorApp {
         }
 
         if save_wav_requested {
-            self.save_sfx_wav();
+            self.save_sfx_wav(None);
+        }
+        if export_wav_as_requested {
+            let base_dir = self
+                .runtime
+                .world
+                .project_root
+                .as_ref()
+                .map(|r| r.join("assets").join("audio"))
+                .unwrap_or_else(|| PathBuf::from(&self.settings.exports_dir).join("sfx"));
+            let default_name = Path::new(self.sfx_editor.save_path.trim())
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{s}.wav"))
+                .unwrap_or_else(|| String::from("sfx.wav"));
+            if let Some(chosen) =
+                crate::config::save_file_dialog(&base_dir, &default_name, "WAV Audio", &["wav"])
+            {
+                self.save_sfx_wav(Some(chosen));
+            }
         }
         if save_ron_requested {
             self.save_sfx_ron();
@@ -2138,27 +2162,80 @@ impl EditorApp {
         }
     }
 
-    fn save_sfx_wav(&mut self) {
-        let Some(root) = self.runtime.world.project_root.clone() else {
-            self.sfx_editor.status = String::from("[ERR] No project loaded");
-            return;
+    fn resolve_sfx_target(&self, default_name: &str, as_ron: bool) -> (PathBuf, String, Option<PathBuf>) {
+        let project_root = self.runtime.world.project_root.clone();
+        let raw = self.sfx_editor.save_path.trim();
+        let raw_path = Path::new(raw);
+        if raw_path.is_absolute() {
+            let out = if as_ron {
+                let s = raw_path.to_string_lossy();
+                if s.to_ascii_lowercase().ends_with(".sfx.ron") {
+                    raw_path.to_path_buf()
+                } else {
+                    raw_path.with_extension("sfx.ron")
+                }
+            } else {
+                raw_path.with_extension("wav")
+            };
+            let disp = out.display().to_string();
+            return (out, disp, project_root);
+        }
+        if let Some(root) = &project_root {
+            let norm = normalize_sfx_rel_path(raw, default_name);
+            let rel = if as_ron {
+                ensure_sfx_ron_rel(&norm)
+            } else {
+                ensure_wav_rel(&norm)
+            };
+            return (root.join(&rel), rel, Some(root.clone()));
+        }
+        let stem = raw_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("new_sfx")
+            .trim_end_matches(".sfx");
+        let file_name = if as_ron {
+            format!("{stem}.sfx.ron")
+        } else {
+            format!("{stem}.wav")
         };
+        let out = PathBuf::from(&self.settings.exports_dir)
+            .join("sfx")
+            .join(file_name);
+        let disp = out.display().to_string();
+        (out, disp, None)
+    }
+
+    fn save_sfx_wav(&mut self, explicit_path: Option<PathBuf>) {
         self.sfx_editor.ensure_rendered();
         let Some(rendered) = self.sfx_editor.rendered.as_ref() else {
             return;
         };
-        let norm = normalize_sfx_rel_path(&self.sfx_editor.save_path, "new_sfx.wav");
-        let rel = ensure_wav_rel(&norm);
-        let full = root.join(&rel);
+        let (full, rel_disp, project_root) = if let Some(abs) = explicit_path {
+            let disp = abs.display().to_string();
+            (abs, disp, self.runtime.world.project_root.clone())
+        } else {
+            self.resolve_sfx_target("new_sfx.wav", false)
+        };
+        if let Some(parent) = full.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            self.sfx_editor.status = format!("[ERR] {err}");
+            return;
+        }
         match rendered.buffer.save_wav(&full) {
             Ok(()) => {
-                self.sfx_editor.save_path = rel.clone();
-                self.sfx_editor.status = format!("Saved WAV: {rel}");
-                self.runtime.audio.invalidate_audio(Some(&root), &rel);
+                self.sfx_editor.save_path = rel_disp.clone();
+                self.sfx_editor.status = format!("Saved WAV: {rel_disp}");
+                if let Some(root) = project_root {
+                    self.runtime.audio.invalidate_audio(Some(&root), &rel_disp);
+                }
                 self.runtime.world.log(
                     LogLevel::Info,
                     "sfx_editor",
-                    format!("Saved {rel} ({:.3}s)", rendered.buffer.duration()),
+                    format!("Saved {rel_disp} ({:.3}s)", rendered.buffer.duration()),
                 );
             }
             Err(err) => {
@@ -2168,13 +2245,7 @@ impl EditorApp {
     }
 
     fn save_sfx_ron(&mut self) {
-        let Some(root) = self.runtime.world.project_root.clone() else {
-            self.sfx_editor.status = String::from("[ERR] No project loaded");
-            return;
-        };
-        let norm = normalize_sfx_rel_path(&self.sfx_editor.save_path, "new_sfx.sfx.ron");
-        let rel = ensure_sfx_ron_rel(&norm);
-        let full = root.join(&rel);
+        let (full, rel_disp, project_root) = self.resolve_sfx_target("new_sfx.sfx.ron", true);
         let ron_text = match self.sfx_editor.spec.to_ron_pretty() {
             Ok(t) => t,
             Err(err) => {
@@ -2191,12 +2262,14 @@ impl EditorApp {
         }
         match fs::write(&full, ron_text) {
             Ok(()) => {
-                self.sfx_editor.save_path = rel.clone();
-                self.sfx_editor.status = format!("Saved spec: {rel}");
-                self.runtime.audio.invalidate_audio(Some(&root), &rel);
+                self.sfx_editor.save_path = rel_disp.clone();
+                self.sfx_editor.status = format!("Saved spec: {rel_disp}");
+                if let Some(root) = project_root {
+                    self.runtime.audio.invalidate_audio(Some(&root), &rel_disp);
+                }
                 self.runtime
                     .world
-                    .log(LogLevel::Info, "sfx_editor", format!("Saved {rel}"));
+                    .log(LogLevel::Info, "sfx_editor", format!("Saved {rel_disp}"));
             }
             Err(err) => {
                 self.sfx_editor.status = format!("[ERR] {err}");
@@ -2205,12 +2278,7 @@ impl EditorApp {
     }
 
     fn save_sfx_variations(&mut self) {
-        let Some(root) = self.runtime.world.project_root.clone() else {
-            self.sfx_editor.status = String::from("[ERR] No project loaded");
-            return;
-        };
-        let norm = normalize_sfx_rel_path(&self.sfx_editor.save_path, "new_sfx.wav");
-        let rel_wav = ensure_wav_rel(&norm);
+        let (base_full, rel_wav, project_root) = self.resolve_sfx_target("new_sfx.wav", false);
         let mut var_spec = self.sfx_editor.spec.clone();
         if var_spec.variation <= 1e-5 {
             var_spec.variation = self.sfx_editor.mutate_amount.max(0.18);
@@ -2222,24 +2290,36 @@ impl EditorApp {
                 return;
             }
         };
-        let p = Path::new(&rel_wav);
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("sfx");
-        let parent_str = p
+        let stem = base_full
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sfx");
+        let parent_dir = base_full.parent().unwrap_or_else(|| Path::new("."));
+        if !parent_dir.as_os_str().is_empty()
+            && let Err(err) = fs::create_dir_all(parent_dir)
+        {
+            self.sfx_editor.status = format!("[ERR] {err}");
+            return;
+        }
+        let rel_p = Path::new(&rel_wav);
+        let rel_parent = rel_p
             .parent()
             .filter(|par| !par.as_os_str().is_empty())
             .map(|par| par.display().to_string().replace('\\', "/"));
 
         for (i, r) in vars.iter().enumerate() {
-            let rel_i = match &parent_str {
-                Some(par) => format!("{par}/{stem}_{}.wav", i + 1),
-                None => format!("{stem}_{}.wav", i + 1),
-            };
-            let full_i = root.join(&rel_i);
+            let full_i = parent_dir.join(format!("{stem}_{}.wav", i + 1));
             if let Err(err) = r.buffer.save_wav(&full_i) {
                 self.sfx_editor.status = format!("[ERR] {err}");
                 return;
             }
-            self.runtime.audio.invalidate_audio(Some(&root), &rel_i);
+            if let Some(root) = &project_root {
+                let rel_i = match &rel_parent {
+                    Some(par) => format!("{par}/{stem}_{}.wav", i + 1),
+                    None => format!("{stem}_{}.wav", i + 1),
+                };
+                self.runtime.audio.invalidate_audio(Some(root), &rel_i);
+            }
         }
         self.sfx_editor.status = format!("Saved 4 variations ({stem}_1..4.wav)");
         self.runtime.world.log(

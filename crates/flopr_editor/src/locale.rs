@@ -276,6 +276,7 @@ pub fn tr(text: &str) -> &str {
         "Flip Y" => "Отразить по Y",
         "Layers" => "Слои",
         "Layer: " => "Слой ",
+        "Fade " => "Переход ",
         "Opacity" => "Непрозрачность",
         "Local" => "Локально",
         "World" => "Глобально",
@@ -375,7 +376,114 @@ pub fn tr(text: &str) -> &str {
         "Package ID:" => "Идентификатор пакета",
         "(All)" => "(Все)",
         "(None)" => "(Нет)",
+        "Studio" => "Студия",
+        "Asset Studio" => "Студия ассетов",
+        "Generate 2D art, 3D models, SFX, and music without creating a game project." => {
+            "Генерируйте 2D-арт, 3D-модели, звуки и музыку без создания игрового проекта."
+        }
+        "Export Folder:" => "Папка экспорта:",
+        "All Generators" => "Все генераторы",
+        "Pixel 2D" => "Пиксель 2D",
+        "Vector/SDF 2D" => "Вектор/SDF 2D",
+        "3D Model" => "3D-модель",
+        "SFX" => "Звуки SFX",
+        "Music" => "Музыка",
+        "Pixel Sprite 2D" => "Пиксельные спрайты 2D",
+        "Draw indexed pixel art & spritesheets and export PNG without a project." => {
+            "Рисуйте пиксель-арт и спрайтшиты и экспортируйте PNG без проекта."
+        }
+        "Vector / SDF 2D Art" => "Векторный / SDF 2D-арт",
+        "Author smooth-union SDF illustrations, gradients, cel/bevel shading, and SSAA PNGs." => {
+            "Создавайте SDF-иллюстрации, градиенты, cel/bevel-шейдинг и SSAA PNG."
+        }
+        "3D Model (.glb)" => "3D-модель (.glb)",
+        "Write or tweak .model3d.rhai procedural 3D scripts with interactive studio preview." => {
+            "Пишите и настраивайте процедурные 3D-скрипты .model3d.rhai с 3D-превью."
+        }
+        "SFX Synthesizer" => "Синтезатор звуков",
+        "Generate layered sound effects, variations, and waveforms to WAV or .sfx.ron." => {
+            "Генерируйте многослойные звуковые эффекты и вариации в WAV или .sfx.ron."
+        }
+        "Music Tracker" => "Музыкальный трекер",
+        "Compose seamless looping chiptune, ambient, boss, or cozy tracks to WAV." => {
+            "Создавайте бесшовные музыкальные лупы разных жанров в WAV."
+        }
+        "Open Sprite Editor" => "Открыть редактор спрайтов",
+        "Open Full SFX Studio" => "Открыть полную студию SFX",
+        "The pixel sprite & animation editor saves standalone PNGs directly into your Export Folder or any chosen path." => {
+            "Редактор пиксельных спрайтов сохраняет PNG напрямую в папку экспорта или любой выбранный путь."
+        }
+        "Default Sprite Folder" => "Папка спрайтов по умолчанию",
+        "Quick SFX Generator" => "Быстрый генератор SFX",
+        "Preset:" => "Пресет:",
+        "Style:" => "Стиль:",
+        "Modern" => "Современный",
+        "Retro" => "Ретро",
+        "Randomize" => "Случайный",
+        "Export WAV As..." => "Экспорт WAV как…",
+        "Export As..." => "Экспорт как…",
+        "Template:" => "Шаблон:",
+        "Palette:" => "Палитра:",
+        "Render" => "Рендер",
+        "Export PNG As..." => "Экспорт PNG как…",
+        "Save .art.ron" => "Сохранить .art.ron",
+        "Preview" => "Предпросмотр",
+        "Load .rhai..." => "Открыть .rhai…",
+        "Triangles:" => "Треугольники:",
+        "Build & Preview 3D" => "Собрать и превью 3D",
+        "Save .glb" => "Сохранить .glb",
+        "Export .glb As..." => "Экспорт .glb как…",
+        "Save .model3d.rhai" => "Сохранить .model3d.rhai",
+        "3D Viewport" => "3D-вьюпорт",
+        "Reset View" => "Сбросить вид",
+        "Click 'Build & Preview 3D'" => "Нажмите «Собрать и превью 3D»",
+        "Genre Preset:" => "Жанр:",
+        "Root:" => "Тоника:",
+        "Scale:" => "Лад:",
+        "Bars:" => "Такты:",
+        "Energy:" => "Энергия:",
+        "Seamless Loop" => "Бесшовный цикл",
+        "Volume:" => "Громкость:",
+        "Generate & Play" => "Создать и играть",
+        "Save .wav" => "Сохранить .wav",
+        "Export .wav As..." => "Экспорт .wav как…",
+        "Save .music.ron" => "Сохранить .music.ron",
+        "Edit Custom .music.ron" => "Свой .music.ron",
+        "Sync RON from Preset" => "Обновить RON из пресета",
         "(Empty folder)" => "(Папка пуста)",
+        "Timeline" => "Таймлайн",
+        "Dopesheet" => "Ключи (Dopesheet)",
+        "Curve Graph" => "График кривых",
+        "Restore Base" => "Сброс превью",
+        "Len: " => "Длина: ",
+        "Key Selected" => "Ключ объекта",
+        "Rhai DSL" => "Rhai DSL",
+        "Load" => "Загрузить",
+        "Export Video" => "Экспорт видео",
+        "Sequence Rhai DSL" => "Rhai-скрипт секвенции",
+        "Compile Sequence" => "Скомпилировать секвенцию",
+        "Compiled Rhai sequence." => "Rhai-секвенция скомпилирована.",
+        "Keyframe:" => "Ключевой кадр:",
+        "Curve" => "Кривая",
+        "Select a Property track in Dopesheet to edit its curve." => "Выберите Property-дорожку в Dopesheet для редактирования кривой.",
+        "Graph Editor supports numeric/vector Property tracks." => "Редактор кривых поддерживает числовые и векторные Property-дорожки.",
+        "No numeric keyframes on selected track." => "На выбранной дорожке нет числовых ключей.",
+        "Export Video / Image Sequence" => "Экспорт видео / секвенции кадров",
+        "Format:" => "Формат:",
+        "PNG Sequence" => "PNG-секвенция",
+        "ffmpeg not found on PATH — use PNG Sequence or GIF, or install ffmpeg." => "ffmpeg не найден в PATH — используйте PNG-секвенцию или GIF, либо установите ffmpeg.",
+        "Resolution:" => "Разрешение:",
+        "Full Sequence Duration" => "Вся длительность секвенции",
+        "Start: " => "Начало: ",
+        "End: " => "Конец: ",
+        "Motion Blur Samples:" => "Семплы Motion Blur:",
+        "Shutter: " => "Затвор: ",
+        "Quality (CRF)" => "Качество (CRF)",
+        "Transparent 2D Alpha" => "Прозрачный альфа-канал (2D)",
+        "Render Export" => "Рендерить и сохранить",
+        "Close" => "Закрыть",
+        "Motion Design 2D" => "Моушн-дизайн 2D",
+        "3D Clip Studio" => "3D-клип и синематик",
         _ => text,
     }
 }

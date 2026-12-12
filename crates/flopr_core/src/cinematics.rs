@@ -1,4 +1,4 @@
-use crate::components::{Camera, CameraMode, Transform};
+use crate::components::{Camera, CameraMode};
 use crate::world::EngineWorld;
 
 fn smoothstep01(t: f32) -> f32 {
@@ -268,14 +268,13 @@ fn apply_cam3d_pose(world: &mut EngineWorld, pos: [f32; 3], target: [f32; 3], fo
     let Some(&ent) = world.id_to_entity.get(&id) else {
         return;
     };
-    if let Ok(mut tr) = world.ecs.get::<&mut Transform>(ent) {
-        tr.position = pos;
-    }
+    world.set_camera_world_position(id, pos);
     if let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent) {
         let cur_fov = match cam.mode {
             CameraMode::Perspective3D { fov_deg: f, .. } => f,
             _ => 55.0,
         };
+        cam.use_transform_rotation = false;
         cam.mode = CameraMode::Perspective3D {
             fov_deg: fov_deg.unwrap_or(cur_fov),
             target,
@@ -290,10 +289,8 @@ fn apply_cam2d_pose(world: &mut EngineWorld, pos: [f32; 2], zoom: Option<f32>) {
     let Some(&ent) = world.id_to_entity.get(&id) else {
         return;
     };
-    if let Ok(mut tr) = world.ecs.get::<&mut Transform>(ent) {
-        tr.position[0] = pos[0];
-        tr.position[1] = pos[1];
-    }
+    let z = world.world_transform(id).position[2];
+    world.set_camera_world_position(id, [pos[0], pos[1], z]);
     if let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent) {
         let cur_zoom = match cam.mode {
             CameraMode::Ortho2D { zoom: z } => z,
@@ -311,6 +308,7 @@ pub fn step_cutscene(world: &mut EngineWorld, dt: f32) {
     }
 
     if world.cutscene.skip_requested {
+        world.cutscene_skip_count += 1;
         let remaining = world.cutscene.steps[world.cutscene.index.min(world.cutscene.steps.len())..].to_vec();
         for action in remaining {
             match action {
@@ -361,7 +359,12 @@ pub fn step_cutscene(world: &mut EngineWorld, dt: f32) {
                 match cam.mode {
                     CameraMode::Perspective3D { fov_deg, target } => {
                         world.cutscene.start_cam_fov = fov_deg;
-                        world.cutscene.start_cam_target = target;
+                        world.cutscene.start_cam_target = if cam.use_transform_rotation {
+                            let forward = crate::scene3d::transform_forward(&tr);
+                            std::array::from_fn(|i| tr.position[i] + forward[i])
+                        } else {
+                            target
+                        };
                     }
                     CameraMode::Ortho2D { zoom } => {
                         world.cutscene.start_cam_zoom = zoom;
@@ -488,6 +491,28 @@ mod tests {
 
         ov.step(0.5);
         assert!((ov.fade_alpha - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn camera_path_owns_follow_until_the_last_frame() {
+        for fps in [30,60] {
+            let mut world = EngineWorld::new();
+            let mut rig = EntityData::new_empty(0,"Rig");
+            rig.transform.position[0] = 4.0;
+            let parent = world.spawn_from_data(rig);
+            let mut lens = EntityData::new_empty(0,"Lens");
+            lens.parent = Some(parent);
+            lens.camera = Some(Camera { active:true, follow_target:Some("Rig".into()), follow_smooth:5.0, ..Default::default() });
+            let id = world.spawn_from_data(lens);
+            world.cutscene.push(CutsceneAction::Camera2D { pos:[10.0,0.0], zoom:None, duration:0.4 });
+            world.cutscene.play(true);
+            for frame in 0..=fps*2/5 {
+                let t = frame as f32 / (fps*2/5) as f32;
+                let x = world.world_transform(id).position[0];
+                assert!((x - (4.0 + 6.0*t*t*(3.0-2.0*t))).abs() < 1e-4);
+                world.step_physics(1.0/fps as f32);
+            }
+        }
     }
 
     #[test]

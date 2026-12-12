@@ -1,5 +1,5 @@
 use crate::{EngineRuntime, encode_base64};
-use flopr_core::{EngineWorld, LogLevel};
+use flopr_core::EngineWorld;
 use flopr_render::{RenderOptions, SceneRenderer};
 use serde_json::{Value, json};
 use std::fs;
@@ -133,7 +133,7 @@ pub(crate) fn execute_run_input_sequence(
         .and_then(|v| v.as_f64())
         .unwrap_or(1.0 / 60.0) as f32;
 
-    let pre_log_len = runtime.world.logs.len();
+    let errors_before = runtime.world.logged_error_count();
     let mut total_frames: u64 = 0;
     let mut steps_executed: usize = 0;
 
@@ -155,13 +155,7 @@ pub(crate) fn execute_run_input_sequence(
         }
     }
 
-    let new_errors = runtime
-        .world
-        .logs
-        .iter()
-        .skip(pre_log_len)
-        .filter(|e| matches!(e.level, LogLevel::Error))
-        .count();
+    let new_errors = runtime.world.logged_error_count() - errors_before;
 
     let want_shot = args
         .get("capture_screenshot")

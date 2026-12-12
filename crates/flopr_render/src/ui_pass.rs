@@ -49,7 +49,8 @@ pub(crate) fn build_ui_geometry(
     let clip_rects = world.resolve_ui_clip_rects(&resolved);
     let mut elements: Vec<(i32, u64, UiElement)> = Vec::new();
     for (meta, ui) in world.ecs.query::<(&EntityMeta, &UiElement)>().iter() {
-        if ui.visible && world.is_entity_active_in_hierarchy(meta.id) {
+        let exiting = world.ui_motion(meta.id).is_some_and(|m| m.opacity() > 0.0 && m.last_rect.is_some());
+        if resolved.contains_key(&meta.id) || (exiting && world.is_entity_active_in_hierarchy(meta.id)) {
             elements.push((ui.layer, meta.id, ui.clone()));
         }
     }
@@ -64,9 +65,12 @@ pub(crate) fn build_ui_geometry(
     let ref_size = world.ui_reference_size();
 
     for (idx, (_, eid, ui)) in elements.iter().enumerate() {
+        let motion = world.ui_motion(*eid);
+        let vertex_start = vertices.len();
         let ([rx, ry, rw, rh], ui_scale) = resolved
             .get(eid)
             .copied()
+            .or_else(|| motion.and_then(|m| m.last_rect))
             .unwrap_or_else(|| ui.resolve_rect_scaled(viewport_w, viewport_h, ref_size));
         let elem_scale = ui.ui_scale.max(0.01);
         let (x, y, w, h) = if (elem_scale - 1.0).abs() > 1e-4 {
@@ -597,7 +601,10 @@ pub(crate) fn build_ui_geometry(
             } => {
                 let hovered = world.playing && mx >= x && mx <= x + w && my >= y && my <= y + h;
                 let pressed = hovered && world.input.is_mouse_down("left");
-                let bg = if pressed {
+                let bg = if let Some(m) = motion {
+                    let highlight = lerp_lin_rgba(*color, *hover_color, m.highlight());
+                    lerp_lin_rgba(highlight, pressed_color.unwrap_or(*hover_color), m.press())
+                } else if pressed {
                     pressed_color.unwrap_or(*hover_color)
                 } else if hovered || world.focused_ui_id == Some(*eid) {
                     *hover_color
@@ -1157,7 +1164,7 @@ pub(crate) fn build_ui_geometry(
                 );
             }
         }
-        if world.focused_ui_id == Some(*eid) && ui.show_focus_ring {
+        if world.focused_ui_id == Some(*eid) && ui.show_focus_ring && resolved.contains_key(eid) {
             let f_start = indices.len() as u32;
             let t = (2.0 * ui_scale).max(1.5);
             let fc = ui.focus_color.unwrap_or([1.0, 0.88, 0.25, 0.95]);
@@ -1172,6 +1179,19 @@ pub(crate) fn build_ui_geometry(
                 UiBatchTex::White,
                 clip_rect,
             );
+        }
+        if let Some(m) = motion {
+            let opacity = m.opacity();
+            let press = if matches!(ui.kind, UiKind::Button { .. }) { m.press() } else { 0.0 };
+            if opacity < 1.0 || press > 0.0 {
+                let center = [x + w * 0.5, y + h * 0.5];
+                for vertex in &mut vertices[vertex_start..] {
+                    vertex.color[3] *= opacity;
+                    for (coord, pivot) in vertex.position[..2].iter_mut().zip(center) {
+                        *coord += (pivot - *coord) * 0.035 * press;
+                    }
+                }
+            }
         }
     }
 

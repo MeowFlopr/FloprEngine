@@ -447,7 +447,7 @@ pub(crate) fn step_controllers_2d_post(world: &mut EngineWorld) {
     }
 }
 
-pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32) {
+pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32, cinematic: bool) {
     let missing_ch3: Vec<hecs::Entity> = world
         .ecs
         .query::<hecs::Entity>()
@@ -657,7 +657,7 @@ pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32)
             *c_ref = ctrl;
         }
 
-        if cam_follow && !world.cutscene.is_active() {
+        if cam_follow && !cinematic {
             let wt = world.world_transform(id);
             let p = Vec3::from_array(wt.position);
             let yaw_rad = cam_yaw.to_radians();
@@ -683,16 +683,21 @@ pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32)
                 } else {
                     (1.0 - (-cam_smooth * dt).exp()).clamp(0.0, 1.0)
                 };
-                if let Ok(mut tr) = world.ecs.get::<&mut Transform>(cam_ent) {
-                    let cur = Vec3::from_array(tr.position);
-                    tr.position = cur.lerp(desired_eye, alpha).to_array();
-                }
+                let pose = world.world_transform(cid);
+                let eye = Vec3::from_array(pose.position);
+                world.set_camera_world_position(cid, eye.lerp(desired_eye, alpha).to_array());
                 if let Ok(mut cam) = world.ecs.get::<&mut crate::components::Camera>(cam_ent)
-                    && let crate::components::CameraMode::Perspective3D { target, .. } =
-                        &mut cam.mode
+                    && let crate::components::CameraMode::Perspective3D { target, fov_deg } = cam.mode
                 {
-                    let cur_t = Vec3::from_array(*target);
-                    *target = cur_t.lerp(desired_target, alpha).to_array();
+                    let cur_t = if cam.use_transform_rotation {
+                        eye + Vec3::from_array(crate::scene3d::transform_forward(&pose))
+                    } else {
+                        Vec3::from_array(target)
+                    };
+                    cam.mode = crate::components::CameraMode::Perspective3D {
+                        target: cur_t.lerp(desired_target, alpha).to_array(),
+                        fov_deg,
+                    };
                     cam.use_transform_rotation = false;
                 }
             }

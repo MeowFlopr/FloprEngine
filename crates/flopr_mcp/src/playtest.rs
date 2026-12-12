@@ -1,4 +1,5 @@
 use crate::sim_seq::{apply_input_step, capture_viewport_png};
+use crate::design_pipeline::story;
 use crate::{EngineRuntime, json_to_script_value};
 use flopr_core::{EngineWorld, LogLevel, QuestStatus, SceneData, ScriptValue, UiKind, ViewMode};
 use flopr_render::SceneRenderer;
@@ -6,8 +7,16 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+mod motion;
+
+pub(crate) fn load_art(w: &EngineWorld) -> Option<crate::anti_slop::ArtDirectionSpec> {
+    let path = w.project_root.as_ref()?.join("art_direction.ron");
+    ron::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 #[derive(Default)]
 pub(crate) struct PhaseTracker {
+    motion: motion::MotionSamples,
     min_pos: HashMap<u64, [f32; 3]>,
     max_pos: HashMap<u64, [f32; 3]>,
     ever_grounded_2d: HashSet<u64>,
@@ -18,6 +27,7 @@ pub(crate) struct PhaseTracker {
 
 impl PhaseTracker {
     pub(crate) fn sample_world(&mut self, world: &EngineWorld) {
+        self.motion.sample(world);
         for meta in world.ecs.query::<&flopr_core::EntityMeta>().iter() {
             let id = meta.id;
             let p = world.world_transform(id).position;
@@ -176,13 +186,14 @@ fn resolve_ui_center(world: &EngineWorld, name: &str) -> Result<(u64, [f32; 2]),
     let Some(&ent) = world.id_to_entity.get(&id) else {
         return Err(format!("UI entity '{name}' missing"));
     };
-    let ok_vis = world
-        .ecs
-        .get::<&flopr_core::UiElement>(ent)
-        .is_ok_and(|u| u.visible)
-        && world.is_entity_active_in_hierarchy(id);
-    if !ok_vis {
+    let ui = world.ecs.get::<&flopr_core::UiElement>(ent)
+        .map_err(|_| format!("Entity '{name}' is not a UI element"))?;
+    if !ui.visible || !world.is_entity_active_in_hierarchy(id) {
         return Err(format!("UI element '{name}' is not visible/active"));
+    }
+    if !matches!(ui.kind, UiKind::Button { .. } | UiKind::Toggle { .. }
+        | UiKind::Slider { .. } | UiKind::TextInput { .. }) {
+        return Err(format!("UI element '{name}' does not accept clicks"));
     }
     let resolved = world.resolve_all_ui_rects(vw, vh);
     let Some(&(rect, _)) = resolved.get(&id) else {
@@ -209,7 +220,7 @@ pub(crate) fn eval_single_assertion(
     start_pos: &HashMap<u64, [f32; 3]>,
     phase_start_pos: &HashMap<u64, [f32; 3]>,
     tracker: &PhaseTracker,
-    pre_log_len: usize,
+    errors_before: u64,
 ) -> Result<(), String> {
     let kind = assn
         .get("type")
@@ -220,6 +231,17 @@ pub(crate) fn eval_single_assertion(
     let world = &runtime.world;
 
     match kind.as_str() {
+        "motion" => tracker.motion.verify(assn),
+        "scene_is" => {
+            let path = assn.get("path").and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("scene_is requires 'path'")?;
+            let expected = runtime.resolve_project_path(path)?;
+            if world.active_scene_path.as_ref() != Some(&expected) {
+                return Err(format!("scene_is: expected '{path}', got {:?}", world.active_scene_path));
+            }
+            Ok(())
+        }
         "exists" => {
             let expected = assn
                 .get("expected")
@@ -502,6 +524,9 @@ pub(crate) fn eval_single_assertion(
                 .get("expected")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            if !world.quests.get(qid).is_some_and(|q| q.steps.iter().any(|s| s.id == sid)) {
+                return Err(format!("Unknown quest step '{qid}/{sid}'"));
+            }
             let actual = world.quests.is_step_completed(qid, sid);
             if actual != expected {
                 return Err(format!(
@@ -516,6 +541,11 @@ pub(crate) fn eval_single_assertion(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             let snap = world.dialogue_snapshot();
+            if let Some(source) = assn.get("source").and_then(Value::as_str)
+                && snap.source_entity_name != source
+            {
+                return Err(format!("dialogue source: expected '{source}', got '{}'", snap.source_entity_name));
+            }
             if snap.active != expected {
                 return Err(format!(
                     "dialogue_active: expected {expected}, got {}",
@@ -582,7 +612,7 @@ pub(crate) fn eval_single_assertion(
                 .get_entity_data(id)
                 .and_then(|d| d.ui.map(|u| u.visible))
                 .unwrap_or(false)
-                && world.is_entity_active_in_hierarchy(id);
+                && world.ui_is_visible(id);
             if vis != expected {
                 return Err(format!(
                     "ui_visible({}): expected {expected}, got {vis}",
@@ -689,12 +719,7 @@ pub(crate) fn eval_single_assertion(
             Ok(())
         }
         "no_error_logs" => {
-            let errs = world
-                .logs
-                .iter()
-                .skip(pre_log_len)
-                .filter(|e| matches!(e.level, LogLevel::Error))
-                .count();
+            let errs = world.logged_error_count() - errors_before;
             if errs > 0 {
                 return Err(format!("no_error_logs: {errs} runtime errors logged"));
             }
@@ -726,6 +751,18 @@ pub(crate) fn execute_verify_playtest(
         runtime.stop_play();
     }
 
+    let phases = args.get("phases").and_then(Value::as_array).map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(args));
+    let story_spec = if phases.iter().any(|p| p.get("expect_outcome").is_some()) {
+        if phases.iter().any(|p| p.get("set_globals").is_some()) {
+            return Err("Story routes must exercise gameplay without set_globals".into());
+        }
+        Some(story::load_for_test(&runtime.world)?)
+    } else {
+        None
+    };
+    let prev_viewport = runtime.world.viewport_size;
+    let errors_before = runtime.world.logged_error_count();
     let prev_scene: Option<(SceneData, Option<PathBuf>)> = if args.get("scene_path").is_some()
         && restore_after
     {
@@ -753,16 +790,8 @@ pub(crate) fn execute_verify_playtest(
         runtime.world.viewport_size = [w.max(1) as u32, h.max(1) as u32];
     }
 
-    let phases_owned: Vec<Value>;
-    let phases: &[Value] = if let Some(arr) = args.get("phases").and_then(|v| v.as_array()) {
-        arr
-    } else {
-        phases_owned = vec![args.clone()];
-        &phases_owned
-    };
-
     runtime.start_play();
-    let pre_log_len = runtime.world.logs.len();
+    let mut budget = motion::Budget::load(&runtime.world);
     let start_pos = snapshot_positions(&runtime.world);
 
     let mut total_frames: u64 = 0;
@@ -795,21 +824,22 @@ pub(crate) fn execute_verify_playtest(
         }
 
         let phase_start_pos = snapshot_positions(&runtime.world);
-        let mut tracker = PhaseTracker::default();
+        let mut tracker = PhaseTracker {
+            motion: motion::MotionSamples::from_phase(phase, &runtime.world, &budget),
+            ..Default::default()
+        };
         tracker.sample_world(&runtime.world);
         let mut phase_failures: Vec<String> = Vec::new();
         let mut phase_frames: u64 = 0;
 
         if let Some(click_val) = phase.get("click_ui") {
-            let names: Vec<&str> = if let Some(s) = click_val.as_str() {
-                vec![s]
-            } else if let Some(arr) = click_val.as_array() {
-                arr.iter().filter_map(|v| v.as_str()).collect()
-            } else {
-                Vec::new()
-            };
-            for target_name in names {
-                match resolve_ui_center(&runtime.world, target_name) {
+            let targets = click_val.as_array().map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(click_val));
+            for target in targets {
+                let center = target.as_str()
+                    .ok_or_else(|| "click_ui requires a widget name".to_owned())
+                    .and_then(|name| resolve_ui_center(&runtime.world, name));
+                match center {
                     Ok((_, center)) => {
                         runtime.world.input.mouse_pos = center;
                         runtime.world.input.inject_mouse_button("left", true);
@@ -819,6 +849,9 @@ pub(crate) fn execute_verify_playtest(
                         phase_frames += 2;
                     }
                     Err(e) => {
+                        failures.push(json!({
+                            "phase": pname, "action": "click_ui", "target": target, "error": e
+                        }));
                         phase_failures.push(e);
                     }
                 }
@@ -855,7 +888,7 @@ pub(crate) fn execute_verify_playtest(
                     &start_pos,
                     &phase_start_pos,
                     &tracker,
-                    pre_log_len,
+                    errors_before,
                 ) {
                     Ok(()) => passed_count += 1,
                     Err(msg) => {
@@ -866,6 +899,19 @@ pub(crate) fn execute_verify_playtest(
             }
         }
 
+        if let (Some(spec), Some(id)) = (&story_spec, phase.get("expect_outcome")) {
+            assertion_count += 1;
+            let result = story::verify_outcome(spec, id.as_str().unwrap_or(""), |check| {
+                eval_single_assertion(runtime, check, &start_pos, &phase_start_pos, &tracker, errors_before)
+            });
+            match result {
+                Ok(()) => passed_count += 1,
+                Err(msg) => {
+                    failures.push(json!({"phase":pname,"error":msg,"expect_outcome":id}));
+                    phase_failures.push(msg);
+                }
+            }
+        }
         let want_shot = phase
             .get("capture_screenshot")
             .and_then(|v| v.as_bool())
@@ -878,17 +924,30 @@ pub(crate) fn execute_verify_playtest(
                     .unwrap_or(true));
         if want_shot
             && let Some((dev, queue, ren)) = gpu.as_mut().map(|(d, q, r)| (*d, *q, &mut **r))
-            && let Ok((sp, b64)) = capture_viewport_png(&mut runtime.world, phase, Some((dev, queue, ren)))
         {
-            if let Some(p) = sp {
-                screenshots.push(p);
+            let viewport = runtime.world.viewport_size;
+            let mut shot = phase.clone();
+            if let Some(opts) = shot.as_object_mut() {
+                opts.entry("width").or_insert(json!(viewport[0]));
+                opts.entry("height").or_insert(json!(viewport[1]));
             }
-            last_b64 = Some(b64);
+            if let Ok((sp, b64)) = capture_viewport_png(&mut runtime.world, &shot, Some((dev, queue, ren))) {
+                if let Some(p) = sp {
+                    screenshots.push(p);
+                }
+                last_b64 = Some(b64);
+            }
+            runtime.world.viewport_size = viewport;
         }
 
+        budget.observe(&pname, &tracker.motion);
         phase_results.push(json!({
             "name": pname,
             "frames": phase_frames,
+            "active_scene_path": runtime.world.active_scene_path,
+            "expect_outcome": phase.get("expect_outcome"),
+            "motion": tracker.motion.report(),
+            "motion_events": tracker.motion.events(),
             "passed": phase_failures.is_empty(),
             "failures": phase_failures,
         }));
@@ -906,7 +965,7 @@ pub(crate) fn execute_verify_playtest(
                 &start_pos,
                 &start_pos,
                 &empty_tracker,
-                pre_log_len,
+                errors_before,
             ) {
                 Ok(()) => passed_count += 1,
                 Err(msg) => {
@@ -916,15 +975,17 @@ pub(crate) fn execute_verify_playtest(
         }
     }
 
-    let error_logs: Vec<Value> = runtime
+    let new_errors = runtime.world.logged_error_count() - errors_before;
+    let mut error_logs: Vec<Value> = runtime
         .world
         .logs
         .iter()
-        .skip(pre_log_len)
+        .rev()
         .filter(|e| matches!(e.level, LogLevel::Error))
+        .take(new_errors as usize)
         .map(|e| json!({ "source": e.source, "message": e.message, "tick": e.tick }))
         .collect();
-    let new_errors = error_logs.len();
+    error_logs.reverse();
     if !allow_errors && new_errors > 0 {
         failures.push(json!({
             "phase": "logs",
@@ -949,6 +1010,7 @@ pub(crate) fn execute_verify_playtest(
 
     if restore_after {
         runtime.stop_play();
+        runtime.world.viewport_size = prev_viewport;
         if let Some((orig_scene, orig_path)) = prev_scene {
             runtime.world.load_scene_data(&orig_scene);
             runtime.world.active_scene_path = orig_path;
@@ -957,10 +1019,21 @@ pub(crate) fn execute_verify_playtest(
         }
     }
 
-    let passed = failures.is_empty();
+    let motion_budget = budget.report();
+    if args["enforce_motion_budget"] == true && motion_budget["status"] != "passed" {
+        failures.push(json!({"phase":"motion_budget","error":"Motion requirements failed or lack evidence","details":motion_budget}));
+    }
+    let status = if !failures.is_empty() {
+        "failed"
+    } else if total_frames == 0 && assertion_count == 0 {
+        "not_run"
+    } else {
+        "passed"
+    };
     Ok((
         json!({
-            "passed": passed,
+            "passed": status == "passed",
+            "status": status,
             "total_frames": total_frames,
             "assertion_count": assertion_count,
             "passed_count": passed_count,
@@ -969,6 +1042,7 @@ pub(crate) fn execute_verify_playtest(
             "error_logs": error_logs,
             "failures": failures,
             "phase_results": phase_results,
+            "motion_budget": motion_budget,
             "screenshots": screenshots,
         }),
         last_b64,
@@ -983,6 +1057,8 @@ pub(crate) fn tool_definition_verify_playtest() -> Value {
             "type": "object",
             "properties": {
                 "scene_path": { "type": "string", "description": "Optional scene RON path to verify (restored afterward when restore_after is true)" },
+                "enforce_motion_budget": {"type":"boolean","description":"Require an art contract, gradual evidence for every required category and no motion issues."},
+                "intentional_cut":{"type":"string","description":"Reason for a direct scene cut in single-phase mode."},
                 "restore_after": { "type": "boolean", "description": "Restore scene via stop_play when finished (default true)" },
                 "allow_errors": { "type": "boolean", "description": "Fail when runtime LogLevel::Error occurs unless true (default false)" },
                 "dt": { "type": "number", "description": "Timestep in seconds (default 1/60)" },
@@ -995,7 +1071,9 @@ pub(crate) fn tool_definition_verify_playtest() -> Value {
                         "properties": {
                             "name": { "type": "string" },
                             "dt": { "type": "number" },
+                            "intentional_cut":{"type":"string","description":"Reason for a deliberate direct scene cut. Does not count as a fade."},
                             "set_globals": { "type": "object" },
+                            "expect_outcome": {"type":"string","description":"Require all checks of this story_bible outcome and no competing outcome in that act. Use real inputs without set_globals."},
                             "click_ui": { "description": "UI element name or array of names to click at rect center" },
                             "steps": { "type": "array", "items": { "type": "object" } },
                             "frames": { "type": "integer" },
@@ -1006,6 +1084,9 @@ pub(crate) fn tool_definition_verify_playtest() -> Value {
                         }
                     }
                 },
+                "frames": { "type": "integer", "minimum": 0 },
+                "expect_outcome": {"type":"string","description":"Single phase story outcome id"},
+                "click_ui": { "description": "UI element name or array of names for a single phase" },
                 "steps": { "type": "array", "items": { "type": "object" }, "description": "Shorthand single-phase steps when 'phases' is omitted" },
                 "assertions": { "type": "array", "items": { "type": "object" } },
                 "capture_screenshot": { "type": "boolean" },
@@ -1020,13 +1101,15 @@ pub(crate) fn engine_api_playtest_section() -> Value {
         "playtest_verifier": {
             "tool": "verify_playtest",
             "assertion_types": [
-                "exists", "despawned", "grounded", "grounded_2d", "grounded_3d",
+                "motion", "scene_is", "exists", "despawned", "grounded", "grounded_2d", "grounded_3d",
                 "position", "peak_position", "moved_by", "velocity",
                 "global_equals", "global_at_least", "quest_status", "quest_step_completed",
                 "dialogue_active", "interactable_active", "ui_visible", "ui_text",
                 "ui_clicked", "trigger_entered", "ui_layout_clean", "no_error_logs"
             ],
-            "note": "Use verify_playtest instead of manual set_play_state + step_simulation loops to validate grounded physics, jump height, pickups, UI clicks, dialogue/quests, layout overlaps, and zero script errors in one call."
+            "motion": "In a phase assert {type:'motion',entity:'PlayButton',property:'opacity',end:1,max_step:0.35}. Properties: opacity, highlight, press, pose (mesh entity, optional end_clip requires switch), scene_fade (one full transition), camera, camera_target, camera_lens (no entity). Camera position/target and pose measure distance from initial sample. Check start/middle/end and max_step. See motion_budget, motion_events.",
+            "restarts": "Use transition_to_scene(path) for restarts too. Exercise the restart after winning, assert scene_fade and scene_is. Each phase reports motion_events including same-scene reloads, direct cuts and skips.",
+            "note": "Use phases[].expect_outcome to verify a story_bible outcome by id without set_globals. Assert {type:'scene_is', path:'scenes/next.ron'} after real input. Empty runs return status 'not_run' and passed false."
         }
     })
 }

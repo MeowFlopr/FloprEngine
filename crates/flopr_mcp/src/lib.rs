@@ -3,7 +3,7 @@
 use flopr_audio::AudioEngine;
 use flopr_core::{
     AnimationPlayer, AssetPack, BlendMode2D, Collider2D, ColliderShape2D, EngineWorld, EntityData,
-    EntityMeta, LogLevel, MeshKind, PointLight2D, PrefabData, ProjectConfig, RigidBody2D,
+    EntityMeta, LogLevel, PointLight2D, PrefabData, ProjectConfig, RigidBody2D,
     SceneData, Script, ScriptValue, TileMap2D, UiAnchor, UiElement, UiKind, UiTextAlign, ViewMode,
     collide_aabb_aabb_2d, collide_circle_aabb_2d, collide_circle_circle_2d, collide_circle_obb_2d,
     collide_obb_obb_2d, default_input_map, normalize_rel_path,
@@ -20,14 +20,47 @@ pub mod activity;
 mod android_export;
 mod anti_slop;
 mod character_quality;
+mod model_review;
 mod composite;
 mod design_pipeline;
 mod gameplay;
 mod playtest;
+#[cfg(test)]
+mod playtest_regressions;
 mod preview3d;
 mod sim_seq;
 mod spatial;
 mod tools3d;
+mod tools_video;
+
+fn ui_transition_ms(value: &Value) -> Result<u16, String> {
+    value.as_u64().and_then(|v| u16::try_from(v).ok())
+        .ok_or_else(|| "transition_ms must be an integer from 0 to 65535".into())
+}
+
+pub fn default_standalone_output_dir() -> PathBuf {
+    if let Ok(val) = std::env::var("FLOPR_EXPORT_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let base = PathBuf::from(home);
+        let docs = base.join("Documents");
+        if docs.is_dir() || cfg!(windows) {
+            return docs.join("FloprExports");
+        }
+        return base.join("FloprExports");
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("FloprExports")
+}
+
+fn optional_output_dir(args: &Value) -> Option<&str> {
+    args.get("output_dir").and_then(|v| v.as_str())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
@@ -47,7 +80,7 @@ pub struct EngineRuntime {
     pub world: EngineWorld,
     pub scripts: ScriptHost,
     pub audio: AudioEngine,
-    pub editor_snapshot: Option<SceneData>,
+    pub editor_snapshot: Option<(SceneData, Option<PathBuf>)>,
 }
 
 impl Default for EngineRuntime {
@@ -88,7 +121,10 @@ impl EngineRuntime {
 
     pub fn start_play(&mut self) {
         if !self.world.playing {
-            self.editor_snapshot = Some(self.world.to_scene_data());
+            self.editor_snapshot = Some((
+                self.world.to_scene_data(),
+                self.world.active_scene_path.clone(),
+            ));
             self.scripts.reset_runtime();
             self.world.globals.clear();
             self.world.quests.clear();
@@ -110,10 +146,13 @@ impl EngineRuntime {
             self.world.playing = false;
             self.audio.stop_all();
             self.world.quests.clear();
-            let prompt_ui = self.world.interact_prompt_ui.clone();
-            if let Some(snap) = self.editor_snapshot.take() {
+            if let Some((snap, path)) = self.editor_snapshot.take() {
                 self.world.load_scene_data(&snap);
+                self.world.active_scene_path = path;
             }
+            self.world.scene_transition = None;
+            self.world.pending_scene_transition = None;
+            let prompt_ui = self.world.interact_prompt_ui.clone();
             self.scripts.reset_runtime();
             self.world.input.injected_keys.clear();
             self.world.input.injected_mouse.clear();
@@ -927,7 +966,12 @@ impl EngineRuntime {
                 let spec: flopr_pixel::SpriteSpec = serde_json::from_value(args.clone())
                     .map_err(|e| format!("Invalid sprite spec: {e}"))?;
                 let rendered = flopr_pixel::render_spec(&spec).map_err(|e| e.to_string())?;
-                let full = self.resolve_project_path(rel)?;
+                let full = self.resolve_generator_output_path(rel, "sprites", optional_output_dir(args))?;
+                if let Some(parent) = full.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
                 rendered.canvas.save_png(&full).map_err(|e| e.to_string())?;
                 if let Some((_, _, renderer)) = gpu {
                     renderer.invalidate_texture(self.world.project_root.as_deref(), rel);
@@ -951,6 +995,11 @@ impl EngineRuntime {
                     } else {
                         full.with_file_name(format!("{stem}_preview_x{preview_scale}.png"))
                     };
+                    if let Some(parent) = p_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
                     preview_canvas
                         .save_png(&p_path)
                         .map_err(|e| e.to_string())?;
@@ -962,6 +1011,7 @@ impl EngineRuntime {
                     json!({
                         "path": rel,
                         "saved_path": full.display().to_string(),
+                        "standalone": self.world.project_root.is_none(),
                         "preview_path": preview_path,
                         "width": rendered.canvas.width(),
                         "height": rendered.canvas.height(),
@@ -988,7 +1038,8 @@ impl EngineRuntime {
                     .get("play_preview")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let full = self.resolve_project_path(rel)?;
+                let out_dir = optional_output_dir(args);
+                let full = self.resolve_generator_output_path(rel, "sfx", out_dir)?;
 
                 if rel.to_ascii_lowercase().ends_with(".sfx.ron") {
                     let rendered = flopr_sfx::render_spec(&spec).map_err(|e| e.to_string())?;
@@ -1010,6 +1061,7 @@ impl EngineRuntime {
                             "path": rel,
                             "saved_path": full_str,
                             "saved_paths": [full_str],
+                            "standalone": self.world.project_root.is_none(),
                             "spec_path": full_str,
                             "duration": rendered.buffer.duration(),
                             "sample_rate": rendered.buffer.sample_rate,
@@ -1040,7 +1092,12 @@ impl EngineRuntime {
                                 ),
                                 _ => format!("{}_{}.{}", stem, i + 1, ext),
                             };
-                            let full_i = self.resolve_project_path(&rel_i)?;
+                            let full_i = self.resolve_generator_output_path(&rel_i, "sfx", out_dir)?;
+                            if let Some(parent) = full_i.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
                             r.buffer.save_wav(&full_i).map_err(|e| e.to_string())?;
                             self.audio
                                 .invalidate_audio(self.world.project_root.as_deref(), &rel_i);
@@ -1049,6 +1106,11 @@ impl EngineRuntime {
                         rendered_list.into_iter().next().unwrap()
                     } else {
                         let rendered = flopr_sfx::render_spec(&spec).map_err(|e| e.to_string())?;
+                        if let Some(parent) = full.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
                         rendered.buffer.save_wav(&full).map_err(|e| e.to_string())?;
                         self.audio
                             .invalidate_audio(self.world.project_root.as_deref(), rel);
@@ -1079,6 +1141,7 @@ impl EngineRuntime {
                             "path": rel,
                             "saved_path": saved_paths[0],
                             "saved_paths": saved_paths,
+                            "standalone": self.world.project_root.is_none(),
                             "spec_path": spec_path,
                             "duration": first.buffer.duration(),
                             "sample_rate": first.buffer.sample_rate,
@@ -1103,16 +1166,16 @@ impl EngineRuntime {
                     .get("play_preview")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let full = self.resolve_project_path(rel)?;
+                let full = self.resolve_generator_output_path(rel, "music", optional_output_dir(args))?;
+                if let Some(parent) = full.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
                 let rendered = flopr_music::render_spec(&spec).map_err(|e| e.to_string())?;
 
                 let spec_path = if rel.to_ascii_lowercase().ends_with(".music.ron") {
                     let ron_text = spec.to_ron_pretty().map_err(|e| e.to_string())?;
-                    if let Some(parent) = full.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
                     fs::write(&full, ron_text).map_err(|e| e.to_string())?;
                     Some(full.display().to_string())
                 } else {
@@ -1142,6 +1205,7 @@ impl EngineRuntime {
                     json!({
                         "path": rel,
                         "saved_path": full.display().to_string(),
+                        "standalone": self.world.project_root.is_none(),
                         "spec_path": spec_path,
                         "duration": rendered.buffer.duration(),
                         "bpm": rendered.bpm,
@@ -1159,7 +1223,7 @@ impl EngineRuntime {
             }
             "generate_model3d" => {
                 let rel = require_str(args, "path")?;
-                let full = self.resolve_project_path(rel)?;
+                let full = self.resolve_generator_output_path(rel, "models", optional_output_dir(args))?;
                 tools3d::execute_generate_model3d(&self.world, args, full, rel, gpu)
             }
             "generate_art" => {
@@ -1170,6 +1234,7 @@ impl EngineRuntime {
                     .get("save_spec")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let out_dir = optional_output_dir(args);
                 let (rendered, variant_renders) = if spec.variants.is_empty() {
                     (
                         flopr_art::render_spec(&spec).map_err(|e| e.to_string())?,
@@ -1178,7 +1243,12 @@ impl EngineRuntime {
                 } else {
                     flopr_art::render_spec_with_variants(&spec).map_err(|e| e.to_string())?
                 };
-                let full = self.resolve_project_path(rel)?;
+                let full = self.resolve_generator_output_path(rel, "art", out_dir)?;
+                if let Some(parent) = full.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
                 rendered.canvas.save_png(&full).map_err(|e| e.to_string())?;
                 let mut gpu = gpu;
                 if let Some((_, _, renderer)) = gpu.as_mut() {
@@ -1187,7 +1257,12 @@ impl EngineRuntime {
                 let mut variant_entries = Vec::with_capacity(variant_renders.len());
                 for (suffix, v_art) in &variant_renders {
                     let v_rel = suffixed_asset_rel(rel, suffix);
-                    let v_full = self.resolve_project_path(&v_rel)?;
+                    let v_full = self.resolve_generator_output_path(&v_rel, "art", out_dir)?;
+                    if let Some(parent) = v_full.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
                     v_art.canvas.save_png(&v_full).map_err(|e| e.to_string())?;
                     if let Some((_, _, renderer)) = gpu.as_mut() {
                         renderer.invalidate_texture(self.world.project_root.as_deref(), &v_rel);
@@ -1216,10 +1291,12 @@ impl EngineRuntime {
                 } else {
                     None
                 };
+                let art_quality = anti_slop::art2d::review_generated_art(&spec, args);
                 Ok((
                     json!({
                         "path": rel,
                         "saved_path": full.display().to_string(),
+                        "standalone": self.world.project_root.is_none(),
                         "spec_path": spec_path,
                         "width": rendered.canvas.width(),
                         "height": rendered.canvas.height(),
@@ -1227,7 +1304,8 @@ impl EngineRuntime {
                         "sheet_grid": rendered.sheet_grid,
                         "frame_count": rendered.frame_count,
                         "variants": variant_entries,
-                        "pixel_art": false
+                        "pixel_art": false,
+                        "art_quality": art_quality
                     }),
                     None,
                 ))
@@ -1240,6 +1318,7 @@ impl EngineRuntime {
                 let res = self.inspect_ui_layout_impl(args);
                 Ok((res, None))
             }
+            "inspect_models" => model_review::execute(&mut self.world, args, gpu),
             "inspect_scene_layout" => spatial::execute_inspect_scene_layout(&mut self.world, args),
             "scatter_entities" => spatial::execute_scatter_entities(&mut self.world, args),
             "set_art_direction" => anti_slop::execute_set_art_direction(self, args),
@@ -1260,6 +1339,7 @@ impl EngineRuntime {
                     "show_focus_ring": "bool",
                     "focus_color": "[r, g, b, a]",
                     "ui_scale": "f32 (default 1.0, tweenable via ui_scale)",
+                    "transition_ms": "u16, fade and button feedback, 0 instant. Set the ui_reduced_motion global to true to skip built-in UI motion.",
                     "kind": "panel|label|progress_bar|button|image|hbox|vbox|margin|scroll_container|grid_container|slider|toggle|text_input",
                     "label_fields": { "text": "string", "font_size": "f32", "color": "[r, g, b, a]", "font": "string|null", "align": "left|center|right", "wrap": "bool", "visible_chars": "u32|null", "shadow_color": "[r, g, b, a]|null", "shadow_offset": "[x, y]", "outline_color": "[r, g, b, a]|null", "outline_width": "f32" },
                     "panel_fields": { "color": "[r, g, b, a]", "gradient_bottom_color": "[r, g, b, a]|null", "border_color": "[r, g, b, a]", "border_width": "f32", "corner_radius": "f32", "chamfer": "f32 (octagonal cut corners)", "texture": "string|null", "pixel_art": "bool", "nine_slice": "[l, t, r, b]|null", "shadow_color": "[r, g, b, a]|null", "shadow_offset": "[x, y]" },
@@ -1294,7 +1374,7 @@ impl EngineRuntime {
                         "tilemap": { "tile_size": "[w, h]", "tileset": "string|null", "sheet_grid": "[cols, rows]", "pixel_art": "bool", "layer": "i32", "solid": "bool", "solid_tiles": "[u32]", "tiles": "[[col, row, id]]", "set_tiles_extras": "fill_rects: [{x0,y0,x1,y1,tile}], autotile: { nine_slice?: [tl,top,tr,l,c,r,bl,bot,br], mapping?: [16 u32], match_tiles?: [u32] }" },
                         "particles": { "emitting": "bool", "one_shot": "bool", "auto_despawn": "bool", "rate": "f32", "max_particles": "u32", "lifetime": "[min, max]", "speed": "[min, max]", "direction_deg": "f32", "spread_deg": "f32", "gravity": "[gx, gy]", "size_start": "f32", "size_end": "f32", "color_start": "[r,g,b,a]", "color_end": "[r,g,b,a]", "layer": "i32", "blend_mode": "alpha|additive", "texture": "string|null", "pixel_art": "bool", "local_space": "bool" },
                         "ui": ui_schema,
-                        "mesh": { "kind": "cube|plane|pyramid", "color": "[r, g, b, a]", "unlit": "bool" },
+                        "mesh": tools3d::engine_api_3d_section()["spawn_entity_3d_fields"]["mesh"].clone(),
                         "velocity": { "linear": "[vx, vy, vz]", "angular_deg": "[ax, ay, az]" },
                         "collider2d": { "shape": "box|circle", "radius": "f32", "half_extents": "[hw, hh]", "offset": "[ox, oy]", "is_static": "bool", "is_kinematic": "bool", "is_trigger": "bool", "is_one_way": "bool", "ccd": "bool", "restitution": "f32", "layer": "u32", "mask": "u32" },
                         "rigidbody2d": { "gravity_scale": "f32", "drag": "f32", "max_speed": "f32", "mass": "f32", "friction": "f32" },
@@ -1323,6 +1403,16 @@ impl EngineRuntime {
                         "shading_modes": ["flat", "soft_bevel", "cel", "metallic"],
                         "textures": ["none", "grain", "paper", "stone", "wood", "brushed_metal", "halftone"],
                         "blend_modes": ["normal", "multiply", "screen", "overlay", "add"],
+                        "layer_schema": {
+                            "note": "Do NOT pass top-level 'color' on ArtLayer (it is ignored and defaults to #ffffff); always set 'fill'.",
+                            "shape": "{ shape: 'circle'|'ellipse'|'rounded_box'|'capsule'|'polygon'|'bezier'|'star'|'ring'|'arc'|'union'|'smooth_union'|'subtract'|'smooth_subtract'|'intersect'|'smooth_intersect', ... }",
+                            "fill": "{ type: 'solid', color: '#rrggbb'|palette_key } | { type: 'linear_gradient', from: [x0,y0], to: [x1,y1], stops: [{ offset, color }] } | { type: 'radial_gradient', center: [cx,cy], radius, stops: [{ offset, color }] }",
+                            "shading": "{ mode: 'flat' } | { mode: 'soft_bevel', bevel_px?, specular?, rim_strength?, shadow_tint? } | { mode: 'cel', steps?, bevel_px?, softness?, specular?, rim_strength?, shadow_tint?, highlight_tint? } | { mode: 'metallic', bevel_px?, roughness? }",
+                            "texture": "{ kind: 'none'|'grain'|'paper'|'stone'|'wood'|'brushed_metal'|'halftone', amount?, scale? }",
+                            "outline": "{ width, color?, darken?, inner? }",
+                            "shadow": "{ offset: [dx,dy], blur_px, color }",
+                            "inner_ao": "{ radius_px, strength, color? }"
+                        },
                         "layer_hierarchy": { "parent": "optional parent layer name", "pivot": "[px, py] default transform pivot" },
                         "animation": {
                             "frame_count": "1..=64",
@@ -1333,7 +1423,7 @@ impl EngineRuntime {
                         "frame_overrides": ["layer_transforms", "layer_opacities", "hide_layers", "show_layers", "extra_layers"],
                         "scatters": [{ "name": "optional string", "seed": "u64", "count": "1..=512", "region": "[x, y, w, h]", "min_distance": "f32", "scale_range": "[min, max]", "rotation_range_deg": "[min, max]", "clip_to_previous": "bool", "layers": ["ArtLayer"] }],
                         "variants": [{ "suffix": "_fire", "palette": "optional palette", "color_overrides": "{ layer_or_color_key: replacement_color }", "hide_layers": ["layer"], "show_layers": ["layer"] }],
-                        "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "width": "u32", "height": "u32", "frame_size": "[fw, fh]", "sheet_grid": "[cols, rows]", "frame_count": "usize", "variants": "[{ suffix, path, saved_path, ... }]", "pixel_art": false }
+                        "output": { "path": "string", "saved_path": "string", "spec_path": "string|null", "width": "u32", "height": "u32", "frame_size": "[fw, fh]", "sheet_grid": "[cols, rows]", "frame_count": "usize", "variants": "[{ suffix, path, saved_path, ... }]", "pixel_art": false, "art_quality": "{ layer_count, has_shading, has_outline, has_texture, has_shadow_or_ao, has_gradient, flat_single_primitive, warnings }" }
                     },
                     "sfx": {
                         "tool": "generate_sfx",
@@ -1360,20 +1450,21 @@ impl EngineRuntime {
                         "write_script": "Requires { path: string, source: string }."
                     },
                     "design_and_pacing_tools": {
-                        "set_story_bible": "Lock story_bible.ron first using Verbalized Sampling (>= 5 title_candidates), teleological ending_hook, >= 3 grounded_details, and character voice rules.",
+                        "set_story_bible": "For story games choose a title from five different ideas (or preserve an explicit user title via title_from_user). Give each act a core_verb and world_change, then test the consequences.",
                         "set_pacing_spec": "Lock pacing_spec.ron before building levels: target_playtime_minutes, multi-phase tension/verb/rule_breaker arc, traversal speed-to-span math, combat TTK, economy Sources/Sinks, and progression_graph BFS.",
-                        "simulate_pacing": "Run headless Monte-Carlo pacing simulation (speedrunner/average/cautious), world-span check, .rhai monolith audit, and multi_scene_chain playtests."
+                        "simulate_pacing": "Estimate pacing from the plan and test scenes independently. Verify transitions in one verify_playtest session with scene_is assertions."
                     },
                     "quality_and_layout_tools": {
                         "set_art_direction": "Write art_direction.ron before generating assets or UI.",
                         "audit_slop": "Run static + visual anti-slop, design/narrative/pacing contracts, contrast, style-consistency, and spatial/UI quality checks.",
+                        "inspect_models": "For every 3D game build custom actor and key prop GLBs. Inspect the gameplay frame, silhouette, support, and deployed clips. Fix blockers before export.",
                         "inspect_scene_layout": "Detect floating/sunken props, collider overlaps, collider mismatches, and 2D y_sort mistakes.",
                         "scatter_entities": "Deterministic spatial scattering with min_spacing, avoid_overlap, and snap_to_surface.",
                         "validate_project": "Validate all scripts, asset paths across scenes/prefabs, and collider overlap sanity.",
                         "inspect_ui_layout": "Inspect screen-space UI rects for out-of-bounds, text overflows, and interactive/panel overlaps."
                     },
                     "recommended_workflow": [
-                        "1. Call get_engine_api, set_art_direction, set_story_bible, and set_pacing_spec before writing content.",
+                        "1. Call get_engine_api and set_art_direction. Use set_story_bible for story games and set_pacing_spec for multi-stage games.",
                         "2. Build a 1-scene Vertical Slice first (movement, win/lose, UI, audio, verify_playtest) before scaling.",
                         "3. For multi-stage/40m games, split levels into scenes/*.ron, keep tables in data/*.ron, and keep .rhai modules under ~500 lines (prefer builtin platformer2d / topdown2d / third_person3d + dialogue / quest_tracker).",
                         "4. Verify multi-scene progression and balance with simulate_pacing, validate_project, inspect_scene_layout, inspect_ui_layout, audit_slop, and verify_playtest before export_game."
@@ -1383,6 +1474,7 @@ impl EngineRuntime {
                 let mut api = api;
                 for extra in [
                     tools3d::engine_api_3d_section(),
+                    tools_video::engine_api_video_section(),
                     gameplay::engine_api_gameplay_section(),
                     composite::engine_api_composite_section(),
                     playtest::engine_api_playtest_section(),
@@ -1395,6 +1487,9 @@ impl EngineRuntime {
                 }
                 Ok((api, None))
             }
+            "create_sequence" => tools_video::handle_create_sequence(self, args),
+            "evaluate_sequence" => tools_video::handle_evaluate_sequence(self, args, gpu),
+            "export_video" => tools_video::handle_export_video(self, args, gpu),
             other => Err(format!("Unknown tool: {other}")),
         }
     }
@@ -1410,6 +1505,29 @@ impl EngineRuntime {
             .as_ref()
             .ok_or_else(|| String::from("No project loaded"))?;
         Ok(root.join(p))
+    }
+
+    pub(crate) fn resolve_generator_output_path(
+        &self,
+        rel: &str,
+        category: &str,
+        output_dir: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let trimmed = rel.trim();
+        if trimmed.is_empty() {
+            return Err(String::from("path must not be empty"));
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+        if let Some(dir) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(PathBuf::from(dir).join(p));
+        }
+        if let Some(root) = &self.world.project_root {
+            return Ok(root.join(p));
+        }
+        Ok(default_standalone_output_dir().join(category).join(p))
     }
 
     fn validate_project_impl(&self, args: &Value) -> Result<Value, String> {
@@ -2307,6 +2425,13 @@ pub(crate) fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, arg
     if let Some(scale) = args.get("scale").and_then(parse_vec3) {
         data.transform.scale = scale;
     }
+    if let Some(sh_val) = args.get("shape2d") {
+        if sh_val.is_null() {
+            data.shape2d = None;
+        } else {
+            data.shape2d = Some(tools_video::parse_shape2d(sh_val, data.shape2d.as_ref())?);
+        }
+    }
     if let Some(sp_val) = args.get("sprite") {
         if sp_val.is_null() {
             data.sprite = None;
@@ -2618,6 +2743,9 @@ pub(crate) fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, arg
             }
             if let Some(us) = ui_val.get("ui_scale").and_then(|v| v.as_f64()) {
                 ui.ui_scale = us as f32;
+            }
+            if let Some(ms) = ui_val.get("transition_ms") {
+                ui.transition_ms = ui_transition_ms(ms)?;
             }
             let kind_name = ui_val.get("kind").and_then(|v| v.as_str());
             if let Some(kn) = kind_name {
@@ -3411,27 +3539,6 @@ pub(crate) fn apply_entity_patch(world: &EngineWorld, data: &mut EntityData, arg
             data.ui = Some(ui);
         }
     }
-    if let Some(m_val) = args.get("mesh") {
-        if m_val.is_null() {
-            data.mesh = None;
-        } else {
-            let mut m = data.mesh.clone().unwrap_or_default();
-            if let Some(kind_str) = m_val.get("kind").and_then(|v| v.as_str()) {
-                m.kind = match kind_str.to_ascii_lowercase().as_str() {
-                    "plane" => MeshKind::Plane,
-                    "pyramid" => MeshKind::Pyramid,
-                    _ => MeshKind::Cube,
-                };
-            }
-            if let Some(color) = m_val.get("color").and_then(parse_color) {
-                m.color = color;
-            }
-            if let Some(unlit) = m_val.get("unlit").and_then(|v| v.as_bool()) {
-                m.unlit = unlit;
-            }
-            data.mesh = Some(m);
-        }
-    }
     if let Some(v_val) = args.get("velocity") {
         if v_val.is_null() {
             data.velocity = None;
@@ -3834,7 +3941,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "tilemap": { "type": "object" },
                     "particles": { "type": "object" },
                     "ui": { "type": "object" },
-                    "mesh": { "type": "object" },
+                    "mesh": tools3d::mesh_schema(false),
                     "terrain3d": { "type": "object" },
                     "material3d": { "type": "object" },
                     "velocity": { "type": "object" },
@@ -3883,7 +3990,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "tilemap": { "type": ["object", "null"] },
                     "particles": { "type": ["object", "null"] },
                     "ui": { "type": ["object", "null"] },
-                    "mesh": { "type": ["object", "null"] },
+                    "mesh": tools3d::mesh_schema(true),
                     "terrain3d": { "type": ["object", "null"] },
                     "material3d": { "type": ["object", "null"] },
                     "velocity": { "type": ["object", "null"] },
@@ -4064,11 +4171,12 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "generate_pixel_sprite",
-            "description": "Procedurally render a pixel-art sprite or spritesheet to PNG using built-in palettes, color ramps, geometric primitives, dithering, textures, selective outlines, symmetry, and filters, returning sheet_grid for Sprite2D.",
+            "description": "Procedurally render a pixel-art sprite or spritesheet to PNG using built-in palettes, color ramps, geometric primitives, dithering, textures, selective outlines, symmetry, and filters, returning sheet_grid for Sprite2D. Works standalone without an open game project (accepts absolute path, optional output_dir, or saves under FloprExports/sprites).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "output_dir": { "type": "string", "description": "Optional base directory for relative output paths (works with or without an open project)." },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "palette": { "type": "string", "enum": ["edg32", "pico8", "db16", "sweetie16", "db32", "gameboy"] },
@@ -4090,18 +4198,42 @@ pub fn mcp_tool_definitions() -> Value {
         tools3d::tool_definition_generate_model3d(),
         json!({
             "name": "generate_art",
-            "description": "Procedurally render stylized non-pixel HD 2D art or spritesheets to PNG using 2D SDFs, smooth-union CSG, auto-normals, cel/soft-bevel/metallic shading, surface textures, tinted outlines, and SSAA.",
+            "description": "Procedurally render stylized non-pixel HD 2D art or spritesheets to PNG using 2D SDFs, smooth-union CSG, auto-normals, cel/soft-bevel/metallic shading, surface textures, tinted outlines, and SSAA. Works standalone without an open game project (accepts absolute path, optional output_dir, or saves under FloprExports/art).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "output_dir": { "type": "string", "description": "Optional base directory for relative output paths (works with or without an open project)." },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "ssaa": { "type": "integer" },
                     "background": { "type": "string" },
                     "light_dir": { "type": "array", "items": { "type": "number" } },
                     "palette": { "type": "string", "enum": ["fantasy", "pastel", "hollow", "cyberpunk", "cozy", "cel_anime"] },
-                    "layers": { "type": "array" },
+                    "layers": {
+                        "type": "array",
+                        "description": "Ordered SDF art layers. Set color via 'fill' (never top-level 'color', which is ignored) and pair with shading, outline, texture, shadow, or inner_ao.",
+                        "items": {
+                            "type": "object",
+                            "required": ["shape"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "parent": { "type": "string" },
+                                "pivot": { "type": "array", "items": { "type": "number" } },
+                                "visible": { "type": "boolean" },
+                                "opacity": { "type": "number" },
+                                "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "overlay", "add"] },
+                                "clip_to_previous": { "type": "boolean" },
+                                "shape": { "type": "object", "description": "Tagged SDF shape, e.g. { shape: 'circle'|'ellipse'|'rounded_box'|'capsule'|'polygon'|'bezier'|'star'|'ring'|'arc'|'smooth_union'|... }" },
+                                "fill": { "type": "object", "description": "Required for non-white fill: { type: 'solid', color } or linear_gradient / radial_gradient." },
+                                "shading": { "type": "object", "description": "Shading mode: { mode: 'flat'|'soft_bevel'|'cel'|'metallic', ... }" },
+                                "texture": { "type": "object", "description": "Surface texture: { kind: 'none'|'grain'|'paper'|'stone'|'wood'|'brushed_metal'|'halftone', ... }" },
+                                "outline": { "type": "object", "description": "{ width, color?, darken?, inner? }" },
+                                "shadow": { "type": "object", "description": "{ offset: [dx, dy], blur_px, color }" },
+                                "inner_ao": { "type": "object", "description": "{ radius_px, strength, color? }" }
+                            }
+                        }
+                    },
                     "scatters": { "type": "array" },
                     "variants": { "type": "array" },
                     "frames": { "type": "array" },
@@ -4115,11 +4247,12 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "generate_sfx",
-            "description": "Procedurally synthesize stereo game sound effects (presets or multi-layer DSP/Modal/FM/Karplus-Strong recipes) to .wav or .sfx.ron, invalidate audio cache, and return audio metrics and ASCII waveform.",
+            "description": "Procedurally synthesize stereo game sound effects (presets or multi-layer DSP/Modal/FM/Karplus-Strong recipes) to .wav or .sfx.ron, invalidate audio cache, and return audio metrics and ASCII waveform. Works standalone without an open game project (accepts absolute path, optional output_dir, or saves under FloprExports/sfx).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "output_dir": { "type": "string", "description": "Optional base directory for relative output paths (works with or without an open project)." },
                     "preset": { "description": "Preset name string (e.g. 'laser', 'explosion', 'coin', 'hit', 'footstep', 'sword', 'magic') or preset object" },
                     "style": { "type": "string", "enum": ["modern", "retro"] },
                     "surface": { "type": "string", "enum": ["grass", "stone", "metal", "wood", "dirt", "snow"] },
@@ -4143,11 +4276,12 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "generate_music",
-            "description": "Procedurally compose and synthesize seamless looping stereo game music tracks (genre presets or multi-track step-sequencer patterns and drum grids) to .wav or .music.ron, invalidate audio cache, and return metrics.",
+            "description": "Procedurally compose and synthesize seamless looping stereo game music tracks (genre presets or multi-track step-sequencer patterns and drum grids) to .wav or .music.ron, invalidate audio cache, and return metrics. Works standalone without an open game project (accepts absolute path, optional output_dir, or saves under FloprExports/music).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "output_dir": { "type": "string", "description": "Optional base directory for relative output paths (works with or without an open project)." },
                     "preset": { "description": "Genre preset string ('chiptune_action', 'chiptune_adventure', 'dungeon_ambient', 'boss_synth', 'cozy_town', 'sci_fi_exploration', 'lo_fi_menu', 'dark_horror') or preset object" },
                     "bpm": { "type": "number" },
                     "root": { "type": "string" },
@@ -4252,6 +4386,7 @@ pub fn mcp_tool_definitions() -> Value {
             }
         }),
         spatial::tool_definition_scatter_entities(),
+        model_review::tool(),
         spatial::tool_definition_inspect_scene_layout(),
         anti_slop::tool_definition_set_art_direction(),
         design_pipeline::tool_definition_set_story_bible(),
@@ -4261,6 +4396,9 @@ pub fn mcp_tool_definitions() -> Value {
         composite::tool_definition_build_ui_screen(),
         composite::tool_definition_build_scene_blueprint(),
         playtest::tool_definition_verify_playtest(),
+        tools_video::video_tool_definitions()[0].clone(),
+        tools_video::video_tool_definitions()[1].clone(),
+        tools_video::video_tool_definitions()[2].clone(),
     ])
 }
 
@@ -5325,6 +5463,29 @@ mod tests {
         assert!(dir.join("assets/textures/orb.art.ron").is_file());
         assert_eq!(art.result["sheet_grid"], json!([2, 1]));
         assert_eq!(art.result["pixel_art"], json!(false));
+        assert_eq!(art.result["art_quality"]["flat_single_primitive"], json!(false));
+        assert_eq!(art.result["art_quality"]["warnings"], json!([]));
+
+        let bad_art = rt.execute_tool(
+            "generate_art",
+            &json!({
+                "path": "assets/textures/flat_mask.png",
+                "width": 64,
+                "height": 64,
+                "layers": [
+                    {
+                        "name": "mask",
+                        "color": "#ff0000",
+                        "shape": { "shape": "circle", "cx": 32.0, "cy": 32.0, "r": 24.0 }
+                    }
+                ]
+            }),
+            None,
+        );
+        assert!(bad_art.ok, "{:?}", bad_art.error);
+        assert_eq!(bad_art.result["art_quality"]["flat_single_primitive"], json!(true));
+        let bad_warns = bad_art.result["art_quality"]["warnings"].as_array().unwrap();
+        assert!(bad_warns.len() >= 2);
 
         let anim_art = rt.execute_tool(
             "generate_art",
@@ -5994,6 +6155,105 @@ mod tests {
         assert_eq!(tm.tiles[&(1, 1)], 5);
         assert_eq!(tm.tiles[&(0, 2)], 1);
         assert_eq!(tm.tiles[&(2, 0)], 9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_generators_work_without_open_project() {
+        let dir = std::env::temp_dir().join(format!(
+            "flopr_mcp_standalone_gen_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out_str = dir.display().to_string();
+
+        let mut rt = EngineRuntime::new_headless();
+        assert!(rt.world.project_root.is_none());
+
+        let px = rt.execute_tool(
+            "generate_pixel_sprite",
+            &json!({
+                "path": "standalone_gem.png",
+                "output_dir": out_str,
+                "width": 8,
+                "height": 8,
+                "palette": "pico8",
+                "ops": [{ "op": "circle", "cx": 4, "cy": 4, "radius": 3, "color": "blue" }],
+                "preview_scale": 2
+            }),
+            None,
+        );
+        assert!(px.ok, "pixel failed: {:?}", px.error);
+        assert_eq!(px.result["standalone"], true);
+        assert!(dir.join("standalone_gem.png").is_file());
+
+        let art = rt.execute_tool(
+            "generate_art",
+            &json!({
+                "path": dir.join("abs_orb.png").display().to_string(),
+                "width": 64,
+                "height": 64,
+                "ssaa": 1,
+                "layers": [{
+                    "shape": { "shape": "circle", "cx": 32.0, "cy": 32.0, "r": 20.0 },
+                    "fill": { "type": "solid", "color": "#4ecdc4" }
+                }]
+            }),
+            None,
+        );
+        assert!(art.ok, "art failed: {:?}", art.error);
+        assert_eq!(art.result["standalone"], true);
+        assert!(dir.join("abs_orb.png").is_file());
+
+        let sfx = rt.execute_tool(
+            "generate_sfx",
+            &json!({
+                "path": "coin.wav",
+                "output_dir": out_str,
+                "preset": "coin",
+                "save_spec": true
+            }),
+            None,
+        );
+        assert!(sfx.ok, "sfx failed: {:?}", sfx.error);
+        assert_eq!(sfx.result["standalone"], true);
+        assert!(dir.join("coin.wav").is_file());
+        assert!(dir.join("coin.sfx.ron").is_file());
+
+        let mus = rt.execute_tool(
+            "generate_music",
+            &json!({
+                "path": "theme.wav",
+                "output_dir": out_str,
+                "preset": "cozy_town",
+                "bars": 2
+            }),
+            None,
+        );
+        assert!(mus.ok, "music failed: {:?}", mus.error);
+        assert_eq!(mus.result["standalone"], true);
+        assert!(dir.join("theme.wav").is_file());
+
+        let m3d = rt.execute_tool(
+            "generate_model3d",
+            &json!({
+                "path": "prop_crate.glb",
+                "output_dir": out_str,
+                "script": r##"
+                    model_name("Crate");
+                    mat("wood", #{ color: "#8b5a2b", metallic: 0.0, roughness: 0.7 });
+                    add_part("box", bevel_box([0.6, 0.6, 0.6], 0.04, 1), "wood");
+                "##,
+                "preview": true,
+                "preview_mode": "single",
+                "preview_path": "prop_crate_preview.png"
+            }),
+            None,
+        );
+        assert!(m3d.ok, "model3d failed: {:?}", m3d.error);
+        assert_eq!(m3d.result["standalone"], true);
+        assert!(dir.join("prop_crate.glb").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

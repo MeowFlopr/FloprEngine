@@ -100,6 +100,7 @@ impl EngineWorld {
 
         let scaled_dt = (dt * self.time_scale.max(0.0)).max(0.0);
         if scaled_dt <= 0.0 {
+            self.step_ui_motion(dt);
             return;
         }
 
@@ -187,14 +188,16 @@ impl EngineWorld {
         self.step_tweens(scaled_dt);
         self.step_timers(scaled_dt);
         self.screen_overlay.step(scaled_dt);
+        let cinematic = self.cutscene.is_active();
         crate::cinematics::step_cutscene(self, scaled_dt);
         self.step_particles(scaled_dt);
         self.step_particles_3d(scaled_dt);
-        crate::controllers::step_third_person_controllers_3d(self, scaled_dt);
+        crate::controllers::step_third_person_controllers_3d(self, scaled_dt, cinematic);
         self.step_animators_3d(scaled_dt);
         self.step_physics_3d(scaled_dt);
-        self.step_camera_2d(scaled_dt);
+        self.step_camera_2d(scaled_dt, cinematic);
         crate::narrative::step_narrative(self, scaled_dt);
+        self.step_ui_motion(dt);
         self.snapshot_prev_collider2d_pos();
     }
 
@@ -501,6 +504,11 @@ impl EngineWorld {
         let vw = self.viewport_size[0].max(1) as f32;
         let vh = self.viewport_size[1].max(1) as f32;
         let resolved = self.resolve_all_ui_rects(vw, vh);
+        for (id, state) in &mut self.ui_motion {
+            if let Some(rect) = resolved.get(id) {
+                state.last_rect = Some(*rect);
+            }
+        }
         let mx = self.input.mouse_pos[0];
         let my = self.input.mouse_pos[1];
 
@@ -1699,7 +1707,7 @@ impl EngineWorld {
         }
     }
 
-    fn step_camera_2d(&mut self, dt: f32) {
+    fn step_camera_2d(&mut self, dt: f32, cinematic: bool) {
         let cam_info = self
             .ecs
             .query::<(&EntityMeta, &Camera)>()
@@ -1720,33 +1728,20 @@ impl EngineWorld {
         if let Some((cam_id, CameraMode::Ortho2D { .. }, follow_target, smooth, bmin, bmax)) =
             cam_info
         {
-            if let Some(target_name) = follow_target.as_deref().filter(|s| !s.trim().is_empty()) {
-                if let Some(target_id) = self.find_id_by_name(target_name) {
-                    let target_wt = self.world_transform(target_id);
-                    if let Some(&cam_ent) = self.id_to_entity.get(&cam_id) {
-                        if let Ok(mut tr) = self.ecs.get::<&mut Transform>(cam_ent) {
-                            let alpha = if smooth <= 0.0 {
-                                1.0
-                            } else {
-                                (1.0 - (-smooth * dt).exp()).clamp(0.0, 1.0)
-                            };
-                            let mut nx =
-                                tr.position[0] + (target_wt.position[0] - tr.position[0]) * alpha;
-                            let mut ny =
-                                tr.position[1] + (target_wt.position[1] - tr.position[1]) * alpha;
-                            if let Some(min_b) = bmin {
-                                nx = nx.max(min_b[0]);
-                                ny = ny.max(min_b[1]);
-                            }
-                            if let Some(max_b) = bmax {
-                                nx = nx.min(max_b[0]);
-                                ny = ny.min(max_b[1]);
-                            }
-                            tr.position[0] = nx;
-                            tr.position[1] = ny;
-                        }
-                    }
+            if !cinematic
+                && let Some(name) = follow_target.as_deref().filter(|s| !s.trim().is_empty())
+                && let Some(target_id) = self.find_id_by_name(name)
+            {
+                let target = self.world_transform(target_id).position;
+                let mut pos = self.world_transform(cam_id).position;
+                let alpha = if smooth <= 0.0 { 1.0 } else { -(-smooth * dt).exp_m1() };
+                for i in 0..2 {
+                    let lo = bmin.map_or(f32::NEG_INFINITY, |b| b[i]);
+                    let hi = bmax.map_or(f32::INFINITY, |b| b[i]);
+                    let goal = target[i].max(lo).min(hi);
+                    pos[i] = (pos[i] + (goal - pos[i]) * alpha).max(lo).min(hi);
                 }
+                self.set_camera_world_position(cam_id, pos);
             }
         }
 

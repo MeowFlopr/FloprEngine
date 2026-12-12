@@ -13,10 +13,29 @@ struct Camera3DUniform {
     fog_end_exposure: vec4<f32>,
     viewport_params: vec4<f32>,
     sky_atmosphere: vec4<f32>,
+    hdri_params: vec4<f32>,
+    vol_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> cam: Camera3DUniform;
+
+@group(0) @binding(9)
+var env_hdri_tex: texture_2d<f32>;
+
+@group(0) @binding(10)
+var env_hdri_sampler: sampler;
+
+const SKY_PI: f32 = 3.14159265359;
+
+fn dir_to_equirect_uv(dir: vec3<f32>, rot_rad: f32) -> vec2<f32> {
+    let c = cos(rot_rad);
+    let s = sin(rot_rad);
+    let d = normalize(vec3<f32>(dir.x * c - dir.z * s, dir.y, dir.x * s + dir.z * c));
+    let u = atan2(d.z, d.x) / (2.0 * SKY_PI) + 0.5;
+    let v = acos(clamp(d.y, -1.0, 1.0)) / SKY_PI;
+    return vec2<f32>(u, v);
+}
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -72,6 +91,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = u32(cam.sky_top.w + 0.5);
     if (mode == 2u) {
         return vec4<f32>(cam.sky_horizon.rgb, 1.0);
+    }
+    if (mode == 3u && cam.hdri_params.x > 0.5) {
+        let uv = dir_to_equirect_uv(dir, cam.hdri_params.y);
+        let hdri = textureSampleLevel(env_hdri_tex, env_hdri_sampler, uv, 0.0).rgb;
+        return vec4<f32>(hdri, 1.0);
     }
 
     let y = dir.y;

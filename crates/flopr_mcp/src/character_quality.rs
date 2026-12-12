@@ -96,7 +96,7 @@ impl CharacterReport {
     }
 }
 
-fn visible_targets(asset: &GltfSceneAsset) -> HashSet<usize> {
+pub(crate) fn visible_targets(asset: &GltfSceneAsset) -> HashSet<usize> {
     let mut targets = HashSet::new();
     let mut mark_chain = |mut node: usize| {
         while targets.insert(node) {
@@ -129,6 +129,13 @@ fn visible_targets(asset: &GltfSceneAsset) -> HashSet<usize> {
         }
     }
     targets
+}
+
+pub(crate) fn load_asset(world: &EngineWorld, path: &str) -> Result<GltfSceneAsset, String> {
+    let bytes = world.read_project_bytes(path).map_err(|e| e.to_string())?;
+    let base = Path::new(path).parent().unwrap_or(Path::new(""));
+    let resolver = |uri: &str| world.read_project_bytes(base.join(uri).to_str()?).ok();
+    parse_gltf_bytes(&bytes, Some(&resolver)).map_err(|e| e.to_string())
 }
 
 pub(crate) fn inspect(asset: &GltfSceneAsset) -> CharacterReport {
@@ -320,10 +327,7 @@ pub(crate) fn audit_scene(
         .query::<(&EntityMeta, &Mesh3D, Option<&Animator3D>)>()
         .iter()
     {
-        if mesh.kind != MeshKind::Asset {
-            if actor_roots.contains(&meta.id) && world.children_of(Some(meta.id)).is_empty() {
-                warnings.push(format!("Character '{}' uses a single scene primitive. Review its silhouette at gameplay distance.", meta.name));
-            }
+        if !world.is_entity_active_in_hierarchy(meta.id) || mesh.kind != MeshKind::Asset {
             continue;
         }
         let Some(path) = mesh.asset_path.as_ref() else {
@@ -339,13 +343,7 @@ pub(crate) fn audit_scene(
         ));
     }
     for (path, instances) in assets {
-        let load = || {
-            let bytes = world.read_project_bytes(&path).map_err(|e| e.to_string())?;
-            let base = Path::new(&path).parent().unwrap_or(Path::new(""));
-            let resolver = |uri: &str| world.read_project_bytes(base.join(uri).to_str()?).ok();
-            parse_gltf_bytes(&bytes, Some(&resolver)).map_err(|e| e.to_string())
-        };
-        let asset = match load() {
+        let asset = match load_asset(world, &path) {
             Ok(asset) => asset,
             Err(error) => {
                 if instances
@@ -430,6 +428,8 @@ mod tests {
         }});
         let generated = rt.execute_tool("generate_model3d", &recipe, None);
         assert!(generated.ok, "{:?}", generated.error);
+        assert_eq!(generated.result["model_quality"]["role"], "character");
+        assert!(!generated.result["model_quality"]["review"].as_array().unwrap().is_empty());
         assert_eq!(generated.result["character_quality"]["clips"]["idle"], 0);
         assert_eq!(generated.result["character_quality"]["clips"]["wave"], 1);
         assert_eq!(generated.result["animation_clips"], json!(["idle", "wave"]));
@@ -448,6 +448,8 @@ mod tests {
             )
             .ok
         );
+        let deployed = rt.execute_tool("inspect_models", &json!({}), None);
+        assert!(deployed.result["review"]["blockers"].as_array().unwrap().iter().any(|e|e.as_str().unwrap().contains("Fold: Single primitive")));
         let audit = rt.execute_tool("audit_slop", &json!({}), None);
         assert_eq!(
             audit.result["metrics"]["character_models"][path]["clips"],

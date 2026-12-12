@@ -6,9 +6,12 @@ use crate::sim_seq::apply_input_step;
 use flopr_core::{Dialogue, EngineWorld, EntityMeta, Mesh3D, Sprite2D, Terrain3D, TileMap2D};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
+
+mod story_quality;
+pub(crate) mod story;
 
 pub(crate) const BANNED_TITLE_PHRASES: &[&str] = &[
     "echoes of",
@@ -85,8 +88,12 @@ pub struct TitleCandidate {
 pub struct StoryAct {
     pub name: String,
     pub summary: String,
+    pub goal: String,
+    pub obstacle: String,
+    pub cost: String,
     pub core_verb: String,
     pub world_change: String,
+    pub outcomes: Vec<story::Outcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +123,7 @@ impl Default for CharacterVoice {
 #[serde(default)]
 pub struct StoryBibleSpec {
     pub title: String,
+    pub title_from_user: bool,
     pub title_candidates: Vec<TitleCandidate>,
     pub genre_tone: String,
     pub premise: String,
@@ -261,44 +269,8 @@ pub(crate) fn validate_story_bible(spec: &StoryBibleSpec) -> (Vec<String>, Vec<S
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    if spec.title.trim().is_empty() {
-        errors.push(String::from("story_bible.title must not be empty"));
-    } else if let Some(pat) = contains_banned_title(&spec.title) {
-        errors.push(format!(
-            "story_bible.title '{}' matches cliché/placeholder pattern '{pat}'; pick a concrete, grounded title",
-            spec.title
-        ));
-    }
-
-    let unique_titles: HashSet<String> = spec
-        .title_candidates
-        .iter()
-        .map(|c| c.title.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if unique_titles.len() < 5 {
-        errors.push(format!(
-            "Verbalized Sampling requires at least 5 distinct title_candidates (got {})",
-            unique_titles.len()
-        ));
-    }
-
-    if spec.ending_hook.trim().is_empty() {
-        errors.push(String::from("story_bible.ending_hook must define the climax/resolution before writing scenes"));
-    }
-    if spec.central_conflict.trim().is_empty() {
-        warnings.push(String::from("story_bible.central_conflict is empty"));
-    }
-    let non_empty_details = spec
-        .grounded_details
-        .iter()
-        .filter(|d| !d.trim().is_empty())
-        .count();
-    if non_empty_details < 3 {
-        errors.push(format!(
-            "story_bible.grounded_details requires at least 3 concrete physical world details (got {non_empty_details})"
-        ));
-    }
+    story_quality::validate(spec, &mut errors, &mut warnings);
+    story::validate_bindings(spec, &mut errors, &mut warnings);
 
     for ch in &spec.characters {
         if let Some(bad) = contains_banned_character(&ch.name) {
@@ -354,7 +326,7 @@ pub(crate) fn execute_set_story_bible(
         .unwrap_or(true);
     if sync_name && let Some(cfg) = runtime.world.project_config.as_mut() {
         cfg.name = spec.title.clone();
-        let _ = runtime.world.save_project_config();
+        runtime.world.save_project_config().map_err(|e| e.to_string())?;
     }
 
     Ok((
@@ -404,7 +376,9 @@ fn analyze_progression_graph(
     for node in &graph.scenes {
         let p = node.path.trim().replace('\\', "/");
         if !p.is_empty() {
-            node_map.insert(p.clone(), node);
+            if node_map.insert(p.clone(), node).is_some() {
+                blockers.push(format!("Duplicate progression scene '{p}'"));
+            }
             if let Some(root) = project_root
                 && !root.join(&p).is_file()
                 && !missing_files.contains(&p)
@@ -436,42 +410,49 @@ fn analyze_progression_graph(
         missing_files.push(start.clone());
     }
 
-    let mut reachable: BTreeSet<String> = BTreeSet::new();
-    let mut flags: BTreeSet<String> = BTreeSet::new();
-    if node_map.contains_key(&start) {
-        reachable.insert(start.clone());
+    if !node_map.contains_key(&start) {
+        blockers.push(format!("Unknown progression start scene '{start}'"));
     }
-
-    for _ in 0..=node_map.len() {
-        let mut changed = false;
-        let current_reachable: Vec<String> = reachable.iter().cloned().collect();
-        for sp in current_reachable {
-            let Some(node) = node_map.get(&sp) else {
-                continue;
-            };
-            if !node.requires_flags.iter().all(|f| flags.contains(f.trim())) {
-                continue;
-            }
-            for g in &node.grants_flags {
-                let gt = g.trim().to_string();
-                if !gt.is_empty() && flags.insert(gt) {
-                    changed = true;
-                }
-            }
-            for nxt in &node.next_scenes {
-                let np = nxt.trim().replace('\\', "/");
-                if !np.is_empty() && node_map.contains_key(&np) {
-                    let can_enter = node_map
-                        .get(&np)
-                        .is_some_and(|n| n.requires_flags.iter().all(|f| flags.contains(f.trim())));
-                    if can_enter && reachable.insert(np) {
-                        changed = true;
-                    }
-                }
+    for (path, node) in &node_map {
+        for next in &node.next_scenes {
+            if !node_map.contains_key(&next.trim().replace('\\', "/")) {
+                blockers.push(format!("Unknown progression link '{path}' -> '{next}'"));
             }
         }
-        if !changed {
+    }
+
+    // A route may revisit a scene with new keys, but cannot borrow keys from another route.
+    let victory: BTreeSet<_> = graph.victory_flags.iter().map(|s| s.trim())
+        .filter(|s| !s.is_empty()).collect();
+    let relevant: HashSet<_> = node_map.values().flat_map(|n| &n.requires_flags)
+        .map(|s| s.trim()).chain(victory.iter().copied()).collect();
+    let mut reachable = BTreeSet::new();
+    let mut collected = BTreeSet::new();
+    let mut won = victory.is_empty();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([(start, BTreeSet::new())]);
+    while let Some((path, mut flags)) = queue.pop_front() {
+        let Some(node) = node_map.get(&path) else { continue };
+        if node.requires_flags.iter().any(|f| !flags.contains(f.trim())) {
+            continue;
+        }
+        flags.extend(node.grants_flags.iter().map(|s| s.trim())
+            .filter(|s| !s.is_empty() && relevant.contains(s)));
+        if !seen.insert((path.clone(), flags.clone())) {
+            continue;
+        }
+        if seen.len() > 32_768 {
+            blockers.push("Progression analysis incomplete: exceeded 32768 scene/flag states".into());
+            return (Vec::new(), missing_files, Vec::new());
+        }
+        reachable.insert(path);
+        collected.extend(flags.iter().copied());
+        won |= victory.is_subset(&flags);
+        if won && reachable.len() == node_map.len() {
             break;
+        }
+        for next in &node.next_scenes {
+            queue.push_back((next.trim().replace('\\', "/"), flags.clone()));
         }
     }
 
@@ -491,13 +472,15 @@ fn analyze_progression_graph(
         .victory_flags
         .iter()
         .map(|f| f.trim().to_string())
-        .filter(|f| !f.is_empty() && !flags.contains(f))
+        .filter(|f| !f.is_empty() && !collected.contains(f.as_str()))
         .collect();
     if !missing_victory.is_empty() {
         blockers.push(format!(
             "Victory flags cannot be reached in progression_graph: {}",
             missing_victory.join(", ")
         ));
+    } else if !won {
+        blockers.push("Victory flags cannot be collected together on any one route".into());
     }
     if !missing_files.is_empty() {
         warnings.push(format!(
@@ -898,7 +881,7 @@ pub(crate) fn execute_simulate_pacing(
         let saved_path = runtime.world.active_scene_path.clone();
         let dt = args.get("dt").and_then(|v| v.as_f64()).unwrap_or(1.0 / 60.0) as f32;
 
-        for (idx, leg) in chain.iter().enumerate() {
+        let run = chain.iter().enumerate().try_for_each(|(idx, leg)| -> Result<(), String> {
             let scene_rel = leg
                 .get("scene_path")
                 .and_then(|v| v.as_str())
@@ -908,10 +891,10 @@ pub(crate) fn execute_simulate_pacing(
                 .world
                 .load_scene_file(full)
                 .map_err(|e| e.to_string())?;
+            let errors_before = runtime.world.logged_error_count();
             runtime.scripts.reset_runtime();
             runtime.scripts.reload_if_changed(&mut runtime.world);
             runtime.start_play();
-            let pre_log_len = runtime.world.logs.len();
             let start_pos = snapshot_positions(&runtime.world);
             let mut tracker = PhaseTracker::default();
 
@@ -959,11 +942,16 @@ pub(crate) fn execute_simulate_pacing(
                         &start_pos,
                         &start_pos,
                         &tracker,
-                        pre_log_len,
+                        errors_before,
                     ) {
                         leg_failures.push(err);
                     }
                 }
+            }
+            if runtime.world.logged_error_count() > errors_before
+                && !leg_failures.iter().any(|e| e.starts_with("no_error_logs:"))
+            {
+                leg_failures.push(format!("Runtime error while checking '{scene_rel}'"));
             }
             if !leg_failures.is_empty() {
                 chain_passed = false;
@@ -977,11 +965,13 @@ pub(crate) fn execute_simulate_pacing(
                 "failures": leg_failures,
             }));
             runtime.stop_play();
-        }
+            Ok(())
+        });
         runtime.world.load_scene_data(&saved_scene);
         runtime.world.active_scene_path = saved_path;
         runtime.scripts.reset_runtime();
         runtime.scripts.reload_if_changed(&mut runtime.world);
+        run?;
     }
 
     let passed = analysis.blockers.is_empty() && chain_passed;
@@ -998,6 +988,7 @@ pub(crate) fn execute_simulate_pacing(
             "monolithic_scripts": monolithic_scripts,
             "script_files": script_files,
             "analysis": analysis,
+            "chain_mode": "independent_scenes",
             "multi_scene_chain": chain_results,
         }),
         None,
@@ -1006,6 +997,8 @@ pub(crate) fn execute_simulate_pacing(
 
 #[derive(Default)]
 pub(crate) struct DesignAuditMetrics {
+    pub story_outcomes: usize,
+    pub story_acts: usize,
     pub has_story_bible: bool,
     pub has_pacing_spec: bool,
     pub max_script_lines: usize,
@@ -1098,6 +1091,16 @@ pub(crate) fn audit_design_and_narrative(
                 let (sb_errs, sb_warns) = validate_story_bible(&sb);
                 blockers.extend(sb_errs);
                 warnings.extend(sb_warns);
+                m.story_acts = sb.acts.len();
+                m.story_outcomes = sb.acts.iter().map(|a| a.outcomes.len()).sum();
+                if sb.acts.iter().any(|a| a.outcomes.len() >= 2)
+                    && world.ecs.query::<&Dialogue>().iter().next().is_none()
+                {
+                    warnings.push(String::from(
+                        "story_bible.ron defines branching act outcomes, but the scene has zero Dialogue components: wire native Dialogue + dialogue_start/dialogue_choose instead of ad-hoc UI text",
+                    ));
+                }
+                story::audit_dialogues(world, &sb, blockers, warnings);
                 for ch in sb.characters {
                     max_words_by_speaker.insert(ch.name.trim().to_lowercase(), ch.max_words.max(1));
                 }
@@ -1172,11 +1175,12 @@ pub(crate) fn audit_design_and_narrative(
 pub(crate) fn tool_definition_set_story_bible() -> Value {
     json!({
         "name": "set_story_bible",
-        "description": "Define and persist story_bible.ron using Verbalized Sampling (>= 5 title_candidates), teleological ending_hook, >= 3 concrete grounded_details, story acts, and character voice constraints (rejecting AI-slop titles/names).",
+        "description": "For story games, connect the player's actions to consequences. Pick a title from five distinct ideas or preserve a user's explicit title. Include the ending and three distinct physical details.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "title": { "type": "string" },
+                "title_from_user": { "type": "boolean", "description": "True only when the user explicitly supplied this exact title. No alternatives needed." },
                 "title_candidates": {
                     "type": "array",
                     "items": {
@@ -1184,7 +1188,7 @@ pub(crate) fn tool_definition_set_story_bible() -> Value {
                         "properties": {
                             "title": { "type": "string" },
                             "typicality": { "type": "string" },
-                            "note": { "type": "string" }
+                            "note": { "type": "string", "description": "Which playable moment gives this title meaning?" }
                         },
                         "required": ["title"]
                     }
@@ -1194,12 +1198,15 @@ pub(crate) fn tool_definition_set_story_bible() -> Value {
                 "ending_hook": { "type": "string" },
                 "central_conflict": { "type": "string" },
                 "grounded_details": { "type": "array", "items": { "type": "string" } },
-                "acts": { "type": "array", "items": { "type": "object" } },
-                "characters": { "type": "array", "items": { "type": "object" } },
+                "acts": story::act_schema(),
+                "characters": { "type": "array", "items": { "type": "object", "properties": {
+                    "name": {"type":"string"}, "role": {"type":"string"}, "voice_rules": {"type":"string"},
+                    "subtext": {"type":"string"}, "max_words": {"type":"integer","minimum":1}
+                }}},
                 "forbidden_cliches": { "type": "array", "items": { "type": "string" } },
                 "sync_project_name": { "type": "boolean" }
             },
-            "required": ["title", "title_candidates", "ending_hook", "grounded_details"]
+            "required": ["title", "ending_hook", "grounded_details"]
         }
     })
 }
@@ -1233,7 +1240,7 @@ pub(crate) fn tool_definition_simulate_pacing() -> Value {
                 "pacing_spec": { "type": "object" },
                 "runs": { "type": "integer" },
                 "dt": { "type": "number" },
-                "multi_scene_chain": { "type": "array", "items": { "type": "object" } }
+                "multi_scene_chain": { "type": "array", "items": { "type": "object" }, "description": "Each scene starts independently. Use verify_playtest with scene_is assertions to test real transitions and state carried between scenes." }
             }
         }
     })
@@ -1483,6 +1490,70 @@ mod tests {
         assert!(blockers.iter().any(|b| b.contains("ghost_level.ron")));
         assert!(warnings.iter().any(|w| w.contains("monolithic")));
         assert!(warnings.iter().any(|w| w.contains("Verbose dialogue node")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_design_flags_branching_outcomes_without_dialogue_component() {
+        let dir = temp_project_dir("branch_no_dialogue");
+        let mut rt = EngineRuntime::new_headless();
+        rt.world.project_root = Some(dir.clone());
+        let sb_args = json!({
+            "title": "Одно место",
+            "title_candidates": [
+                { "title": "Одно место", "note": "В лодке помещается только один пассажир" },
+                { "title": "Врач или скрипач", "note": "Выбор у причала" },
+                { "title": "До рассвета", "note": "Врач должен успеть до рассвета" },
+                { "title": "Пустой причал", "note": "Оставшийся смотрит вслед" },
+                { "title": "Фонарь на корме", "note": "Лодка уходит в темноту" }
+            ],
+            "central_conflict": "В лодке одно место",
+            "ending_hook": "Уехавший спасает село или играет бал",
+            "grounded_details": ["мокрый канат", "одно весло", "красная корма"],
+            "acts": [{
+                "name": "Переправа",
+                "goal": "Перевезти пассажира",
+                "obstacle": "В лодке одно место",
+                "cost": "Второй останется на берегу",
+                "core_verb": "Выбрать",
+                "world_change": "Лодка отчаливает к другому берегу",
+                "outcomes": [
+                    { "id": "doc", "checks": [{ "type": "global_equals", "key": "choice", "value": 1 }] },
+                    { "id": "fiddler", "checks": [{ "type": "global_equals", "key": "choice", "value": 2 }] }
+                ]
+            }]
+        });
+        execute_set_story_bible(&mut rt, &sb_args).unwrap();
+
+        let mut blockers = Vec::new();
+        let mut warnings = Vec::new();
+        audit_design_and_narrative(&rt.world, &mut blockers, &mut warnings);
+        assert!(
+            warnings.iter().any(|w| w.contains("zero Dialogue components")),
+            "expected warning for missing Dialogue component, got {warnings:?}"
+        );
+
+        let mut npc = EntityData::new_empty(0, "Boatman");
+        npc.dialogue = Some(Dialogue {
+            start_node: String::from("ask"),
+            nodes: vec![DialogueNode {
+                id: String::from("ask"),
+                speaker: String::from("Лодочник"),
+                text: String::from("Кого везём?"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        rt.world.spawn_from_data(npc);
+
+        blockers.clear();
+        warnings.clear();
+        audit_design_and_narrative(&rt.world, &mut blockers, &mut warnings);
+        assert!(
+            !warnings.iter().any(|w| w.contains("zero Dialogue components")),
+            "unexpected missing-Dialogue warning once Dialogue exists: {warnings:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

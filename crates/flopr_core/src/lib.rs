@@ -10,7 +10,9 @@ pub mod narrative;
 pub mod pack;
 pub mod physics;
 pub mod scene3d;
+pub mod shape2d;
 pub mod tilemap_tools;
+pub mod ui_motion;
 pub mod world;
 
 pub use cinematics::*;
@@ -22,6 +24,7 @@ pub use narrative::*;
 pub use pack::*;
 pub use physics::*;
 pub use scene3d::*;
+pub use shape2d::*;
 pub use tilemap_tools::*;
 pub use world::*;
 

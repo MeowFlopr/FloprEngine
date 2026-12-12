@@ -1317,6 +1317,12 @@ pub struct UiElement {
     pub focus_color: Option<[f32; 4]>,
     #[serde(default = "default_one")]
     pub ui_scale: f32,
+    #[serde(default, skip_serializing_if = "is_instant_ui")]
+    pub transition_ms: u16,
+}
+
+fn is_instant_ui(ms: &u16) -> bool {
+    *ms == 0
 }
 
 impl Default for UiElement {
@@ -1343,6 +1349,7 @@ impl Default for UiElement {
             show_focus_ring: true,
             focus_color: None,
             ui_scale: 1.0,
+            transition_ms: 0,
         }
     }
 }
@@ -2078,6 +2085,8 @@ pub struct EntityData {
     pub prefab_source: Option<String>,
     pub transform: Transform,
     pub sprite: Option<Sprite2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape2d: Option<crate::shape2d::Shape2D>,
     #[serde(default)]
     pub animation: Option<SpriteAnimation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2143,6 +2152,7 @@ impl EntityData {
             prefab_source: None,
             transform: Transform::default(),
             sprite: None,
+            shape2d: None,
             animation: None,
             anim_player: None,
             tilemap: None,
@@ -2205,6 +2215,10 @@ pub struct SceneData {
     pub post_process: PostProcessSettings,
     #[serde(default)]
     pub env3d: Environment3D,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialogue_ui: Option<crate::DialogueUiBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interact_prompt_ui: Option<String>,
     pub entities: Vec<EntityData>,
 }
 
@@ -2218,6 +2232,8 @@ impl Default for SceneData {
             light2d_ambient: None,
             post_process: PostProcessSettings::default(),
             env3d: Environment3D::default(),
+            dialogue_ui: None,
+            interact_prompt_ui: None,
             entities: Vec::new(),
         }
     }

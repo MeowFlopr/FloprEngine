@@ -488,7 +488,8 @@ impl Default for Dialogue {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DialogueUiBinding {
     pub root_ui: Option<String>,
     pub speaker_ui: Option<String>,

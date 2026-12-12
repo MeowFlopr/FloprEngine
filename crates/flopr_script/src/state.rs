@@ -60,6 +60,23 @@ pub(crate) enum EntityMutation {
     SetMaterialPbr3D(u64, f32, f32),
     SetMaterialSurface3D(u64, f32, f32, f32, f32),
     SetLight3DIntensity(u64, f32),
+    SetLight3DColor(u64, [f32; 3]),
+    SetEnv3DDof {
+        enabled: bool,
+        focus_distance: f32,
+        focus_range: f32,
+        bokeh_radius: f32,
+    },
+    SetEnv3DVolumetric {
+        intensity: f32,
+        anisotropy: f32,
+    },
+    SetEnv3DColorGrade {
+        temperature: f32,
+        tint: f32,
+        saturation: f32,
+        contrast: f32,
+    },
 }
 
 pub(crate) enum CinematicMutation {
@@ -286,6 +303,7 @@ pub(crate) struct SharedScriptFrame {
     pub pending_scene_load: Option<String>,
     pub pending_additive_scenes: Vec<String>,
     pub pending_scene_unloads: Vec<String>,
+    pub skip_scene_transition: bool,
     pub pending_scene_transition: Option<(String, f32, [f32; 4])>,
     pub is_transitioning: bool,
     pub is_cutscene_active: bool,
@@ -363,6 +381,7 @@ pub(crate) struct ScriptFrameOutput {
     pub pending_scene_load: Option<String>,
     pub pending_additive_scenes: Vec<String>,
     pub pending_scene_unloads: Vec<String>,
+    pub skip_scene_transition: bool,
     pub pending_scene_transition: Option<(String, f32, [f32; 4])>,
     pub cinematic_mutations: Vec<CinematicMutation>,
     pub gameplay_mutations: Vec<GameplayMutation>,
@@ -437,6 +456,7 @@ impl SharedScriptFrame {
             pending_scene_load: self.pending_scene_load.take(),
             pending_additive_scenes: std::mem::take(&mut self.pending_additive_scenes),
             pending_scene_unloads: std::mem::take(&mut self.pending_scene_unloads),
+            skip_scene_transition: std::mem::take(&mut self.skip_scene_transition),
             pending_scene_transition: self.pending_scene_transition.take(),
             cinematic_mutations: std::mem::take(&mut self.cinematic_mutations),
             gameplay_mutations: std::mem::take(&mut self.gameplay_mutations),

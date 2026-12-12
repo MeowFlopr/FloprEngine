@@ -1,7 +1,6 @@
 use crate::EngineRuntime;
 use flopr_core::{
-    AnimationPlayer, Animator3D, Collider2D, Dialogue, EngineWorld, EntityMeta, Material3D, Mesh3D,
-    MeshKind, ParticleEmitter2D, ParticleEmitter3D, Sprite2D, SpriteAnimation, UiElement,
+    AnimationPlayer, Animator3D, Collider2D, Dialogue, EngineWorld, EntityMeta, ParticleEmitter2D, ParticleEmitter3D, Sprite2D, SpriteAnimation, UiElement,
     UiKind, ViewMode, parse_gltf_bytes,
 };
 use flopr_mesh::spec::Model3DSpec;
@@ -10,6 +9,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+
+pub(crate) mod art2d;
+mod motion;
 
 fn default_bg_hex() -> String {
     String::from("#14171c")
@@ -90,6 +92,8 @@ pub struct MotionBudgetContract {
     pub require_character_animations: bool,
     #[serde(default = "default_true")]
     pub require_scene_transitions: bool,
+    #[serde(default)]
+    pub require_camera_motion: bool,
 }
 
 impl Default for MotionBudgetContract {
@@ -98,6 +102,7 @@ impl Default for MotionBudgetContract {
             require_ui_transitions: true,
             require_character_animations: true,
             require_scene_transitions: true,
+            require_camera_motion: false,
         }
     }
 }
@@ -118,6 +123,8 @@ pub struct ArtDirectionSpec {
     pub forbidden_patterns: Vec<String>,
     #[serde(default)]
     pub motion_budget: MotionBudgetContract,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub models: Vec<crate::model_review::ModelPlan>,
     #[serde(default = "default_scale_unit")]
     pub scale_unit: String,
     #[serde(default)]
@@ -195,6 +202,7 @@ pub(crate) fn execute_set_art_direction(
     let mut spec: ArtDirectionSpec = serde_json::from_value(args.clone())
         .map_err(|e| format!("Invalid art_direction spec: {e}"))?;
 
+    crate::model_review::validate(&spec.models)?;
     let arch_norm = spec.ui_archetype.trim().to_ascii_lowercase();
     if arch_norm.is_empty()
         || matches!(
@@ -491,6 +499,8 @@ fn audit_ui_craft(
     let mut left_elem_count = 0usize;
 
     const PLACEHOLDER_COPY: &[&str] = &[
+        "untitled",
+        "newfloprgame",
         "platformer showcase",
         "exploration showcase",
         "tech demo",
@@ -502,7 +512,7 @@ fn audit_ui_craft(
 
     let mut elements: Vec<(u64, String, UiElement)> = Vec::new();
     for (meta, ui) in world.ecs.query::<(&EntityMeta, &UiElement)>().iter() {
-        if ui.visible && world.is_entity_active_in_hierarchy(meta.id) {
+        if ui.visible && world.ui_is_visible(meta.id) {
             elements.push((meta.id, meta.name.clone(), ui.clone()));
         }
     }
@@ -579,7 +589,7 @@ fn audit_ui_craft(
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     label_sizes.push(*font_size);
-                    let lower = trimmed.to_ascii_lowercase();
+                    let lower = trimmed.to_lowercase();
                     for &ph in PLACEHOLDER_COPY {
                         if lower.contains(ph) && !summary.placeholder_copy_hits.iter().any(|s| s == ph) {
                             summary.placeholder_copy_hits.push(ph.to_string());
@@ -875,10 +885,6 @@ pub(crate) fn execute_audit_slop(
                     .sum();
                 if tri_count < 80 {
                     low_detail_glb_models += 1;
-                    warnings.push(format!(
-                        "Low-detail 3D model '{}' ({tri_count} triangles < 80)",
-                        gf.file_name().and_then(|s| s.to_str()).unwrap_or("model.glb"),
-                    ));
                 }
             }
         }
@@ -889,40 +895,9 @@ pub(crate) fn execute_audit_slop(
         ));
     }
 
-    if runtime.world.view_mode == ViewMode::Mode3D {
-        let mut raw_untextured_primitives = 0usize;
-        for (meta, mesh, mat_opt) in runtime
-            .world
-            .ecs
-            .query::<(&EntityMeta, &Mesh3D, Option<&Material3D>)>()
-            .iter()
-        {
-            if !runtime.world.is_entity_active_in_hierarchy(meta.id)
-                || mesh.kind == MeshKind::Asset
-                || mesh.kind == MeshKind::Plane
-                || meta.tag.eq_ignore_ascii_case("ground")
-                || meta.tag.eq_ignore_ascii_case("floor")
-                || meta.tag.eq_ignore_ascii_case("terrain")
-                || meta.tag.eq_ignore_ascii_case("trigger")
-            {
-                continue;
-            }
-            let has_tex = mat_opt.is_some_and(|m| {
-                m.albedo_texture.is_some()
-                    || m.normal_texture.is_some()
-                    || m.metallic_roughness_texture.is_some()
-                    || m.pattern != flopr_core::MaterialPattern3D::None
-            });
-            if !has_tex {
-                raw_untextured_primitives += 1;
-            }
-        }
-        if raw_untextured_primitives >= 4 {
-            warnings.push(format!(
-                "{raw_untextured_primitives} active 3D entities use raw untextured primitive meshes instead of crafted .glb models"
-            ));
-        }
-    }
+    let review = crate::model_review::review(&mut runtime.world, art_spec.as_ref().map_or(&[], |a| a.models.as_slice()), [vw as u32, vh as u32]);
+    blockers.extend(review.blockers.iter().cloned());
+    warnings.extend(review.warnings.iter().cloned());
 
     let require_motion = art_spec.as_ref().is_some_and(|s| s.motion_budget.require_character_animations);
     let characters = crate::character_quality::audit_scene(&runtime.world, require_motion, &mut blockers, &mut warnings);
@@ -1055,7 +1030,8 @@ pub(crate) fn execute_audit_slop(
     }
 
     let mut scripts_checked = 0usize;
-    let mut script_motion_hits = 0usize;
+    let mut hints = motion::MotionHints::default();
+    let mut direct_loads = Vec::new();
     if let Some(root) = &runtime.world.project_root {
         let scripts_dir = root.join("scripts");
         let mut rhai_files = Vec::new();
@@ -1065,32 +1041,57 @@ pub(crate) fn execute_audit_slop(
             if let Ok(src) = fs::read_to_string(&sf) {
                 corpus.push_str(&extract_rhai_string_literals(&src));
                 corpus.push('\n');
-                for pat in [
-                    "tween(",
-                    "tween_",
-                    "play_anim",
-                    "crossfade_anim",
-                    "transition_to_scene",
-                    "fade_in",
-                    "fade_out",
-                    "fade_screen",
-                    "wipe_screen",
-                    "set_letterbox",
-                    "cutscene_play",
-                    "camera_shake",
-                    "set_ui_alpha",
-                    "set_ui_offset",
-                ] {
-                    if src.contains(pat) {
-                        script_motion_hits += 1;
-                    }
+                let mut file = motion::MotionHints::default();
+                file.scan(&src);
+                hints.ui |= file.ui;
+                hints.hits += file.hits;
+                hints.gameplay_feedback |= file.gameplay_feedback;
+                hints.scene_loads_any |= file.scene_loads_any;
+                if file.cut {
+                    direct_loads.push(sf.strip_prefix(root).unwrap_or(&sf).to_string_lossy().to_string());
                 }
             }
         }
     }
-    if scripts_checked > 0 && script_motion_hits == 0 {
+    let mut transition_widgets = 0;
+    let mut instant_buttons = 0;
+    for ui in runtime.world.ecs.query::<&UiElement>().iter() {
+        if ui.transition_ms > 0 {
+            transition_widgets += 1;
+        } else if matches!(ui.kind, UiKind::Button { .. }) {
+            instant_buttons += 1;
+        }
+    }
+    if let Some(contract) = &art_spec {
+        if contract.motion_budget.require_ui_transitions && instant_buttons > 0 && !hints.ui {
+            warnings.push(format!("{instant_buttons} button(s) lack transition_ms and no UI tween was found. Verify motion or opt into instant UI."));
+        }
+        if !contract.motion_budget.require_scene_transitions && hints.scene_loads_any {
+            warnings.push(String::from(
+                "art_direction.motion_budget.require_scene_transitions is false, but scripts call load_scene/transition_to_scene: enable require_scene_transitions and verify scene_fade on transitions and restarts.",
+            ));
+        }
+    }
+    if !direct_loads.is_empty() {
+        direct_loads.sort();
+        warnings.push(format!(
+            "Direct load_scene calls in {}. Include restarts in verify_playtest. Use transition_to_scene(path) and assert scene_fade or document an intentional_cut.",
+            direct_loads.join(", ")
+        ));
+    }
+    if scripts_checked > 0 && hints.hits == 0 && transition_widgets == 0 {
         warnings.push(String::from(
             "Zero tweens, camera shakes, animations, or UI/scene transitions used in Rhai scripts",
+        ));
+    }
+    if runtime.world.view_mode == ViewMode::Mode2D
+        && scripts_checked > 0
+        && anim_count == 0
+        && particle_count == 0
+        && !hints.gameplay_feedback
+    {
+        warnings.push(String::from(
+            "Zero 2D gameplay motion or feedback (no SpriteAnimation, particles, entity tweens, or camera_shake — a startup UI fade alone is insufficient)",
         ));
     }
 
@@ -1163,6 +1164,7 @@ pub(crate) fn execute_audit_slop(
             "{untextured_sprites} untextured solid-color Sprite2D rectangles in gameplay layer"
         ));
     }
+    let art2d = art2d::audit_2d_sprites(&runtime.world, &mut warnings);
 
     let design_metrics =
         crate::design_pipeline::audit_design_and_narrative(&runtime.world, &mut blockers, &mut warnings);
@@ -1202,6 +1204,7 @@ pub(crate) fn execute_audit_slop(
         "total_materials": total_materials,
         "un_animated_chars_3d": characters.without_motion,
         "character_models": characters.models,
+        "model_review": review,
         "floating_props": layout_summary.floating_props,
         "overlapping_props": layout_summary.overlapping_props,
         "collider_mismatches": layout_summary.collider_mismatches,
@@ -1209,9 +1212,16 @@ pub(crate) fn execute_audit_slop(
         "animated_entities": anim_count,
         "particle_emitters": particle_count,
         "scripts_checked": scripts_checked,
-        "script_motion_hits": script_motion_hits,
+        "script_motion_hits": hints.hits,
+        "script_gameplay_feedback": hints.gameplay_feedback,
+        "direct_scene_load_scripts": direct_loads,
+        "transition_widgets": transition_widgets,
+        "motion_check": "verify_playtest reports motion_budget from real frames. Set enforce_motion_budget to require coverage.",
         "narrative_cliche_hits": narrative_cliche_hits,
         "mixed_2d_art_styles": mixed_2d_art_styles,
+        "monochrome_2d_sprites": art2d.monochrome_sprites,
+        "monochrome_2d_textures": art2d.monochrome_textures,
+        "textured_2d_sprites": art2d.textured_sprites,
         "root_entities": root_entities,
         "group_entities": group_entities,
         "untextured_sprites": untextured_sprites,
@@ -1221,6 +1231,8 @@ pub(crate) fn execute_audit_slop(
     }
     let design_json = json!({
         "has_story_bible": design_metrics.has_story_bible,
+        "story_acts": design_metrics.story_acts,
+        "story_outcomes": design_metrics.story_outcomes,
         "has_pacing_spec": design_metrics.has_pacing_spec,
         "max_script_lines": design_metrics.max_script_lines,
         "monolithic_scripts": design_metrics.monolithic_scripts,
@@ -1279,12 +1291,14 @@ pub(crate) fn tool_definition_set_art_direction() -> Value {
                     }
                 },
                 "forbidden_patterns": { "type": "array", "items": { "type": "string" } },
+                "models": crate::model_review::schema(),
                 "motion_budget": {
                     "type": "object",
                     "properties": {
                         "require_ui_transitions": { "type": "boolean" },
                         "require_character_animations": { "type": "boolean" },
-                        "require_scene_transitions": { "type": "boolean" }
+                        "require_scene_transitions": { "type": "boolean" },
+                        "require_camera_motion": { "type": "boolean" }
                     }
                 },
                 "scale_unit": { "type": "string" },
@@ -1298,7 +1312,7 @@ pub(crate) fn tool_definition_set_art_direction() -> Value {
 pub(crate) fn tool_definition_audit_slop() -> Value {
     json!({
         "name": "audit_slop",
-        "description": "Audit the current project against Anti-AI-Slop quality gates: art_direction.ron, story_bible.ron, pacing_spec.ron progression/TTK/economy math, cross-hierarchy UI panel/widget overlaps, bordered/borderless dark SaaS cards, left-rail SaaS title templates, label/button backdrop contrast, hoverless buttons, flat typographic hierarchy, placeholder/showcase copy, mixed 2D pixel/vector sprite styles, LLM-speak cliche titles/dialogue, verbose dialogue nodes, monolithic .rhai scripts (>750L), broken scene transitions, 3D model resolution & roughness variety, animation/tween/cinematic usage, and scene hierarchy.",
+        "description": "Audit the current project against Anti-AI-Slop quality gates: art_direction.ron, story_bible.ron, pacing_spec.ron progression/TTK/economy math, cross-hierarchy UI panel/widget overlaps, bordered/borderless dark SaaS cards, left-rail SaaS title templates, label/button backdrop contrast, hoverless buttons, flat typographic hierarchy, placeholder/showcase copy, mixed 2D pixel/vector sprite styles, flat monochrome 2D mask sprites, disabled scene transition budgets with load_scene/transition_to_scene, missing 2D gameplay feedback, LLM-speak cliche titles/dialogue, verbose dialogue nodes, monolithic .rhai scripts (>750L), broken scene transitions, 3D model resolution & roughness variety, animation/tween/cinematic usage, and scene hierarchy.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1669,6 +1683,92 @@ mod tests {
                 >= 1
         );
         assert_eq!(audit.result["metrics"]["hoverless_buttons"], 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_slop_catches_flat_2d_masks_disabled_scene_transitions_and_missing_2d_feedback() {
+        let dir = std::env::temp_dir().join("flopr_mcp_audit_2d_craft_test");
+        let _ = fs::remove_dir_all(&dir);
+        let mut rt = EngineRuntime::new_headless();
+        assert!(
+            rt.execute_tool(
+                "create_project",
+                &json!({ "path": dir.display().to_string(), "name": "Craft2DTest", "view_mode": "2d" }),
+                None,
+            )
+            .ok
+        );
+        assert!(
+            rt.execute_tool(
+                "set_art_direction",
+                &json!({
+                    "genre": "Puzzle",
+                    "visual_style": "Cut paper",
+                    "ui_archetype": "minimal_edge_hud",
+                    "motion_budget": {
+                        "require_ui_transitions": true,
+                        "require_character_animations": false,
+                        "require_scene_transitions": false,
+                        "require_camera_motion": false
+                    }
+                }),
+                None,
+            )
+            .ok
+        );
+        assert!(
+            rt.execute_tool(
+                "generate_art",
+                &json!({
+                    "path": "assets/textures/disc.png",
+                    "width": 64,
+                    "height": 64,
+                    "layers": [{
+                        "name": "disc",
+                        "shape": { "shape": "circle", "cx": 32.0, "cy": 32.0, "r": 28.0 },
+                        "fill": { "type": "solid", "color": "#ffffff" }
+                    }]
+                }),
+                None,
+            )
+            .ok
+        );
+        assert!(
+            rt.execute_tool(
+                "write_script",
+                &json!({
+                    "path": "scripts/play.rhai",
+                    "source": "fn on_start() { tween_ui(\"Title\", \"alpha\", 1.0, 0.25, \"smooth_step\"); }\nfn on_update(dt) { if is_key_just_pressed(\"r\") { load_scene(\"scenes/main.ron\"); } }"
+                }),
+                None,
+            )
+            .ok
+        );
+        assert!(
+            rt.execute_tool(
+                "spawn_entities",
+                &json!({
+                    "entities": [
+                        { "name": "Title", "ui": { "kind": "label", "text": "Puzzle", "font_size": 32.0 } },
+                        { "name": "Tile0", "sprite": { "texture": "assets/textures/disc.png", "size": [64.0, 64.0], "pixel_art": false } },
+                        { "name": "Tile1", "sprite": { "texture": "assets/textures/disc.png", "size": [64.0, 64.0], "pixel_art": false } }
+                    ]
+                }),
+                None,
+            )
+            .ok
+        );
+
+        let audit = rt.execute_tool("audit_slop", &json!({}), None);
+        assert!(audit.ok);
+        assert_eq!(audit.result["metrics"]["monochrome_2d_sprites"], 2);
+        assert_eq!(audit.result["metrics"]["script_gameplay_feedback"], false);
+        let warns = audit.result["warnings"].as_array().unwrap();
+        assert!(warns.iter().any(|w| w.as_str().is_some_and(|s| s.contains("flat single-color mask textures"))));
+        assert!(warns.iter().any(|w| w.as_str().is_some_and(|s| s.contains("require_scene_transitions is false"))));
+        assert!(warns.iter().any(|w| w.as_str().is_some_and(|s| s.contains("Zero 2D gameplay motion or feedback"))));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-# <img src="assets/brand/flopr_logo_512.png" alt="Flopr" width="36" valign="middle" /> Flopr `v0.5.0`
+# <img src="assets/brand/flopr_logo_512.png" alt="Flopr" width="36" valign="middle" /> Flopr `v0.6.0`
 
 [English](README.md) | [Русский](README.ru.md)
 
@@ -12,6 +12,8 @@ Flopr is not just an engine with an AI wrapper bolted on — every layer is stru
 - **Closed-Loop Visual, Layout & Gameplay Verification**: agents can inspect headless GPU renders (`screenshot` with optional grid and collider overlays), multi-view 3D model turnaround/character-sheet/animation-strip previews, spatial & UI layout audits (`inspect_scene_layout`, `inspect_ui_layout`, `audit_slop`), pacing & reachability simulations (`simulate_pacing`), automated end-to-end playtests (`verify_playtest`, `run_input_sequence`, `simulate_input`, `step_simulation`), and runtime logs (`get_logs`) to catch layout, physics, occlusion, and logic issues themselves.
 - **All-in-One Procedural Asset Suite**: generate programmable/SDF 3D `.glb` models (`generate_model3d` with `.model3d.rhai` DSL, Surface Nets SDF, `BranchLoft`/`SectionLoft`, hard-surface bevels, PBR surface maps, skeletal skinning, and animation presets), pixel-art spritesheets (`generate_pixel_sprite`), stylized HD 2D SDF/vector art (`generate_art`), procedural sound effects (`generate_sfx`), and seamless looping stereo music (`generate_music`) straight into project `assets/` — zero external asset editors required.
 - **One-Call Export**: package standalone Windows/Linux/macOS (`game.fpk` bundles), Web (`wasm`), or Android (`apk`) builds directly via MCP or the visual editor.
+- **Timeline & Video Studio**: create deterministic 2D/3D sequences with keyframed cameras, skeletal animation, shape tracks, overlays, and audio; preview and export MP4, WebM, GIF, or PNG sequences, including transparent overlays and motion blur.
+- **Expanded 3D Lighting & Post-Processing**: image-based lighting, depth of field, volumetric lighting, local shadows, and ambient occlusion controls.
 
 ## Showcase: Made with AI in Flopr — *«До первого звонка» (Before the First Bell)*
 
@@ -34,7 +36,7 @@ Flopr is not just an engine with an AI wrapper bolted on — every layer is stru
 - **UI System (`ui_pass` + `flopr_core`)**: anchor-based responsive HUD scaling (`ui_reference_size`, `ui_scale`), `Panel` (rounded, `chamfer` octagonal bevels, gradients, 9-slice), `Label` (wrapping, alignment, typewriter `visible_chars`, `[color=...]` rich-text), `Image`, `Button` (9-slice & focus highlight), `ProgressBar`, `Slider`, `Toggle`, `TextInput`, `HBox`, `VBox`, `GridContainer`, `ScrollContainer`, `Margin`, `UiAlign` (`Start`/`Center`/`End`/`Stretch`), keyboard/gamepad focus navigation, and archetype-driven `build_ui_screen`.
 - **Audio, Procedural SFX & Music (`flopr_audio`, `flopr_sfx`, `flopr_music`, `rodio`)**: non-blocking audio worker thread, WAV, OGG Vorbis, `.sfx.ron`, and `.music.ron` playback, separate master/SFX/music volumes, music crossfade, ambient channels, voice limit pruning, 2D stereo panning and 3D spatial audio (`play_sfx_spatial_3d`, `set_listener_3d`), procedural SFX synthesis (`flopr_sfx` with 16 presets & DSP effects), and procedural looping stereo music (`flopr_music` with 8 genre presets, step-sequencer, and drum grids).
 - **Procedural 3D Models, Pixel Art & HD 2D Art (`flopr_mesh`, `flopr_pixel`, `flopr_art`)**: programmable `.model3d.rhai` `bmesh` DSL + isotropic Surface Nets SDF + `BranchLoft`/`SectionLoft`/`Lathe`/`Loft`/hard-surface builders + UV/contact-AO baking + `.glb` export (`flopr_mesh`); palette/primitive pixel-art & spritesheet generator (`flopr_pixel`); and SSAA HD 2D SDF/vector art generator (`flopr_art`).
-- **Visual Editor & Native Windows Installer (`flopr_editor`, `flopr_installer`, `egui`)**: Material 3 Expressive & GPU **Liquid Glass** themes with customizable accent palettes, English & Russian UI localization, Project Hub, 2D & 3D viewports with gizmos & picking, "Snap to Surface" and "Fit to Mesh" helpers, AI Activity monitor, multi-tab Rhai editor, Pixel Sprite Editor, SFX Studio, live profiler, diff Undo/Redo, standalone export modal, Windows GitHub auto-updater, and a GPU Liquid Glass Windows installer (`flopr_installer`).
+- **Visual Editor & Native Windows Installer (`flopr_editor`, `flopr_installer`, `egui`)**: Material 3 Expressive & GPU **Liquid Glass** themes with customizable accent palettes, English & Russian UI localization, Project Hub, 2D & 3D viewports with gizmos & picking, "Snap to Surface" and "Fit to Mesh" helpers, AI Activity monitor, multi-tab Rhai editor, Pixel Sprite Editor, Art Studio, Model Studio, Music Studio, Timeline, SFX Studio, live profiler, diff Undo/Redo, standalone export modal, Windows GitHub auto-updater, and a GPU Liquid Glass Windows installer (`flopr_installer`).
 - **MCP Server & AI Skills (`flopr_mcp`)**: stdio JSON-RPC MCP server and bundled skills in [`skills/flopr-engine`](skills/flopr-engine/SKILL.md) and [`skills/flopr-engine-dev`](skills/flopr-engine-dev/SKILL.md).
 
 ## Workspace Layout
@@ -43,7 +45,7 @@ Flopr is not just an engine with an AI wrapper bolted on — every layer is stru
 | --- | --- |
 | [`crates/flopr_core`](crates/flopr_core) | ECS world (`hecs`), 2D/3D/UI components, 2D physics, built-in controllers, narrative/dialogue/quests, cinematics, `Terrain3D`, `game.fpk` pack format |
 | [`crates/flopr_physics3d`](crates/flopr_physics3d) | Pure-Rust + `glam` 3D physics engine (OBB/Sphere/Capsule/Cylinder/`TriMeshBvh`, GJK/EPA, PGS solver, CCD, `CharacterController3D`) |
-| [`crates/flopr_render`](crates/flopr_render) | `wgpu` 2D, 3D PBR/Toon/Clay, CSM shadows, GTAO, Sky/IBL, HDR bloom/tonemap, font atlas, tilemap chunk cache, and UI renderer |
+| [`crates/flopr_render`](crates/flopr_render) | `wgpu` 2D, 3D PBR/Toon/Clay, CSM and local shadows, GTAO, Sky/IBL, volumetrics, depth of field, HDR bloom/tonemap, font atlas, tilemap chunk cache, and UI renderer |
 | [`crates/flopr_script`](crates/flopr_script) | Rhai runtime, `SceneSnapshot`, module resolver, 2D/3D/cinematics/gameplay scripting APIs |
 | [`crates/flopr_audio`](crates/flopr_audio) | Asynchronous `rodio` mixer with 2D/3D spatial panning, crossfading, ambient channels, and `.sfx.ron`/`.music.ron` playback |
 | [`crates/flopr_sfx`](crates/flopr_sfx) | Procedural SFX synthesis engine with 16 presets, oscillators, envelopes, and DSP effects |
@@ -51,8 +53,10 @@ Flopr is not just an engine with an AI wrapper bolted on — every layer is stru
 | [`crates/flopr_pixel`](crates/flopr_pixel) | Procedural palette/primitive pixel-art generator, dithering, selective outlines, and spritesheet packer |
 | [`crates/flopr_art`](crates/flopr_art) | Procedural non-pixel HD 2D SDF/vector art renderer with SSAA, shading modes, and keyframe animation |
 | [`crates/flopr_mesh`](crates/flopr_mesh) | Procedural 3D `.glb` generator (`.model3d.rhai` DSL, Surface Nets SDF, `BranchLoft`, `SectionLoft`, hard-surface builders, decals, skeletal rigging, gait/anim presets) |
+| [`crates/flopr_timeline`](crates/flopr_timeline) | Deterministic sequence evaluation, animation tracks, curves, and Rhai sequence DSL |
+| [`crates/flopr_video`](crates/flopr_video) | Offline sequence rendering, audio mixing, and MP4/WebM/GIF/PNG-sequence encoding |
 | [`crates/flopr_mcp`](crates/flopr_mcp) | Headless/live engine runtime, MCP tools (`build_scene_blueprint`, `build_ui_screen`, `verify_playtest`, `audit_slop`, etc.), Desktop/WASM/Android exporter |
-| [`crates/flopr_editor`](crates/flopr_editor) | Visual 2D/3D IDE (`egui`), Material 3 Expressive & Liquid Glass themes, EN/RU localization, Project Hub, Pixel Editor, SFX Studio, GitHub updater |
+| [`crates/flopr_editor`](crates/flopr_editor) | Visual 2D/3D IDE (`egui`), Material 3 Expressive & Liquid Glass themes, EN/RU localization, Project Hub, creative studios, Timeline, SFX Studio, GitHub updater |
 | [`crates/flopr_installer`](crates/flopr_installer) | Self-extracting GPU Liquid Glass Windows installer & uninstaller with MCP/skill auto-registration |
 | [`crates/flopr_player`](crates/flopr_player) | Lightweight standalone game runtime (Desktop executable + Android `NativeActivity` `cdylib`) |
 
@@ -60,7 +64,7 @@ Flopr is not just an engine with an AI wrapper bolted on — every layer is stru
 
 ### Download Prebuilt Binaries (Windows)
 
-Ready-to-run Windows x86_64 builds — both the native **Windows Setup Installer** (`Flopr-v0.5.0-windows-x86_64-setup.exe`) and the portable ZIP (`Flopr-v0.5.0-windows-x86_64.zip`, containing `Flopr.exe`, `flopr_player.exe`, `flopr_mcp.exe`, `flopr_setup.exe`, and `skills/`) — are published on the [GitHub Releases](https://github.com/MeowFlopr/FloprEngine/releases/latest) page.
+Ready-to-run Windows x86_64 builds — both the native **Windows Setup Installer** and the portable ZIP — are published on the [GitHub Releases](https://github.com/MeowFlopr/FloprEngine/releases/latest) page.
 
 The Windows setup executable installs per user and includes all files for offline installation. Choose an editor-only, compact, full, or custom install, with optional Start menu and desktop shortcuts. Setup can register Flopr in Codex, Claude Code, Google Antigravity, OpenCode 1 or 2, and other stdio clients with an `mcpServers` JSON/JSONC configuration. For another client, enter the path to its config file and skills directory. If a selected client is running, setup can prompt you to reopen it.
 
@@ -108,27 +112,7 @@ The script writes `dist/Flopr-v<version>-windows-x86_64-setup.exe`. Keep that fi
 
 ## Development Process & Codebase Stats
 
-Flopr `v0.5.0` is structured as **14 focused crates** with pure-Rust 2D & 3D physics (`wgpu`, `egui`, `hecs`, `rhai`, `rodio`, `winit`), backed by **261 automated unit tests** covering 2D & 3D physics/CCD, GJK/EPA & `TriMeshBvh`, `A*` navigation, built-in controllers, dialogue/quest runners, Rhai scripting, headless offscreen 2D/3D GPU rendering, spatial audio, procedural SFX/music synthesis, pixel-art, HD 2D SDF art, `.model3d.rhai`/SDF 3D `.glb` generation, automated playtest verification, and Android/WASM project export.
-
-Measured source size across `crates/`: **139,699 lines of code** in **200 source files** (`184` Rust files — `137,657` lines, `16` WGSL shaders — `2,042` lines):
-
-| Crate | Files | Lines |
-| --- | --- | --- |
-| `flopr_mesh` | 35 | 24,884 |
-| `flopr_editor` | 34 | 24,577 |
-| `flopr_core` | 22 | 19,738 |
-| `flopr_mcp` | 16 | 18,782 |
-| `flopr_render` | 37 | 16,506 |
-| `flopr_script` | 9 | 10,274 |
-| `flopr_installer` | 10 | 6,975 |
-| `flopr_sfx` | 8 | 4,734 |
-| `flopr_art` | 6 | 3,098 |
-| `flopr_pixel` | 4 | 2,763 |
-| `flopr_music` | 6 | 2,559 |
-| `flopr_physics3d` | 9 | 2,452 |
-| `flopr_audio` | 1 | 1,260 |
-| `flopr_player` | 3 | 1,097 |
-| **Total** | **200** | **139,699** |
+Flopr `v0.6.0` expands the workspace with dedicated timeline and video crates. The release adds sequence authoring and offline video export, new standalone creative studios, broader automated playtest and quality review tools, and additional 3D lighting and post-processing features. See the [changelog](CHANGELOG.md) for details.
 
 ## Documentation
 
@@ -136,6 +120,7 @@ Measured source size across `crates/`: **139,699 lines of code** in **200 source
 - [3D Architecture & Engineering Rules](docs/3D_ARCHITECTURE.md)
 - [Android Build & Touch Input Guide](docs/ANDROID.md) ([на русском](docs/ANDROID.ru.md))
 - [AI Agent Skill (`skills/flopr-engine`)](skills/flopr-engine/SKILL.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
