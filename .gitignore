@@ -8,3 +8,6 @@ projects/*/saves/
 Thumbs.db
 .vscode/
 .idea/
+/architecture.md
+/files.md
+/progress.md
