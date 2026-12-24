@@ -447,3 +447,88 @@ pub fn uv_front_tile_mesh(
         indices,
     }
 }
+
+fn glyph_strokes(ch: char) -> &'static [&'static [u8]] {
+    // 3x5 grid indices: 0..2 top, 3..5 upper-mid, 6..8 mid, 9..11 lower-mid, 12..14 bottom.
+    match ch.to_ascii_uppercase() {
+        'A' => &[&[12, 6, 1, 8, 14], &[6, 8]],
+        'B' => &[&[12, 0, 1, 5, 7, 6], &[7, 11, 13, 12]],
+        'C' => &[&[2, 1, 3, 9, 13, 14]],
+        'D' => &[&[12, 0, 1, 5, 11, 13, 12]],
+        'E' => &[&[2, 0, 12, 14], &[6, 7]],
+        'F' => &[&[2, 0, 12], &[6, 7]],
+        'G' => &[&[2, 1, 3, 9, 13, 14, 8, 7]],
+        'H' => &[&[0, 12], &[2, 14], &[6, 8]],
+        'I' => &[&[0, 2], &[1, 13], &[12, 14]],
+        'J' => &[&[0, 2], &[2, 11, 13, 9]],
+        'K' => &[&[0, 12], &[2, 6, 14]],
+        'L' => &[&[0, 12, 14]],
+        'M' => &[&[12, 0, 7, 2, 14]],
+        'N' => &[&[12, 0, 14, 2]],
+        'O' => &[&[1, 3, 9, 13, 11, 5, 1]],
+        'P' => &[&[12, 0, 1, 5, 7, 6]],
+        'Q' => &[&[1, 3, 9, 13, 11, 5, 1], &[10, 14]],
+        'R' => &[&[12, 0, 1, 5, 7, 6], &[7, 14]],
+        'S' => &[&[2, 1, 3, 6, 8, 11, 13, 12]],
+        'T' => &[&[0, 2], &[1, 13]],
+        'U' => &[&[0, 9, 13, 11, 2]],
+        'V' => &[&[0, 13, 2]],
+        'W' => &[&[0, 12, 7, 14, 2]],
+        'X' => &[&[0, 14], &[2, 12]],
+        'Y' => &[&[0, 7, 2], &[7, 13]],
+        'Z' => &[&[0, 2, 12, 14]],
+        '0' => &[&[1, 3, 9, 13, 11, 5, 1], &[9, 5]],
+        '1' => &[&[3, 1, 13], &[12, 14]],
+        '2' => &[&[3, 1, 5, 7, 9, 12, 14]],
+        '3' => &[&[0, 1, 5, 7, 6], &[7, 11, 13, 12]],
+        '4' => &[&[0, 6, 8], &[2, 14]],
+        '5' => &[&[2, 0, 6, 7, 11, 13, 12]],
+        '6' => &[&[2, 1, 3, 9, 13, 11, 7, 6]],
+        '7' => &[&[0, 2, 13]],
+        '8' => &[&[1, 3, 7, 11, 13, 9, 7, 5, 1]],
+        '9' => &[&[12, 13, 11, 5, 1, 3, 7, 8]],
+        '-' => &[&[6, 8]],
+        ':' => &[&[4, 4], &[10, 10]],
+        '.' => &[&[13, 13]],
+        '/' => &[&[12, 2]],
+        '!' => &[&[1, 7], &[13, 13]],
+        '?' => &[&[3, 1, 5, 7, 10], &[13, 13]],
+        '+' => &[&[4, 10], &[6, 8]],
+        _ => &[],
+    }
+}
+
+pub fn stroke_text_3d(text: &str, height: f32, tube_radius: f32) -> Result<ScriptMesh, String> {
+    let h = height.max(0.02);
+    let r = tube_radius.clamp(0.001, h * 0.25);
+    let char_w = h * 0.52;
+    let advance = h * 0.72;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return Ok(ScriptMesh::default());
+    }
+    let total_w = (chars.len().saturating_sub(1)) as f32 * advance + char_w;
+    let x0 = -total_w * 0.5 + char_w * 0.5;
+    let mut parts = Vec::new();
+    for (ci, ch) in chars.iter().enumerate() {
+        let cx = x0 + ci as f32 * advance;
+        for stroke in glyph_strokes(*ch) {
+            if stroke.is_empty() {
+                continue;
+            }
+            let mut pts = Vec::with_capacity(stroke.len().max(2));
+            for &idx in *stroke {
+                let gx = (idx % 3) as f32 - 1.0;
+                let gy = 2.0 - (idx / 3) as f32;
+                pts.push(Vec3::new(cx + gx * (char_w * 0.5), gy * (h * 0.25), 0.0));
+            }
+            if pts.len() == 1 {
+                let p = pts[0];
+                pts.push(p + Vec3::new(0.0, r * 0.5, 0.0));
+                pts[0] = p - Vec3::new(0.0, r * 0.5, 0.0);
+            }
+            parts.push(sweep_profile(&pts, &[r], &[r], "round", 7, true)?);
+        }
+    }
+    Ok(ScriptMesh::join_all(&parts))
+}

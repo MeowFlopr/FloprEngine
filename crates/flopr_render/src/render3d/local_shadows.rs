@@ -1,7 +1,8 @@
-use crate::render3d::shadow_pass::ShadowDrawRef;
+use crate::render3d::shadow_pass::{
+    MaskedShadowDrawRef, ShadowDrawRef, create_depth_shadow_pipeline, draw_shadow_pass_items,
+};
 use crate::render3d::types::{
     LOCAL_SHADOW_SIZE, LocalShadowUniformGpu, MAX_LOCAL_SHADOW_LAYERS, ShadowCamUniformGpu,
-    Vertex3DGpu,
 };
 use flopr_core::LightKind3D;
 use glam::{
@@ -32,15 +33,21 @@ const POINT_FACES: [(Vec3, Vec3); 6] = [
 pub(crate) struct LocalShadowPass {
     pub _shadow_texture: wgpu::Texture,
     pub shadow_array_view: wgpu::TextureView,
-    layer_views: [wgpu::TextureView; MAX_LOCAL_SHADOW_LAYERS],
-    layer_cam_buffers: [wgpu::Buffer; MAX_LOCAL_SHADOW_LAYERS],
-    layer_cam_bgs: [wgpu::BindGroup; MAX_LOCAL_SHADOW_LAYERS],
+    layer_views: Vec<wgpu::TextureView>,
+    layer_cam_buffers: Vec<wgpu::Buffer>,
+    layer_cam_bgs: Vec<wgpu::BindGroup>,
     pipeline: wgpu::RenderPipeline,
     pipeline_double_sided: wgpu::RenderPipeline,
+    pipeline_masked: wgpu::RenderPipeline,
+    pipeline_masked_double_sided: wgpu::RenderPipeline,
 }
 
 impl LocalShadowPass {
-    pub fn new(device: &wgpu::Device, object_bgl: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        object_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("flopr_local_shadow_map"),
             size: wgpu::Extent3d {
@@ -61,14 +68,16 @@ impl LocalShadowPass {
             ..Default::default()
         });
 
-        let layer_views = std::array::from_fn(|i| {
-            shadow_texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_array_layer: i as u32,
-                array_layer_count: Some(1),
-                ..Default::default()
+        let layer_views: Vec<wgpu::TextureView> = (0..MAX_LOCAL_SHADOW_LAYERS)
+            .map(|i| {
+                shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: i as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
             })
-        });
+            .collect();
 
         let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("flopr_local_shadow_cam_bgl"),
@@ -89,70 +98,83 @@ impl LocalShadowPass {
         let init_u = ShadowCamUniformGpu {
             light_vp: Mat4::IDENTITY.to_cols_array_2d(),
         };
-        let layer_cam_buffers = std::array::from_fn(|i| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(&format!("flopr_local_shadow_buf_{i}")),
-                contents: bytemuck::bytes_of(&init_u),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        let layer_cam_buffers: Vec<wgpu::Buffer> = (0..MAX_LOCAL_SHADOW_LAYERS)
+            .map(|i| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("flopr_local_shadow_buf_{i}")),
+                    contents: bytemuck::bytes_of(&init_u),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                })
             })
-        });
-        let layer_cam_bgs = std::array::from_fn(|i| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("flopr_local_shadow_bg_{i}")),
-                layout: &cam_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: layer_cam_buffers[i].as_entire_binding(),
-                }],
+            .collect();
+        let layer_cam_bgs: Vec<wgpu::BindGroup> = (0..MAX_LOCAL_SHADOW_LAYERS)
+            .map(|i| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(&format!("flopr_local_shadow_bg_{i}")),
+                    layout: &cam_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: layer_cam_buffers[i].as_entire_binding(),
+                    }],
+                })
             })
-        });
+            .collect();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("flopr_local_shadow_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders3d/shadow.wgsl").into()),
+        });
+        let masked_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("flopr_local_shadow_masked_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders3d/shadow_masked.wgsl").into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("flopr_local_shadow_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(object_bgl)],
             immediate_size: 0,
         });
+        let masked_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flopr_local_shadow_masked_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(object_bgl), Some(material_bgl)],
+            immediate_size: 0,
+        });
 
-        let mk_pipe = |cull: Option<wgpu::Face>, lbl: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(lbl),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(Vertex3DGpu::layout())],
-                },
-                fragment: None,
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: cull,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 1.6,
-                        clamp: 0.0,
-                    },
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let pipeline = mk_pipe(Some(wgpu::Face::Front), "flopr_local_shadow_pipe");
-        let pipeline_double_sided = mk_pipe(None, "flopr_local_shadow_ds_pipe");
+        let pipeline = create_depth_shadow_pipeline(
+            device,
+            &layout,
+            &shader,
+            false,
+            Some(wgpu::Face::Back),
+            1.6,
+            "flopr_local_shadow_pipe",
+        );
+        let pipeline_double_sided = create_depth_shadow_pipeline(
+            device,
+            &layout,
+            &shader,
+            false,
+            None,
+            1.6,
+            "flopr_local_shadow_ds_pipe",
+        );
+        let pipeline_masked = create_depth_shadow_pipeline(
+            device,
+            &masked_layout,
+            &masked_shader,
+            true,
+            Some(wgpu::Face::Back),
+            1.6,
+            "flopr_local_shadow_masked_pipe",
+        );
+        let pipeline_masked_double_sided = create_depth_shadow_pipeline(
+            device,
+            &masked_layout,
+            &masked_shader,
+            true,
+            None,
+            1.6,
+            "flopr_local_shadow_masked_ds_pipe",
+        );
 
         Self {
             _shadow_texture: shadow_texture,
@@ -162,6 +184,8 @@ impl LocalShadowPass {
             layer_cam_bgs,
             pipeline,
             pipeline_double_sided,
+            pipeline_masked,
+            pipeline_masked_double_sided,
         }
     }
 
@@ -190,7 +214,7 @@ impl LocalShadowPass {
                 };
                 let up = if fwd.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
                 let view = look_at_mat4(pos, pos + fwd, up);
-                let fov = (outer_cone_deg * 2.0).clamp(10.0, 170.0).to_radians();
+                let fov = (outer_cone_deg * 2.0).clamp(1.0, 178.0).to_radians();
                 let proj = perspective(fov, 1.0, 0.08, range.max(0.5));
                 out_jobs.push(LocalShadowJob {
                     vp: proj * view,
@@ -217,7 +241,37 @@ impl LocalShadowPass {
                 }
                 base_slot
             }
-            LightKind3D::Directional | LightKind3D::Area { .. } => -1.0,
+            LightKind3D::Area {
+                width,
+                height,
+                range,
+                ..
+            } => {
+                if out_jobs.len() >= MAX_LOCAL_SHADOW_LAYERS {
+                    return -1.0;
+                }
+                let slot = out_jobs.len() as f32;
+                let fwd = dir.normalize_or_zero();
+                let fwd = if fwd.length_squared() < 1e-6 {
+                    Vec3::NEG_Y
+                } else {
+                    fwd
+                };
+                let up = if fwd.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+                let max_ext = width.max(height).max(0.5);
+                let pullback = (max_ext * 0.65).max(0.6);
+                let view = look_at_mat4(pos - fwd * pullback, pos + fwd, up);
+                let fov = 110.0_f32.to_radians();
+                let proj = perspective(fov, 1.0, 0.1, (range + pullback).max(1.0));
+                out_jobs.push(LocalShadowJob {
+                    vp: proj * view,
+                    bias,
+                    range: range.max(0.5),
+                    kind: 3.0,
+                });
+                slot
+            }
+            LightKind3D::Directional => -1.0,
         }
     }
 
@@ -230,57 +284,50 @@ impl LocalShadowPass {
         u
     }
 
-    pub fn render(
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_layer(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         object_bg: &wgpu::BindGroup,
-        jobs: &[LocalShadowJob],
+        layer_idx: usize,
+        job: &LocalShadowJob,
         draws: &[(ShadowDrawRef<'_>, bool)],
+        masked_draws: &[MaskedShadowDrawRef<'_>],
     ) {
-        if jobs.is_empty() {
+        if layer_idx >= MAX_LOCAL_SHADOW_LAYERS {
             return;
         }
-        for (i, job) in jobs.iter().take(MAX_LOCAL_SHADOW_LAYERS).enumerate() {
-            let cam_u = ShadowCamUniformGpu {
-                light_vp: job.vp.to_cols_array_2d(),
-            };
-            queue.write_buffer(&self.layer_cam_buffers[i], 0, bytemuck::bytes_of(&cam_u));
+        let cam_u = ShadowCamUniformGpu {
+            light_vp: job.vp.to_cols_array_2d(),
+        };
+        queue.write_buffer(&self.layer_cam_buffers[layer_idx], 0, bytemuck::bytes_of(&cam_u));
 
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("flopr_local_shadow_pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.layer_views[i],
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("flopr_local_shadow_pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.layer_views[layer_idx],
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
                 }),
-                ..Default::default()
-            });
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
 
-            if draws.is_empty() {
-                continue;
-            }
-            rpass.set_bind_group(0, &self.layer_cam_bgs[i], &[]);
-            rpass.set_bind_group(1, object_bg, &[]);
-            let mut last_ds: Option<bool> = None;
-            for (d, double_sided) in draws {
-                if last_ds != Some(*double_sided) {
-                    rpass.set_pipeline(if *double_sided {
-                        &self.pipeline_double_sided
-                    } else {
-                        &self.pipeline
-                    });
-                    last_ds = Some(*double_sided);
-                }
-                rpass.set_vertex_buffer(0, d.vertex_buffer.slice(..));
-                rpass.set_index_buffer(d.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..d.index_count, 0, d.instance_range.clone());
-            }
-        }
+        draw_shadow_pass_items(
+            &mut rpass,
+            &self.layer_cam_bgs[layer_idx],
+            object_bg,
+            &self.pipeline,
+            &self.pipeline_double_sided,
+            &self.pipeline_masked,
+            &self.pipeline_masked_double_sided,
+            draws,
+            masked_draws,
+        );
     }
 }
 
@@ -334,13 +381,43 @@ mod tests {
             assert!(ndc.z > 0.0 && ndc.z < 1.0, "face {idx} z={}", ndc.z);
         }
 
-        let extra_pt = LocalShadowPass::build_jobs_for_light(
+        let area_slot = LocalShadowPass::build_jobs_for_light(
+            LightKind3D::Area {
+                width: 3.0,
+                height: 1.5,
+                range: 14.0,
+                double_sided: false,
+            },
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::NEG_Y,
+            0.0015,
+            &mut jobs,
+        );
+        assert_eq!(area_slot, 7.0);
+        assert_eq!(jobs.len(), 8);
+
+        let mut filled = Vec::new();
+        for i in 0..MAX_LOCAL_SHADOW_LAYERS {
+            let s = LocalShadowPass::build_jobs_for_light(
+                LightKind3D::Spot {
+                    range: 10.0,
+                    inner_cone_deg: 15.0,
+                    outer_cone_deg: 35.0,
+                },
+                Vec3::new(i as f32, 2.0, 0.0),
+                Vec3::NEG_Y,
+                0.0015,
+                &mut filled,
+            );
+            assert_eq!(s, i as f32);
+        }
+        let overflow_pt = LocalShadowPass::build_jobs_for_light(
             LightKind3D::Point { range: 10.0 },
             Vec3::ZERO,
             Vec3::ZERO,
             0.002,
-            &mut jobs,
+            &mut filled,
         );
-        assert_eq!(extra_pt, -1.0);
+        assert_eq!(overflow_pt, -1.0);
     }
 }

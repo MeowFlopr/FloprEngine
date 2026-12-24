@@ -6,14 +6,29 @@ use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
+
+pub fn hidden_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
 
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    static FFMPEG_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *FFMPEG_AVAILABLE.get_or_init(|| {
+        hidden_command("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 pub(crate) enum FrameSink {
@@ -32,12 +47,11 @@ pub(crate) enum FrameSink {
     Ffmpeg {
         child: Child,
         stdin: Option<BufWriter<ChildStdin>>,
-        temp_audio: Option<PathBuf>,
     },
 }
 
 impl FrameSink {
-    pub fn open(config: &VideoExportConfig, temp_audio: Option<PathBuf>) -> Result<Self, VideoError> {
+    pub fn open(config: &VideoExportConfig, temp_audio: Option<&Path>) -> Result<Self, VideoError> {
         match config.format {
             VideoFormat::PngSequence => {
                 std::fs::create_dir_all(&config.output_path)?;
@@ -63,7 +77,7 @@ impl FrameSink {
             }
             VideoFormat::Mp4 | VideoFormat::WebM => {
                 ensure_parent_dir(&config.output_path)?;
-                let mut cmd = Command::new("ffmpeg");
+                let mut cmd = hidden_command("ffmpeg");
                 cmd.arg("-y")
                     .args(["-f", "rawvideo"])
                     .args(["-pix_fmt", "rgba"])
@@ -123,7 +137,6 @@ impl FrameSink {
                 Ok(Self::Ffmpeg {
                     child,
                     stdin: Some(BufWriter::new(stdin)),
-                    temp_audio,
                 })
             }
         }
@@ -171,20 +184,12 @@ impl FrameSink {
     }
 
     pub fn finish(self) -> Result<(), VideoError> {
-        if let Self::Ffmpeg {
-            child,
-            mut stdin,
-            temp_audio,
-        } = self
-        {
+        if let Self::Ffmpeg { child, mut stdin } = self {
             if let Some(mut w) = stdin.take() {
                 let _ = w.flush();
                 drop(w);
             }
             let output = child.wait_with_output()?;
-            if let Some(tmp) = temp_audio {
-                let _ = std::fs::remove_file(tmp);
-            }
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(VideoError::FfmpegFailed(stderr.trim().to_string()));

@@ -7,6 +7,7 @@ struct Object3DGpu {
     normal_mat: mat4x4<f32>,
     tint_linear: vec4<f32>,
     flags: vec4<u32>,
+    uv_metric_scale: vec4<f32>,
 };
 
 @group(0) @binding(0)

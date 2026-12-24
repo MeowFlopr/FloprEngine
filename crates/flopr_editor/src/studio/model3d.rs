@@ -1,8 +1,8 @@
 use crate::config::{EditorSettings, pick_file_dialog, save_file_dialog};
 use crate::icon::Icon;
 use crate::locale::tr;
-use crate::theme::{self, draw_primary_button, draw_tonal_button, heading, with_alpha};
-use egui::{Color32, ColorImage, CornerRadius, Rect, RichText, Stroke, TextureHandle, Vec2};
+use crate::theme::{self, draw_primary_button, draw_tonal_button, heading};
+use egui::{Color32, ColorImage, CornerRadius, Rect, RichText, TextureHandle, Vec2};
 use flopr_mesh::compile_rhai_to_glb_with_options;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -113,6 +113,16 @@ impl Default for Model3DStudioState {
     }
 }
 
+fn preview_glb_path() -> PathBuf {
+    std::env::temp_dir().join(format!("flopr_studio_preview_{}.glb", std::process::id()))
+}
+
+impl Drop for Model3DStudioState {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(preview_glb_path());
+    }
+}
+
 impl Model3DStudioState {
     pub fn apply_template(&mut self, idx: usize) {
         self.template_idx = idx.min(MODEL_TEMPLATES.len() - 1);
@@ -141,7 +151,7 @@ impl Model3DStudioState {
                 } else {
                     self.status = String::from("Compiled GLB");
                 }
-                let preview_path = std::env::temp_dir().join("flopr_studio_preview.glb");
+                let preview_path = preview_glb_path();
                 let _ = fs::write(&preview_path, &compiled.glb_bytes);
                 self.compiled_glb = Some(compiled.glb_bytes);
                 self.preview_dirty = false;
@@ -290,93 +300,78 @@ pub fn draw(
     });
 
     ui.add_space(10.0);
-    let avail = ui.available_size();
-    let preview_side = (avail.x * 0.42).clamp(240.0, 420.0);
-    ui.horizontal_top(|ui| {
-        egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, with_alpha(p.border, 120)))
-            .corner_radius(14)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(preview_side);
-                ui.horizontal(|ui| {
-                    ui.label(heading(tr("3D Viewport"), 14.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(tr("Reset View")).clicked() {
-                            state.yaw_deg = 35.0;
-                            state.pitch_deg = 18.0;
-                            let preview_path = std::env::temp_dir().join("flopr_studio_preview.glb");
-                            if preview_path.is_file() {
-                                preview_req = Some(state.make_preview_request(preview_path));
-                            }
+    super::preview_layout(ui, |ui, preview_side| {
+        super::preview_panel(ui, Some(preview_side), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(heading(tr("3D Viewport"), 14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(tr("Reset View")).clicked() {
+                        state.yaw_deg = 35.0;
+                        state.pitch_deg = 18.0;
+                        let preview_path = preview_glb_path();
+                        if preview_path.is_file() {
+                            preview_req = Some(state.make_preview_request(preview_path));
                         }
-                    });
-                });
-                ui.add_space(4.0);
-                let box_sz = preview_side - 24.0;
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::splat(box_sz), egui::Sense::drag());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(20, 23, 29));
-                if resp.dragged() {
-                    let delta = resp.drag_delta();
-                    state.yaw_deg = (state.yaw_deg + delta.x * 0.65) % 360.0;
-                    state.pitch_deg = (state.pitch_deg + delta.y * 0.45).clamp(-65.0, 75.0);
-                }
-                if resp.drag_stopped() {
-                    let preview_path = std::env::temp_dir().join("flopr_studio_preview.glb");
-                    if preview_path.is_file() {
-                        preview_req = Some(state.make_preview_request(preview_path));
                     }
-                }
-                if let Some(tex) = &state.preview_tex {
-                    ui.painter().image(
-                        tex.id(),
-                        rect,
-                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else {
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        tr("Click 'Build & Preview 3D'"),
-                        egui::FontId::proportional(13.0),
-                        p.muted,
-                    );
-                }
-                ui.add_space(4.0);
-                if !state.stats_text.is_empty() {
-                    ui.label(RichText::new(&state.stats_text).small().color(p.muted));
-                }
+                });
             });
+            ui.add_space(4.0);
+            let box_sz = ui.available_width();
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::splat(box_sz), egui::Sense::drag());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(20, 23, 29));
+            if resp.dragged() {
+                let delta = resp.drag_delta();
+                state.yaw_deg = (state.yaw_deg + delta.x * 0.65) % 360.0;
+                state.pitch_deg = (state.pitch_deg + delta.y * 0.45).clamp(-65.0, 75.0);
+            }
+            if resp.drag_stopped() {
+                let preview_path = preview_glb_path();
+                if preview_path.is_file() {
+                    preview_req = Some(state.make_preview_request(preview_path));
+                }
+            }
+            if let Some(tex) = &state.preview_tex {
+                ui.painter().image(
+                    tex.id(),
+                    rect,
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    tr("Click 'Build & Preview 3D'"),
+                    egui::FontId::proportional(13.0),
+                    p.muted,
+                );
+            }
+            ui.add_space(4.0);
+            if !state.stats_text.is_empty() {
+                ui.label(RichText::new(&state.stats_text).small().color(p.muted));
+            }
+        });
 
-        ui.add_space(8.0);
-        egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, with_alpha(p.border, 120)))
-            .corner_radius(14)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_min_width((avail.x - preview_side - 44.0).max(260.0));
-                ui.label(heading(tr("Rhai 3D Script (.model3d.rhai)"), 14.0));
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("studio_m3d_script_scroll")
-                    .max_height((avail.y - 40.0).max(280.0))
-                    .show(ui, |ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut state.script)
-                                .code_editor()
-                                .desired_rows(18)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if resp.changed() {
-                            state.preview_dirty = true;
-                        }
-                    });
-            });
+        super::preview_panel(ui, None, |ui| {
+            ui.label(heading(tr("Rhai 3D Script (.model3d.rhai)"), 14.0));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("studio_m3d_script_scroll")
+                .max_height(preview_side.max(320.0))
+                .show(ui, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::multiline(&mut state.script)
+                            .code_editor()
+                            .desired_rows(18)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.changed() {
+                        state.preview_dirty = true;
+                    }
+                });
+        });
     });
 
     preview_req

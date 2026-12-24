@@ -37,8 +37,8 @@ struct ShadowUniform {
 };
 
 struct LocalShadowUniform {
-    light_vp: array<mat4x4<f32>, 12>,
-    params: array<vec4<f32>, 12>,
+    light_vp: array<mat4x4<f32>, 32>,
+    params: array<vec4<f32>, 32>,
 };
 
 @group(0) @binding(0)
@@ -180,7 +180,10 @@ fn fs_volumetric(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         if (sun_ok) {
-            let vis = select(1.0, sample_csm_point(sample_pos, view_depth), cam.sun_color_flags.w > 0.5);
+            var vis = 1.0;
+            if (cam.sun_color_flags.w > 0.5) {
+                vis = sample_csm_point(sample_pos, view_depth);
+            }
             accum = accum + sun_rad * (vis * sun_phase * h_density * step_len * 0.055);
         }
 
@@ -191,7 +194,7 @@ fn fs_volumetric(in: VsOut) -> @location(0) vec4<f32> {
                 continue;
             }
             let kind = u32(lgt.dir_kind.w + 0.5);
-            if (kind != 2u) {
+            if (kind != 1u && kind != 2u) {
                 continue;
             }
             let to_l = lgt.pos_range.xyz - sample_pos;
@@ -203,19 +206,35 @@ fn fs_volumetric(in: VsOut) -> @location(0) vec4<f32> {
             let ld = to_l / max(dist, 0.0001);
             let ratio = clamp(dist / range, 0.0, 1.0);
             let falloff = pow(1.0 - ratio * ratio, 2.0) / max(dist * dist + 1.0, 1.0);
-            let cos_ang = dot(-ld, normalize(lgt.dir_kind.xyz));
-            let inner_c = lgt.color_int.w;
-            let outer_c = lgt.spot_params.x;
-            let spot_att = clamp((cos_ang - outer_c) / max(inner_c - outer_c, 0.001), 0.0, 1.0);
-            if (spot_att <= 0.001) {
-                continue;
-            }
+            var spot_att = 1.0;
             var vis = 1.0;
-            if (lgt.spot_params.y >= 0.0) {
-                vis = sample_spot_point(sample_pos, u32(lgt.spot_params.y + 0.5), lgt.spot_params.z);
+            if (kind == 2u) {
+                let cos_ang = dot(-ld, normalize(lgt.dir_kind.xyz));
+                let inner_c = lgt.color_int.w;
+                let outer_c = lgt.spot_params.x;
+                spot_att = clamp((cos_ang - outer_c) / max(inner_c - outer_c, 1e-6), 0.0, 1.0);
+                if (spot_att <= 0.001) {
+                    continue;
+                }
+                if (lgt.spot_params.y >= 0.0) {
+                    vis = sample_spot_point(sample_pos, u32(lgt.spot_params.y + 0.5), lgt.spot_params.z);
+                }
+            } else if (lgt.spot_params.y >= 0.0) {
+                let d = sample_pos - lgt.pos_range.xyz;
+                let ad = abs(d);
+                var face = 0u;
+                if (ad.x >= ad.y && ad.x >= ad.z) {
+                    face = select(1u, 0u, d.x >= 0.0);
+                } else if (ad.y >= ad.x && ad.y >= ad.z) {
+                    face = select(3u, 2u, d.y >= 0.0);
+                } else {
+                    face = select(5u, 4u, d.z >= 0.0);
+                }
+                vis = sample_spot_point(sample_pos, u32(lgt.spot_params.y + 0.5) + face, lgt.spot_params.z);
             }
             let phase = hg_phase(dot(ray_dir, ld), g);
-            accum = accum + lgt.color_int.rgb * (falloff * spot_att * vis * phase * vol_w * h_density * step_len * 0.45);
+            let kind_scale = select(0.28, 0.45, kind == 2u);
+            accum = accum + lgt.color_int.rgb * (falloff * spot_att * vis * phase * vol_w * h_density * step_len * kind_scale);
         }
     }
 

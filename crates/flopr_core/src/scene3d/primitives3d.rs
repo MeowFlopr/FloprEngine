@@ -430,6 +430,34 @@ pub fn build_torus(major_r: f32, minor_r: f32, major_seg: u32, minor_seg: u32) -
     mesh
 }
 
+pub fn build_primitive_mesh_key(shape: &str) -> Option<&'static str> {
+    match shape.trim().to_ascii_lowercase().as_str() {
+        "cube" | "box" => Some("cube"),
+        "sphere" => Some("sphere"),
+        "cylinder" => Some("cylinder"),
+        "capsule" => Some("capsule"),
+        "plane" | "quad" => Some("plane"),
+        "cone" => Some("cone"),
+        "pyramid" => Some("pyramid"),
+        "torus" => Some("torus"),
+        _ => None,
+    }
+}
+
+pub fn mesh_kind_from_key(shape: &str) -> Option<MeshKind> {
+    match build_primitive_mesh_key(shape)? {
+        "cube" => Some(MeshKind::Cube),
+        "sphere" => Some(MeshKind::Sphere),
+        "cylinder" => Some(MeshKind::Cylinder),
+        "capsule" => Some(MeshKind::Capsule),
+        "plane" => Some(MeshKind::Plane),
+        "cone" => Some(MeshKind::Cone),
+        "pyramid" => Some(MeshKind::Pyramid),
+        "torus" => Some(MeshKind::Torus),
+        _ => None,
+    }
+}
+
 pub fn build_primitive(kind: MeshKind) -> MeshData3D {
     match kind {
         MeshKind::Cube | MeshKind::Asset => build_cube(),

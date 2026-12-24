@@ -1,6 +1,7 @@
 use crate::components::Transform;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 fn default_true() -> bool {
     true
@@ -72,6 +73,18 @@ fn default_shadow_bias() -> f32 {
 
 fn default_billboard_size() -> [f32; 2] {
     [1.0, 1.0]
+}
+
+fn default_billboard_pivot() -> [f32; 2] {
+    [0.5, 0.5]
+}
+
+fn default_sheet_grid() -> [u32; 2] {
+    [1, 1]
+}
+
+fn default_billboard_alpha_cutoff() -> f32 {
+    0.5
 }
 
 fn default_p3d_rate() -> f32 {
@@ -150,6 +163,7 @@ pub enum MaterialPattern3D {
     Snow,
     Cobble,
     Grid,
+    Fabric,
 }
 
 impl MaterialPattern3D {
@@ -165,6 +179,7 @@ impl MaterialPattern3D {
             "snow" => Some(Self::Snow),
             "cobble" | "cobblestone" => Some(Self::Cobble),
             "grid" | "checker" => Some(Self::Grid),
+            "fabric" | "cloth" | "linen" | "canvas" => Some(Self::Fabric),
             _ => None,
         }
     }
@@ -181,8 +196,99 @@ impl MaterialPattern3D {
             Self::Snow => "snow",
             Self::Cobble => "cobble",
             Self::Grid => "grid",
+            Self::Fabric => "fabric",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum MaterialMergeMode3D {
+    #[default]
+    Legacy,
+    Tint,
+    Override,
+    Replace,
+}
+
+impl MaterialMergeMode3D {
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "legacy" => Some(Self::Legacy),
+            "tint" => Some(Self::Tint),
+            "override" => Some(Self::Override),
+            "replace" => Some(Self::Replace),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Tint => "tint",
+            Self::Override => "override",
+            Self::Replace => "replace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MaterialField3D {
+    BaseColor,
+    AlbedoTexture,
+    Metallic,
+    Roughness,
+    MetallicRoughnessTexture,
+    NormalTexture,
+    NormalScale,
+    AoTexture,
+    AoStrength,
+    Emissive,
+    EmissiveStrength,
+    EmissiveTexture,
+    AlphaMode,
+    DoubleSided,
+    Unlit,
+    UvScale,
+    UvOffset,
+    ToonSteps,
+    DiffuseWrap,
+    RimStrength,
+    RimColor,
+    ShadowColor,
+    OutlineWidth,
+    OutlineColor,
+    Clearcoat,
+    ClearcoatRoughness,
+    Subsurface,
+    SubsurfaceColor,
+    Sheen,
+    PixelArt,
+    Pattern,
+    PatternScale,
+    PatternStrength,
+    TileSizeM,
+    Triplanar,
+    SurfacePreset,
+    Wetness,
+    VariationSeed,
+    Shader,
+    ShaderParams,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MaterialSlotOverride3D {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_name: Option<String>,
+    #[serde(default)]
+    pub mode: MaterialMergeMode3D,
+    #[serde(default)]
+    pub material: Material3D,
+}
+
+fn is_legacy_merge_mode(mode: &MaterialMergeMode3D) -> bool {
+    *mode == MaterialMergeMode3D::Legacy
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,6 +359,26 @@ pub struct Material3D {
     pub pattern_scale: f32,
     #[serde(default = "default_pattern_strength")]
     pub pattern_strength: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_size_m: Option<[f32; 2]>,
+    #[serde(default)]
+    pub triplanar: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_preset: Option<String>,
+    #[serde(default)]
+    pub wetness: f32,
+    #[serde(default)]
+    pub variation_seed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<String>,
+    #[serde(default)]
+    pub shader_params: [f32; 4],
+    #[serde(default, skip_serializing_if = "is_legacy_merge_mode")]
+    pub merge_mode: MaterialMergeMode3D,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub set_fields: BTreeSet<MaterialField3D>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_overrides: Vec<MaterialSlotOverride3D>,
 }
 
 fn default_clearcoat_roughness() -> f32 {
@@ -299,7 +425,52 @@ impl Default for Material3D {
             pattern: MaterialPattern3D::None,
             pattern_scale: 1.0,
             pattern_strength: default_pattern_strength(),
+            tile_size_m: None,
+            triplanar: false,
+            surface_preset: None,
+            wetness: 0.0,
+            variation_seed: 0,
+            shader: None,
+            shader_params: [0.0; 4],
+            merge_mode: MaterialMergeMode3D::Legacy,
+            set_fields: BTreeSet::new(),
+            slot_overrides: Vec::new(),
         }
+    }
+}
+
+impl Material3D {
+    pub fn mark_field_set(&mut self, field: MaterialField3D) {
+        self.set_fields.insert(field);
+    }
+
+    pub fn is_field_set(&self, field: MaterialField3D) -> bool {
+        self.set_fields.contains(&field)
+    }
+
+    pub fn is_legacy_implicit_full_replace(&self) -> bool {
+        if self.merge_mode != MaterialMergeMode3D::Legacy {
+            return false;
+        }
+        let has_custom_albedo_tex = self
+            .albedo_texture
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let white_diff = (self.base_color[0] - 1.0).abs() >= 1e-4
+            || (self.base_color[1] - 1.0).abs() >= 1e-4
+            || (self.base_color[2] - 1.0).abs() >= 1e-4
+            || (self.base_color[3] - 1.0).abs() >= 1e-4;
+        has_custom_albedo_tex || white_diff
+    }
+
+    pub fn has_only_slot_overrides(&self) -> bool {
+        if self.slot_overrides.is_empty() || !self.set_fields.is_empty() {
+            return false;
+        }
+        let mut without_slots = self.clone();
+        without_slots.slot_overrides.clear();
+        without_slots.merge_mode = MaterialMergeMode3D::Legacy;
+        without_slots == Self::default()
     }
 }
 
@@ -499,6 +670,20 @@ pub struct Environment3D {
     pub grade_gain: [f32; 3],
     #[serde(default)]
     pub film_grain: f32,
+    #[serde(default)]
+    pub ssr_enabled: bool,
+    #[serde(default = "default_ssr_intensity")]
+    pub ssr_intensity: f32,
+    #[serde(default)]
+    pub contact_shadows: bool,
+    #[serde(default = "default_true")]
+    pub fxaa_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighting_preset: Option<String>,
+}
+
+fn default_ssr_intensity() -> f32 {
+    0.75
 }
 
 fn default_sun_intensity() -> f32 {
@@ -593,6 +778,11 @@ impl Default for Environment3D {
             grade_gamma: [1.0, 1.0, 1.0],
             grade_gain: [1.0, 1.0, 1.0],
             film_grain: 0.0,
+            ssr_enabled: false,
+            ssr_intensity: default_ssr_intensity(),
+            contact_shadows: false,
+            fxaa_enabled: true,
+            lighting_preset: None,
         }
     }
 }
@@ -616,6 +806,7 @@ impl Environment3D {
                 env.shadows_enabled = true;
                 env.cloud_coverage = 0.0;
                 env.horizon_haze = 0.15;
+                env.lighting_preset = Some(String::from("studio"));
                 Some(env)
             }
             "daylight" => {
@@ -629,6 +820,7 @@ impl Environment3D {
                 env.exposure = 1.0;
                 env.cloud_coverage = 0.45;
                 env.horizon_haze = 0.38;
+                env.lighting_preset = Some(String::from("daylight"));
                 Some(env)
             }
             "stylized" => {
@@ -645,6 +837,7 @@ impl Environment3D {
                 env.exposure = 1.05;
                 env.cloud_coverage = 0.50;
                 env.horizon_haze = 0.35;
+                env.lighting_preset = Some(String::from("stylized"));
                 Some(env)
             }
             "scifi" | "sci_fi" | "sci-fi" => {
@@ -661,6 +854,7 @@ impl Environment3D {
                 env.exposure = 1.05;
                 env.cloud_coverage = 0.0;
                 env.horizon_haze = 0.15;
+                env.lighting_preset = Some(String::from("scifi"));
                 Some(env)
             }
             "golden_hour" | "goldenhour" => {
@@ -684,6 +878,7 @@ impl Environment3D {
                 env.tonemap = TonemapMode3D::AgX;
                 env.cloud_coverage = 0.35;
                 env.horizon_haze = 0.65;
+                env.lighting_preset = Some(String::from("golden_hour"));
                 Some(env)
             }
             "noir" => {
@@ -704,6 +899,7 @@ impl Environment3D {
                 env.grade_contrast = 1.22;
                 env.film_grain = 0.06;
                 env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("noir"));
                 Some(env)
             }
             "neon_club" | "neonclub" => {
@@ -723,11 +919,307 @@ impl Environment3D {
                 env.grade_contrast = 1.12;
                 env.grade_saturation = 1.18;
                 env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("neon_club"));
+                Some(env)
+            }
+            "daylight_interior" | "interior" => {
+                env.sky_mode = SkyMode3D::Procedural;
+                env.sky_top_color = [0.22, 0.44, 0.78];
+                env.sky_horizon_color = [0.76, 0.84, 0.92];
+                env.sky_ground_color = [0.22, 0.21, 0.20];
+                env.sun_direction = [-0.55, -0.45, -0.70];
+                env.sun_color = [1.0, 0.96, 0.90];
+                env.sun_intensity = 2.4;
+                env.ambient_intensity = 0.62;
+                env.ibl_intensity = 0.92;
+                env.fog_enabled = true;
+                env.fog_color = [0.70, 0.76, 0.82];
+                env.fog_density = 0.008;
+                env.fog_start = 12.0;
+                env.fog_end = 140.0;
+                env.exposure = 1.05;
+                env.tonemap = TonemapMode3D::AgX;
+                env.cloud_coverage = 0.30;
+                env.horizon_haze = 0.30;
+                env.lighting_preset = Some(String::from("daylight_interior"));
+                Some(env)
+            }
+            "twilight_practical" | "twilight" => {
+                env.sky_mode = SkyMode3D::Gradient;
+                env.sky_top_color = [0.07, 0.11, 0.24];
+                env.sky_horizon_color = [0.24, 0.30, 0.46];
+                env.sky_ground_color = [0.06, 0.07, 0.10];
+                env.sun_direction = [-0.60, -0.22, -0.76];
+                env.sun_color = [0.62, 0.72, 0.96];
+                env.sun_intensity = 0.72;
+                env.ambient_intensity = 0.24;
+                env.ibl_intensity = 0.46;
+                env.fog_enabled = true;
+                env.fog_color = [0.16, 0.20, 0.30];
+                env.fog_density = 0.014;
+                env.fog_start = 10.0;
+                env.fog_end = 110.0;
+                env.volumetric_intensity = 0.28;
+                env.grade_temperature = -0.08;
+                env.exposure = 1.08;
+                env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("twilight_practical"));
+                Some(env)
+            }
+            "overcast_exterior" | "overcast" => {
+                env.sky_mode = SkyMode3D::Procedural;
+                env.sky_top_color = [0.48, 0.54, 0.62];
+                env.sky_horizon_color = [0.68, 0.73, 0.78];
+                env.sky_ground_color = [0.22, 0.23, 0.24];
+                env.sun_direction = [-0.30, -0.78, -0.55];
+                env.sun_color = [0.90, 0.94, 0.98];
+                env.sun_intensity = 1.05;
+                env.ambient_intensity = 0.78;
+                env.ibl_intensity = 0.95;
+                env.fog_enabled = true;
+                env.fog_color = [0.68, 0.74, 0.80];
+                env.fog_density = 0.016;
+                env.fog_start = 14.0;
+                env.fog_end = 120.0;
+                env.cloud_coverage = 0.85;
+                env.horizon_haze = 0.55;
+                env.exposure = 1.0;
+                env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("overcast_exterior"));
+                Some(env)
+            }
+            "stormy_night" | "stormy" => {
+                env.sky_mode = SkyMode3D::Gradient;
+                env.sky_top_color = [0.02, 0.03, 0.07];
+                env.sky_horizon_color = [0.07, 0.10, 0.18];
+                env.sky_ground_color = [0.01, 0.02, 0.04];
+                env.sun_direction = [-0.48, -0.58, -0.66];
+                env.sun_color = [0.55, 0.68, 0.95];
+                env.sun_intensity = 0.85;
+                env.ambient_intensity = 0.14;
+                env.ibl_intensity = 0.38;
+                env.fog_enabled = true;
+                env.fog_color = [0.06, 0.09, 0.15];
+                env.fog_density = 0.028;
+                env.fog_start = 8.0;
+                env.fog_end = 95.0;
+                env.fog_height_falloff = 0.06;
+                env.volumetric_intensity = 0.42;
+                env.ssr_enabled = true;
+                env.ssr_intensity = 0.85;
+                env.contact_shadows = true;
+                env.grade_temperature = -0.18;
+                env.grade_contrast = 1.18;
+                env.exposure = 1.12;
+                env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("stormy_night"));
+                Some(env)
+            }
+            "warm_interior" => {
+                env.sky_mode = SkyMode3D::Gradient;
+                env.sky_top_color = [0.16, 0.12, 0.10];
+                env.sky_horizon_color = [0.34, 0.24, 0.16];
+                env.sky_ground_color = [0.10, 0.07, 0.05];
+                env.sun_direction = [-0.42, -0.60, -0.68];
+                env.sun_color = [1.0, 0.76, 0.48];
+                env.sun_intensity = 0.55;
+                env.ambient_intensity = 0.32;
+                env.ibl_intensity = 0.58;
+                env.fog_enabled = true;
+                env.fog_color = [0.28, 0.20, 0.14];
+                env.fog_density = 0.008;
+                env.fog_start = 10.0;
+                env.fog_end = 70.0;
+                env.contact_shadows = true;
+                env.grade_temperature = 0.18;
+                env.grade_contrast = 1.06;
+                env.exposure = 1.05;
+                env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("warm_interior"));
+                Some(env)
+            }
+            "neon_rain" => {
+                env.sky_mode = SkyMode3D::Gradient;
+                env.sky_top_color = [0.02, 0.02, 0.07];
+                env.sky_horizon_color = [0.12, 0.05, 0.20];
+                env.sky_ground_color = [0.02, 0.02, 0.05];
+                env.sun_direction = [-0.36, -0.72, -0.59];
+                env.sun_color = [0.58, 0.74, 1.0];
+                env.sun_intensity = 0.45;
+                env.ambient_intensity = 0.14;
+                env.ibl_intensity = 0.52;
+                env.fog_enabled = true;
+                env.fog_color = [0.08, 0.06, 0.16];
+                env.fog_density = 0.024;
+                env.fog_start = 6.0;
+                env.fog_end = 85.0;
+                env.volumetric_intensity = 0.52;
+                env.ssr_enabled = true;
+                env.ssr_intensity = 0.95;
+                env.contact_shadows = true;
+                env.grade_contrast = 1.16;
+                env.grade_saturation = 1.22;
+                env.exposure = 1.08;
+                env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("neon_rain"));
+                Some(env)
+            }
+            "alpine_day" => {
+                env.sky_mode = SkyMode3D::Procedural;
+                env.sky_top_color = [0.10, 0.34, 0.84];
+                env.sky_horizon_color = [0.74, 0.86, 0.98];
+                env.sky_ground_color = [0.30, 0.34, 0.38];
+                env.sun_direction = [-0.42, -0.78, -0.46];
+                env.sun_color = [1.0, 0.98, 0.94];
+                env.sun_intensity = 3.2;
+                env.ambient_intensity = 0.46;
+                env.ibl_intensity = 0.88;
+                env.fog_enabled = true;
+                env.fog_color = [0.72, 0.84, 0.96];
+                env.fog_density = 0.005;
+                env.fog_start = 35.0;
+                env.fog_end = 260.0;
+                env.cloud_coverage = 0.28;
+                env.horizon_haze = 0.32;
+                env.contact_shadows = true;
+                env.grade_temperature = -0.04;
+                env.grade_contrast = 1.05;
+                env.exposure = 0.98;
+                env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("alpine_day"));
+                Some(env)
+            }
+            "horror_fluorescent" => {
+                env.sky_mode = SkyMode3D::SolidColor;
+                env.sky_top_color = [0.02, 0.04, 0.03];
+                env.sky_horizon_color = [0.05, 0.08, 0.06];
+                env.sky_ground_color = [0.01, 0.02, 0.02];
+                env.sun_direction = [0.0, -1.0, 0.0];
+                env.sun_color = [0.72, 0.94, 0.78];
+                env.sun_intensity = 0.15;
+                env.ambient_intensity = 0.12;
+                env.ibl_intensity = 0.26;
+                env.fog_enabled = true;
+                env.fog_color = [0.08, 0.12, 0.09];
+                env.fog_density = 0.032;
+                env.fog_start = 4.0;
+                env.fog_end = 48.0;
+                env.volumetric_intensity = 0.38;
+                env.contact_shadows = true;
+                env.grade_temperature = -0.10;
+                env.grade_tint = -0.24;
+                env.grade_saturation = 0.68;
+                env.grade_contrast = 1.24;
+                env.film_grain = 0.08;
+                env.exposure = 1.12;
+                env.tonemap = TonemapMode3D::AgX;
+                env.lighting_preset = Some(String::from("horror_fluorescent"));
                 Some(env)
             }
             _ => None,
         }
     }
+
+    pub fn preset_names() -> &'static [&'static str] {
+        &[
+            "studio",
+            "daylight",
+            "daylight_interior",
+            "twilight_practical",
+            "overcast_exterior",
+            "stylized",
+            "scifi",
+            "golden_hour",
+            "noir",
+            "neon_club",
+            "stormy_night",
+            "warm_interior",
+            "neon_rain",
+            "alpine_day",
+            "horror_fluorescent",
+        ]
+    }
+}
+
+fn default_probe_extents() -> [f32; 3] {
+    [6.0, 3.0, 6.0]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReflectionProbe3D {
+    #[serde(default = "default_probe_extents")]
+    pub box_extents: [f32; 3],
+    #[serde(default = "default_one")]
+    pub intensity: f32,
+    #[serde(default = "default_one")]
+    pub blend_distance: f32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_true")]
+    pub bake_dirty: bool,
+    #[serde(default)]
+    pub indoor_only: bool,
+}
+
+impl Default for ReflectionProbe3D {
+    fn default() -> Self {
+        Self {
+            box_extents: default_probe_extents(),
+            intensity: 1.0,
+            blend_distance: 1.0,
+            priority: 0,
+            bake_dirty: true,
+            indoor_only: false,
+        }
+    }
+}
+
+fn default_decal_size() -> [f32; 3] {
+    [2.0, 1.0, 2.0]
+}
+
+fn default_decal_roughness() -> f32 {
+    0.7
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decal3D {
+    #[serde(default = "default_decal_size")]
+    pub size: [f32; 3],
+    #[serde(default)]
+    pub texture_path: String,
+    #[serde(default = "default_white")]
+    pub color: [f32; 4],
+    #[serde(default = "default_decal_roughness")]
+    pub roughness: f32,
+    #[serde(default)]
+    pub normal_strength: f32,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub layer_order: i32,
+}
+
+impl Default for Decal3D {
+    fn default() -> Self {
+        Self {
+            size: default_decal_size(),
+            texture_path: String::new(),
+            color: default_white(),
+            roughness: default_decal_roughness(),
+            normal_strength: 0.0,
+            opacity: 1.0,
+            layer_order: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BillboardFacing3D {
+    #[default]
+    Spherical,
+    Cylindrical,
+    Fixed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -742,8 +1234,36 @@ pub struct Billboard3D {
     pub pixel_art: bool,
     #[serde(default)]
     pub cylindrical: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing: Option<BillboardFacing3D>,
+    #[serde(default = "default_billboard_pivot")]
+    pub pivot: [f32; 2],
+    #[serde(default = "default_sheet_grid")]
+    pub sheet_grid: [u32; 2],
+    #[serde(default)]
+    pub frame: u32,
+    #[serde(default)]
+    pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
     #[serde(default = "default_true")]
     pub unlit: bool,
+    #[serde(default)]
+    pub cast_shadows: bool,
+    #[serde(default = "default_true")]
+    pub receive_shadows: bool,
+    #[serde(default = "default_billboard_alpha_cutoff")]
+    pub alpha_cutoff: f32,
+}
+
+impl Billboard3D {
+    pub fn resolved_facing(&self) -> BillboardFacing3D {
+        self.facing.unwrap_or(if self.cylindrical {
+            BillboardFacing3D::Cylindrical
+        } else {
+            BillboardFacing3D::Spherical
+        })
+    }
 }
 
 impl Default for Billboard3D {
@@ -754,7 +1274,16 @@ impl Default for Billboard3D {
             texture: None,
             pixel_art: true,
             cylindrical: false,
+            facing: None,
+            pivot: default_billboard_pivot(),
+            sheet_grid: default_sheet_grid(),
+            frame: 0,
+            flip_x: false,
+            flip_y: false,
             unlit: true,
+            cast_shadows: false,
+            receive_shadows: true,
+            alpha_cutoff: default_billboard_alpha_cutoff(),
         }
     }
 }
@@ -990,6 +1519,12 @@ mod tests {
         let mat: Material3D = ron::from_str(legacy).unwrap();
         assert!(!mat.pixel_art);
         assert!((mat.roughness - 0.7).abs() < 1e-5);
+        assert_eq!(mat.merge_mode, super::MaterialMergeMode3D::Legacy);
+        assert!(mat.set_fields.is_empty());
+        assert!(mat.slot_overrides.is_empty());
+        assert!(mat.tile_size_m.is_none());
+        assert!(!mat.triplanar);
+        assert!(mat.is_legacy_implicit_full_replace());
     }
 
     #[test]
@@ -1047,5 +1582,50 @@ mod tests {
 
         let club = Environment3D::from_preset("neon_club").unwrap();
         assert!(club.volumetric_intensity > 0.3);
+
+        for name in [
+            "stormy_night",
+            "warm_interior",
+            "golden_hour",
+            "neon_rain",
+            "alpine_day",
+            "horror_fluorescent",
+        ] {
+            let p = Environment3D::from_preset(name).expect(name);
+            assert_eq!(p.lighting_preset.as_deref(), Some(name));
+        }
+        assert!(Environment3D::from_preset("stormy_night").unwrap().ssr_enabled);
+        assert!(Environment3D::from_preset("neon_rain").unwrap().ssr_enabled);
+    }
+
+    #[test]
+    fn phase4a_legacy_ron_defaults_for_env_mat_and_new_components() {
+        let legacy_mat = "(base_color: (0.8, 0.8, 0.8, 1.0), roughness: 0.4)";
+        let mat: Material3D = ron::from_str(legacy_mat).unwrap();
+        assert!((mat.wetness - 0.0).abs() < 1e-6);
+
+        let legacy_env = "(sky_mode: Procedural, exposure: 1.1)";
+        let env: Environment3D = ron::from_str(legacy_env).unwrap();
+        assert!(!env.ssr_enabled);
+        assert!((env.ssr_intensity - 0.75).abs() < 1e-5);
+        assert!(!env.contact_shadows);
+        assert!(env.fxaa_enabled);
+        assert!(env.lighting_preset.is_none());
+
+        let probe: super::ReflectionProbe3D = ron::from_str("()").unwrap();
+        assert_eq!(probe.box_extents, [6.0, 3.0, 6.0]);
+        assert!((probe.intensity - 1.0).abs() < 1e-6);
+        assert!((probe.blend_distance - 1.0).abs() < 1e-6);
+        assert_eq!(probe.priority, 0);
+        assert!(probe.bake_dirty);
+        assert!(!probe.indoor_only);
+
+        let decal: super::Decal3D = ron::from_str("()").unwrap();
+        assert_eq!(decal.size, [2.0, 1.0, 2.0]);
+        assert!(decal.texture_path.is_empty());
+        assert_eq!(decal.color, [1.0, 1.0, 1.0, 1.0]);
+        assert!((decal.roughness - 0.7).abs() < 1e-6);
+        assert!((decal.opacity - 1.0).abs() < 1e-6);
+        assert_eq!(decal.layer_order, 0);
     }
 }

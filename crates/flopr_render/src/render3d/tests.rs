@@ -157,6 +157,7 @@ fn temp_test_dir(tag: &str) -> PathBuf {
 #[test]
 fn material_merge_preserves_glb_textures_and_applies_stylization() {
     let glb_entry = GltfMaterialEntry {
+        name: String::from("chalice"),
         material: Material3D {
             base_color: [0.88, 0.72, 0.56, 1.0],
             metallic: 0.85,
@@ -905,7 +906,7 @@ fn spot_light_local_shadow_occludes_floor_headless() {
         ..Default::default()
     });
     cube.material3d = Some(Material3D::default());
-    world.spawn_from_data(cube);
+    let cube_id = world.spawn_from_data(cube);
 
     let mut spot = EntityData::new_empty(0, "Spot");
     spot.transform.position = [-0.6, 5.2, 0.0];
@@ -941,6 +942,103 @@ fn spot_light_local_shadow_occludes_floor_headless() {
         luma_lit_max > 80 && luma_lit_max > luma_shadow_min + 45,
         "expected spot shadow contrast on floor, got lit_max={luma_lit_max}, shadow_min={luma_shadow_min}"
     );
+
+    for i in 0..2 {
+        let mut bulb = EntityData::new_empty(0, "Dormant bulb");
+        bulb.transform.position = [0.0, 5.0, 5.5];
+        bulb.light3d = Some(flopr_core::Light3D {
+            kind: flopr_core::LightKind3D::Point { range: 15.0 },
+            color: if i == 0 { [0.0; 3] } else { [1.0; 3] },
+            intensity: if i == 0 { 1.0 } else { 0.0 },
+            cast_shadows: true,
+            enabled: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(bulb);
+    }
+    let png = renderer
+        .render_to_png(&device, &queue, &world, 160, 120, RenderOptions::default())
+        .unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let delta = img_s.pixels().zip(img.pixels())
+        .map(|(a, b)| a[0].abs_diff(b[0]))
+        .max().unwrap();
+    eprintln!("Spot floor: light={luma_lit_max}, shadow={luma_shadow_min}, dormant bulb delta={delta}");
+    assert!(delta <= 2, "inactive bulbs displaced a spotlight shadow: max delta={delta}");
+
+    // A closed sphere casts from its nearest surface in both material modes.
+    let mut sphere = world.get_entity_data(cube_id).unwrap();
+    sphere.transform.position[1] = 0.55;
+    sphere.mesh.as_mut().unwrap().kind = MeshKind::Sphere;
+    let mut render_sphere = |double_sided: bool| {
+        sphere.material3d.as_mut().unwrap().double_sided = double_sided;
+        world.update_entity_data(sphere.clone()).unwrap();
+        let png = renderer
+            .render_to_png(&device, &queue, &world, 320, 240, RenderOptions::default())
+            .unwrap();
+        image::load_from_memory(&png).unwrap().to_rgba8()
+    };
+    let single = render_sphere(false);
+    let double = render_sphere(true);
+    let leaks = single
+        .pixels()
+        .zip(double.pixels())
+        .filter(|(a, b)| a[0].saturating_sub(b[0]) > 25)
+        .count();
+    eprintln!("Sphere shadow: {leaks} bright pixels relative to double-sided reference");
+    assert!(leaks < 16, "contact shadow contains a light leak: {leaks} pixels");
+}
+
+#[test]
+fn solid_black_sky_has_no_studio_reflections_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let mut world = EngineWorld::new();
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sky_horizon_color = [0.0; 3];
+    world.env3d.sun_intensity = 0.0;
+    world.env3d.ambient_intensity = 0.0;
+    world.env3d.ibl_intensity = 1.0;
+    world.env3d.shadows_enabled = false;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 5.5, 6.5];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 50.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut floor = EntityData::new_empty(0, "Floor");
+    floor.transform.scale = [12.0, 1.0, 12.0];
+    floor.mesh = Some(Mesh3D {
+        kind: MeshKind::Plane,
+        ..Default::default()
+    });
+    floor.material3d = Some(Material3D {
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        roughness: 0.25,
+        metallic: 0.9,
+        clearcoat: 0.8,
+        ..Default::default()
+    });
+    world.spawn_from_data(floor);
+
+
+    let png = renderer
+        .render_to_png(&device, &queue, &world, 96, 64, RenderOptions::default())
+        .unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let peak = img.pixels().flat_map(|p| [p[0], p[1], p[2]]).max().unwrap();
+    eprintln!("Solid black environment: peak channel={peak}");
+    assert!(peak <= 3, "unexpected energy in black environment: peak={peak}");
 }
 
 #[test]
@@ -1060,5 +1158,699 @@ fn cinematic_dof_volumetric_height_fog_and_color_grading_headless() {
     assert!(
         center[0].abs_diff(center[1]) <= 3 && center[1].abs_diff(center[2]) <= 3,
         "expected desaturated grayscale output from grade_saturation=0.0, got {center:?}"
+    );
+}
+
+#[test]
+fn mesh_cache_hot_reloads_modified_glb_and_invalidates_embedded_textures_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let dir = temp_test_dir("glb_hot_reload");
+    let red_png = make_solid_png([230, 35, 35, 255]);
+    let blue_png = make_solid_png([35, 65, 235, 255]);
+    let glb_path = dir.join("prop.glb");
+    std::fs::write(
+        &glb_path,
+        build_quad_glb([1.0, 1.0, 1.0, 1.0], Some(&red_png), [1.0, 1.0, 1.0, 1.0], true),
+    )
+    .unwrap();
+
+    let mut world = EngineWorld::new();
+    world.project_root = Some(dir.clone());
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sun_direction = [0.0, -0.2, -1.0];
+    world.env3d.sun_intensity = 2.2;
+    world.env3d.ambient_intensity = 0.5;
+    world.env3d.ibl_intensity = 0.0;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 0.0, 3.0];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 50.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut prop = EntityData::new_empty(0, "Prop");
+    prop.mesh = Some(Mesh3D {
+        kind: MeshKind::Asset,
+        asset_path: Some(String::from("prop.glb")),
+        ..Default::default()
+    });
+    world.spawn_from_data(prop);
+
+    let first_png = renderer
+        .render_to_png(&device, &queue, &world, 64, 64, RenderOptions::default())
+        .unwrap();
+    let first_px = image::load_from_memory(&first_png)
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(32, 32)
+        .0;
+    assert!(
+        first_px[0] > first_px[2] + 60,
+        "expected initial red GLB render, got {first_px:?}"
+    );
+
+    std::fs::write(
+        &glb_path,
+        build_quad_glb([1.0, 1.0, 1.0, 1.0], Some(&blue_png), [0.99, 1.0, 1.0, 1.0], true),
+    )
+    .unwrap();
+
+    let second_png = renderer
+        .render_to_png(&device, &queue, &world, 64, 64, RenderOptions::default())
+        .unwrap();
+    let second_px = image::load_from_memory(&second_png)
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(32, 32)
+        .0;
+    assert!(
+        second_px[2] > second_px[0] + 60,
+        "expected hot-reloaded blue GLB render, got {second_px:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn make_half_masked_png() -> Vec<u8> {
+    let mut img = image::RgbaImage::new(32, 32);
+    for y in 0..32 {
+        for x in 0..32 {
+            let alpha = if x < 16 { 255 } else { 0 };
+            img.put_pixel(x, y, image::Rgba([220, 220, 220, alpha]));
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut cur = std::io::Cursor::new(&mut bytes);
+    img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+    bytes
+}
+
+#[test]
+fn alpha_masked_card_casts_cutout_shadow_not_solid_rect_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let dir = temp_test_dir("alpha_masked_shadow");
+    std::fs::write(dir.join("half_mask.png"), make_half_masked_png()).unwrap();
+
+    let mut world = EngineWorld::new();
+    world.project_root = Some(dir.clone());
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sky_horizon_color = [0.05, 0.05, 0.06];
+    world.env3d.sun_direction = [0.0, -1.0, -0.15];
+    world.env3d.sun_color = [1.0, 1.0, 1.0];
+    world.env3d.sun_intensity = 3.2;
+    world.env3d.ambient_intensity = 0.0;
+    world.env3d.ibl_intensity = 0.0;
+    world.env3d.shadows_enabled = true;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 5.5, 7.0];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 50.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut floor = EntityData::new_empty(0, "Floor");
+    floor.transform.scale = [14.0, 1.0, 14.0];
+    floor.mesh = Some(Mesh3D {
+        kind: MeshKind::Plane,
+        ..Default::default()
+    });
+    floor.material3d = Some(Material3D {
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        roughness: 0.9,
+        ..Default::default()
+    });
+    world.spawn_from_data(floor);
+
+    let mut cutout = EntityData::new_empty(0, "CutoutCard");
+    cutout.transform.position = [0.0, 2.8, 0.0];
+    cutout.transform.scale = [3.0, 1.0, 3.0];
+    cutout.mesh = Some(Mesh3D {
+        kind: MeshKind::Plane,
+        ..Default::default()
+    });
+    cutout.material3d = Some(Material3D {
+        albedo_texture: Some(String::from("half_mask.png")),
+        alpha_mode: AlphaMode3D::Mask { cutoff: 0.5 },
+        double_sided: true,
+        unlit: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cutout);
+
+    let png = renderer
+        .render_to_png(&device, &queue, &world, 160, 120, RenderOptions::default())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+
+    let mut left_min = 255u16;
+    let mut right_min = 255u16;
+    for y in 52..72 {
+        for x in 55..75 {
+            let p = img.get_pixel(x, y).0;
+            left_min = left_min.min((p[0] as u16 + p[1] as u16 + p[2] as u16) / 3);
+        }
+        for x in 85..105 {
+            let p = img.get_pixel(x, y).0;
+            right_min = right_min.min((p[0] as u16 + p[1] as u16 + p[2] as u16) / 3);
+        }
+    }
+    assert!(
+        right_min > left_min + 45,
+        "expected cutout shadow on left floor (left_min={left_min}) and lit right floor (right_min={right_min})"
+    );
+}
+
+#[test]
+fn ortho3d_camera_preserves_size_across_depth_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let mut world = EngineWorld::new();
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sky_horizon_color = [0.0, 0.0, 0.0];
+    world.env3d.sun_intensity = 0.0;
+    world.env3d.ambient_intensity = 1.0;
+    world.env3d.ibl_intensity = 0.0;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    let mut cam = EntityData::new_empty(0, "OrthoCam");
+    cam.transform.position = [0.0, 0.0, 10.0];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Ortho3D {
+            ortho_height: 6.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    for (name, x, z) in [("NearCube", -2.0_f32, 2.0_f32), ("FarCube", 2.0_f32, -10.0_f32)] {
+        let mut cube = EntityData::new_empty(0, name);
+        cube.transform.position = [x, 0.0, z];
+        cube.transform.scale = [1.5, 1.5, 1.5];
+        cube.mesh = Some(Mesh3D {
+            kind: MeshKind::Cube,
+            ..Default::default()
+        });
+        cube.material3d = Some(Material3D {
+            base_color: [0.95, 0.35, 0.2, 1.0],
+            unlit: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(cube);
+    }
+
+    let png = renderer
+        .render_to_png(&device, &queue, &world, 160, 120, RenderOptions::default())
+        .unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+
+    let count_lit_rows = |x_range: std::ops::Range<u32>| -> usize {
+        (0..120u32)
+            .filter(|&y| {
+                x_range
+                    .clone()
+                    .any(|x| img.get_pixel(x, y).0[0] > 120)
+            })
+            .count()
+    };
+    let near_rows = count_lit_rows(0..80);
+    let far_rows = count_lit_rows(80..160);
+    assert!(
+        near_rows >= 20 && near_rows.abs_diff(far_rows) <= 1,
+        "expected equal screen height in Ortho3D across depths, got near_rows={near_rows}, far_rows={far_rows}"
+    );
+}
+
+#[test]
+fn lit_billboard3d_receives_light_and_casts_cutout_shadow_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let dir = temp_test_dir("lit_billboard3d_shadow");
+    std::fs::write(dir.join("half_mask.png"), make_half_masked_png()).unwrap();
+
+    let mut world = EngineWorld::new();
+    world.project_root = Some(dir.clone());
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sky_horizon_color = [0.02, 0.02, 0.03];
+    world.env3d.sun_direction = [0.0, -0.65, -0.76];
+    world.env3d.sun_color = [1.0, 1.0, 1.0];
+    world.env3d.sun_intensity = 3.5;
+    world.env3d.ambient_intensity = 0.0;
+    world.env3d.ibl_intensity = 0.0;
+    world.env3d.shadows_enabled = true;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 4.2, 4.8];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 50.0,
+            target: [0.0, 0.6, -0.8],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut floor = EntityData::new_empty(0, "Floor");
+    floor.transform.scale = [16.0, 1.0, 16.0];
+    floor.mesh = Some(Mesh3D {
+        kind: MeshKind::Plane,
+        ..Default::default()
+    });
+    floor.material3d = Some(Material3D {
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        roughness: 0.9,
+        ..Default::default()
+    });
+    world.spawn_from_data(floor);
+
+    let mut bb_ent = EntityData::new_empty(0, "PaperStandee");
+    bb_ent.transform.position = [0.0, 0.0, 0.0];
+    bb_ent.billboard3d = Some(flopr_core::Billboard3D {
+        size: [2.4, 2.2],
+        color: [0.95, 0.6, 0.4, 1.0],
+        texture: Some(String::from("half_mask.png")),
+        pixel_art: true,
+        facing: Some(flopr_core::BillboardFacing3D::Fixed),
+        pivot: [0.5, 0.0],
+        unlit: false,
+        cast_shadows: true,
+        receive_shadows: true,
+        alpha_cutoff: 0.5,
+        ..Default::default()
+    });
+    world.spawn_from_data(bb_ent);
+
+    let lit_png = renderer
+        .render_to_png(&device, &queue, &world, 160, 120, RenderOptions::default())
+        .unwrap();
+    let lit_img = image::load_from_memory(&lit_png).unwrap().to_rgba8();
+
+    let mut left_floor_min = 255u16;
+    let mut right_floor_max = 0u16;
+    for y in 42..64 {
+        for x in 55..74 {
+            let p = lit_img.get_pixel(x, y).0;
+            left_floor_min = left_floor_min.min((p[0] as u16 + p[1] as u16 + p[2] as u16) / 3);
+        }
+        for x in 86..105 {
+            let p = lit_img.get_pixel(x, y).0;
+            right_floor_max = right_floor_max.max((p[0] as u16 + p[1] as u16 + p[2] as u16) / 3);
+        }
+    }
+    assert!(
+        right_floor_max > left_floor_min + 45,
+        "expected cutout shadow behind opaque left billboard half (left_floor_min={left_floor_min}, right_floor_max={right_floor_max})"
+    );
+
+    let mut lit_card_max = 0u16;
+    for y in 66..95 {
+        for x in 56..76 {
+            let p = lit_img.get_pixel(x, y).0;
+            lit_card_max = lit_card_max.max((p[0] as u16 + p[1] as u16 + p[2] as u16) / 3);
+        }
+    }
+
+    world.env3d.sun_intensity = 0.0;
+    let dark_png = renderer
+        .render_to_png(&device, &queue, &world, 160, 120, RenderOptions::default())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let dark_img = image::load_from_memory(&dark_png).unwrap().to_rgba8();
+
+    let mut dark_card_max = 0u16;
+    for y in 66..95 {
+        for x in 56..76 {
+            let p = dark_img.get_pixel(x, y).0;
+            dark_card_max = dark_card_max.max((p[0] as u16 + p[1] as u16 + p[2] as u16) / 3);
+        }
+    }
+    assert!(
+        lit_card_max > dark_card_max + 60,
+        "expected lit Billboard3D to respond to directional light (lit={lit_card_max}, dark={dark_card_max})"
+    );
+}
+
+#[test]
+fn custom_shader3d_fragment_hook_and_builtin_and_invalid_fallback_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let dir = temp_test_dir("custom_shader3d");
+    let custom_wgsl = r#"
+fn custom_fragment(in: CustomFragIn) -> vec4<f32> {
+    let tint = mat.shader_params.rgb;
+    let boost = max(mat.shader_params.a, 1.0);
+    return vec4<f32>(tint * boost, 1.0);
+}
+"#;
+    std::fs::write(dir.join("custom.wgsl"), custom_wgsl).unwrap();
+    std::fs::write(dir.join("broken.wgsl"), "not valid wgsl syntax @@@").unwrap();
+
+    let mut world = EngineWorld::new();
+    world.project_root = Some(dir.clone());
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sky_horizon_color = [0.02, 0.02, 0.02];
+    world.env3d.sun_intensity = 1.0;
+    world.env3d.ambient_intensity = 0.2;
+    world.env3d.ibl_intensity = 0.0;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 1.2, 6.5];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 50.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let mut custom_cube = EntityData::new_empty(0, "CustomHookCube");
+    custom_cube.transform.position = [-1.8, 0.0, 0.0];
+    custom_cube.mesh = Some(Mesh3D {
+        kind: MeshKind::Cube,
+        ..Default::default()
+    });
+    custom_cube.material3d = Some(Material3D {
+        shader: Some(String::from("custom.wgsl")),
+        shader_params: [0.05, 0.9, 0.1, 1.5],
+        ..Default::default()
+    });
+    world.spawn_from_data(custom_cube);
+
+    let mut holo_cube = EntityData::new_empty(0, "HoloCube");
+    holo_cube.transform.position = [0.0, 0.0, 0.0];
+    holo_cube.mesh = Some(Mesh3D {
+        kind: MeshKind::Cube,
+        ..Default::default()
+    });
+    holo_cube.material3d = Some(Material3D {
+        base_color: [0.1, 0.7, 1.0, 1.0],
+        alpha_mode: AlphaMode3D::Blend,
+        shader: Some(String::from("builtin:hologram")),
+        shader_params: [14.0, 2.0, 2.0, 0.9],
+        ..Default::default()
+    });
+    world.spawn_from_data(holo_cube);
+
+    let mut fallback_cube = EntityData::new_empty(0, "BrokenShaderCube");
+    fallback_cube.transform.position = [1.8, 0.0, 0.0];
+    fallback_cube.mesh = Some(Mesh3D {
+        kind: MeshKind::Cube,
+        ..Default::default()
+    });
+    fallback_cube.material3d = Some(Material3D {
+        base_color: [0.95, 0.1, 0.1, 1.0],
+        unlit: true,
+        shader: Some(String::from("broken.wgsl")),
+        ..Default::default()
+    });
+    world.spawn_from_data(fallback_cube);
+
+    let png = renderer
+        .render_to_png(&device, &queue, &world, 160, 120, RenderOptions::default())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+
+    let mut left_green_max = 0u8;
+    for y in 40..85 {
+        for x in 20..55 {
+            let p = img.get_pixel(x, y).0;
+            if p[1] > p[0] + 60 && p[1] > p[2] + 60 {
+                left_green_max = left_green_max.max(p[1]);
+            }
+        }
+    }
+    assert!(
+        left_green_max > 140,
+        "expected custom_fragment green output on left cube (left_green_max={left_green_max})"
+    );
+
+    let mut center_blue_max = 0u8;
+    for y in 40..85 {
+        for x in 65..95 {
+            let p = img.get_pixel(x, y).0;
+            if p[2] > p[0] + 20 {
+                center_blue_max = center_blue_max.max(p[2]);
+            }
+        }
+    }
+    assert!(
+        center_blue_max > 50,
+        "expected builtin:hologram blue output in center (center_blue_max={center_blue_max})"
+    );
+
+    let mut right_red_max = 0u8;
+    for y in 40..85 {
+        for x in 105..140 {
+            let p = img.get_pixel(x, y).0;
+            if p[0] > p[1] + 80 {
+                right_red_max = right_red_max.max(p[0]);
+            }
+        }
+    }
+    assert!(
+        right_red_max > 140,
+        "expected broken.wgsl to fall back cleanly to unlit red PBR (right_red_max={right_red_max})"
+    );
+}
+
+#[test]
+fn camera_render_target_displays_live_3d_feed_on_screen_mesh_headless() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let mut world = EngineWorld::new();
+    world.view_mode = ViewMode::Mode3D;
+    world.env3d.sky_mode = flopr_core::SkyMode3D::SolidColor;
+    world.env3d.sky_horizon_color = [0.1, 0.02, 0.02];
+    world.env3d.sun_intensity = 0.0;
+    world.env3d.ambient_intensity = 1.0;
+    world.env3d.ibl_intensity = 0.0;
+    world.env3d.tonemap = flopr_core::TonemapMode3D::None;
+
+    for i in 0..4 {
+        let mut unused = EntityData::new_empty(0, "2D feed");
+        unused.camera = Some(Camera {
+            mode: CameraMode::Ortho2D { zoom: 1.0 },
+            active: true,
+            render_target: Some(format!("unused_{i}")),
+            ..Default::default()
+        });
+        world.spawn_from_data(unused);
+    }
+    let mut sec_cam = EntityData::new_empty(0, "SecurityCam");
+    sec_cam.transform.position = [100.0, 2.0, 5.0];
+    sec_cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 55.0,
+            target: [100.0, 0.0, 0.0],
+        },
+        active: true,
+        render_target: Some(String::from("security")),
+        render_target_size: [128, 128],
+        ..Default::default()
+    });
+    world.spawn_from_data(sec_cam);
+
+    let mut green_cube = EntityData::new_empty(0, "GreenSubject");
+    green_cube.transform.position = [100.0, 0.0, 0.0];
+    green_cube.transform.scale = [3.0, 3.0, 3.0];
+    green_cube.mesh = Some(Mesh3D {
+        kind: MeshKind::Cube,
+        ..Default::default()
+    });
+    green_cube.material3d = Some(Material3D {
+        base_color: [0.05, 0.95, 0.1, 1.0],
+        unlit: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(green_cube);
+
+    let mut main_cam = EntityData::new_empty(0, "MainCam");
+    main_cam.transform.position = [0.0, 0.0, 3.5];
+    main_cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 55.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(main_cam);
+
+    let mut monitor = EntityData::new_empty(0, "MonitorCard");
+    monitor.transform.position = [0.0, 0.0, 0.0];
+    monitor.billboard3d = Some(flopr_core::Billboard3D {
+        size: [2.2, 2.2],
+        facing: Some(flopr_core::BillboardFacing3D::Fixed),
+        unlit: false,
+        cast_shadows: false,
+        receive_shadows: false,
+        ..Default::default()
+    });
+    monitor.material3d = Some(Material3D {
+        albedo_texture: Some(String::from("rt:security")),
+        unlit: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(monitor);
+
+    let png = renderer
+        .render_to_png(&device, &queue, &world, 128, 128, RenderOptions::default())
+        .unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let c = img.get_pixel(64, 64).0;
+    assert!(
+        c[1] > c[0].saturating_add(60) && c[1] > c[2].saturating_add(60) && c[1] > 120,
+        "expected monitor center pixel to display green RTT feed, got {c:?}"
+    );
+}
+
+#[test]
+fn procedural_mesh_renders_and_updates_without_disk() {
+    let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+        return;
+    };
+    let mut world = EngineWorld::new();
+    world.view_mode = ViewMode::Mode3D;
+
+    let mut cam = EntityData::new_empty(0, "Cam");
+    cam.transform.position = [0.0, 0.0, 3.0];
+    cam.camera = Some(Camera {
+        mode: CameraMode::Perspective3D {
+            fov_deg: 55.0,
+            target: [0.0, 0.0, 0.0],
+        },
+        active: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(cam);
+
+    let quad = flopr_core::MeshData3D {
+        vertices: vec![
+            flopr_core::MeshVertex3D {
+                position: [-1.0, -1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+                ..Default::default()
+            },
+            flopr_core::MeshVertex3D {
+                position: [1.0, -1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 1.0],
+                ..Default::default()
+            },
+            flopr_core::MeshVertex3D {
+                position: [1.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+                ..Default::default()
+            },
+            flopr_core::MeshVertex3D {
+                position: [-1.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                ..Default::default()
+            },
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        ..Default::default()
+    };
+    let key = world.register_proc_mesh_3d("live_quad", quad);
+    assert_eq!(key, "proc:live_quad");
+
+    let mut ent = EntityData::new_empty(0, "ProcQuad");
+    ent.mesh = Some(Mesh3D {
+        kind: MeshKind::Asset,
+        color: [0.95, 0.2, 0.15, 1.0],
+        unlit: true,
+        asset_path: Some(key),
+        ..Default::default()
+    });
+    ent.material3d = Some(Material3D {
+        base_color: [0.95, 0.2, 0.15, 1.0],
+        unlit: true,
+        double_sided: true,
+        ..Default::default()
+    });
+    world.spawn_from_data(ent);
+
+    let png1 = renderer
+        .render_to_png(&device, &queue, &world, 128, 128, RenderOptions::default())
+        .unwrap();
+    let img1 = image::load_from_memory(&png1).unwrap().to_rgba8();
+    let c1 = img1.get_pixel(64, 64).0;
+    assert!(
+        c1[0] > c1[1].saturating_add(60) && c1[0] > c1[2].saturating_add(60),
+        "expected red procedural quad center pixel, got {c1:?}"
+    );
+
+    let tiny = flopr_core::MeshData3D {
+        vertices: vec![
+            flopr_core::MeshVertex3D {
+                position: [-0.05, -0.05, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                ..Default::default()
+            },
+            flopr_core::MeshVertex3D {
+                position: [0.05, -0.05, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                ..Default::default()
+            },
+            flopr_core::MeshVertex3D {
+                position: [0.0, 0.05, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                ..Default::default()
+            },
+        ],
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    };
+    world.register_proc_mesh_3d("live_quad", tiny);
+    let png2 = renderer
+        .render_to_png(&device, &queue, &world, 128, 128, RenderOptions::default())
+        .unwrap();
+    let img2 = image::load_from_memory(&png2).unwrap().to_rgba8();
+    let corner_before = img1.get_pixel(44, 44).0;
+    let corner_after = img2.get_pixel(44, 44).0;
+    assert!(
+        corner_before[0] > corner_before[2].saturating_add(60),
+        "expected old quad to cover (44,44), got {corner_before:?}"
+    );
+    assert!(
+        corner_after[0] < corner_before[0].saturating_sub(40),
+        "expected updated tiny mesh to uncover (44,44), before={corner_before:?} after={corner_after:?}"
     );
 }

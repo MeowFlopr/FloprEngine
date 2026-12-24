@@ -82,13 +82,13 @@ pub(crate) fn push_sprite_quad(
     let y0 = -sp.size[1] * sp.pivot[1];
     let y1 = sp.size[1] * (1.0 - sp.pivot[1]);
 
+    let corners = [
+        model.transform_point3(Vec3::new(x0, y0, 0.0)),
+        model.transform_point3(Vec3::new(x1, y0, 0.0)),
+        model.transform_point3(Vec3::new(x1, y1, 0.0)),
+        model.transform_point3(Vec3::new(x0, y1, 0.0)),
+    ];
     if let Some(fr) = frustum {
-        let corners = [
-            model.transform_point3(Vec3::new(x0, y0, 0.0)),
-            model.transform_point3(Vec3::new(x1, y0, 0.0)),
-            model.transform_point3(Vec3::new(x1, y1, 0.0)),
-            model.transform_point3(Vec3::new(x0, y1, 0.0)),
-        ];
         let min_x = corners.iter().map(|c| c.x).fold(f32::INFINITY, f32::min);
         let max_x = corners
             .iter()
@@ -116,10 +116,8 @@ pub(crate) fn push_sprite_quad(
             v_start + sp.uv_scale[1],
         )
     } else {
-        let total = cols * rows;
-        let frame = sp.frame % total;
-        let col = frame % cols;
-        let row = frame / cols;
+        let col = sp.frame % cols;
+        let row = (sp.frame / cols) % rows;
         let du = 1.0 / cols as f32;
         let dv = 1.0 / rows as f32;
         let u0 = col as f32 * du;
@@ -149,12 +147,6 @@ pub(crate) fn push_sprite_quad(
         return;
     }
 
-    let corners = [
-        model.transform_point3(Vec3::new(x0, y0, 0.0)),
-        model.transform_point3(Vec3::new(x1, y0, 0.0)),
-        model.transform_point3(Vec3::new(x1, y1, 0.0)),
-        model.transform_point3(Vec3::new(x0, y1, 0.0)),
-    ];
     let uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
     push_quad_uv_params(
         vertices,
@@ -179,6 +171,13 @@ pub(crate) fn compute_nine_slice_splits(
 ) -> ([f32; 4], [f32; 4]) {
     let cw = target_size[0].abs().max(0.01);
     let ch = target_size[1].abs().max(0.01);
+    let mut slice = slice;
+    if uv_bounds[0] > uv_bounds[1] {
+        slice.swap(0, 2);
+    }
+    if uv_bounds[2] > uv_bounds[3] {
+        slice.swap(1, 3);
+    }
     let l_raw = slice[0].max(0.0);
     let t_raw = slice[1].max(0.0);
     let r_raw = slice[2].max(0.0);
@@ -212,23 +211,14 @@ pub(crate) fn compute_nine_slice_splits(
         None => (cw, ch),
     };
 
-    let sum_x_tex = l_raw + r_raw;
-    let sum_y_tex = t_raw + b_raw;
-    let tex_fit_x = if sum_x_tex > region_w && sum_x_tex > 0.0 {
-        region_w / sum_x_tex
-    } else {
-        1.0
-    };
-    let tex_fit_y = if sum_y_tex > region_h && sum_y_tex > 0.0 {
-        region_h / sum_y_tex
-    } else {
-        1.0
-    };
-
-    let u_l = ((l_raw * tex_fit_x * target_fit_x) / region_w).clamp(0.0, 0.5);
-    let u_r = ((r_raw * tex_fit_x * target_fit_x) / region_w).clamp(0.0, 0.5);
-    let v_t = ((t_raw * tex_fit_y * target_fit_y) / region_h).clamp(0.0, 0.5);
-    let v_b = ((b_raw * tex_fit_y * target_fit_y) / region_h).clamp(0.0, 0.5);
+    // A small target compresses corners, not their source texels. If the
+    // borders exceed the frame, shrink them proportionally, not to 50% each.
+    let src_w = region_w.max(l_raw + r_raw);
+    let src_h = region_h.max(t_raw + b_raw);
+    let u_l = l_raw / src_w;
+    let u_r = (r_raw / src_w).min(1.0 - u_l);
+    let v_t = t_raw / src_h;
+    let v_b = (b_raw / src_h).min(1.0 - v_t);
 
     ([sl, st, sr, sb], [u_l, v_t, u_r, v_b])
 }
@@ -253,8 +243,12 @@ fn push_nine_slice_quads(
     let x1 = size[0] * (1.0 - pivot[0]);
     let y0 = -size[1] * pivot[1];
     let y1 = size[1] * (1.0 - pivot[1]);
-    let xs = [x0, x0 + sl, x1 - sr, x1];
-    let ys = [y0, y0 + sb, y1 - st, y1];
+    if size[0] == 0.0 || size[1] == 0.0 {
+        return;
+    }
+    let [sx, sy] = size.map(f32::signum);
+    let xs = [x0, x0 + sx * sl, x1 - sx * sr, x1];
+    let ys = [y0, y0 + sy * sb, y1 - sy * st, y1];
 
     let [u0, u1, v0, v1] = uv_bounds;
     let du = u1 - u0;
@@ -337,9 +331,8 @@ pub(crate) fn push_particle_quads(
         }
         let rad = p.rotation.to_radians();
         let (s, c) = rad.sin_cos();
-        let rot_pt = |lx: f32, ly: f32| -> Vec3 {
-            Vec3::new(cx + lx * c - ly * s, cy + lx * s + ly * c, z)
-        };
+        let rot_pt =
+            |lx: f32, ly: f32| -> Vec3 { Vec3::new(cx + lx * c - ly * s, cy + lx * s + ly * c, z) };
         let corners = [
             rot_pt(-half, -half),
             rot_pt(half, -half),
@@ -516,5 +509,80 @@ pub(crate) fn push_grid_2d(vertices: &mut Vec<Vertex>, indices: &mut Vec<u32>) {
             0.0,
         );
         c += step;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipped_and_rotated_sprites_keep_pivot_and_wrap_huge_sheets() {
+        let sp = Sprite2D {
+            size: [10.0, 20.0],
+            pivot: [0.0, 0.0],
+            sheet_grid: [65536, 65536],
+            frame: 65537,
+            ..Default::default()
+        };
+        let model = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut v = Vec::new();
+        let mut i = Vec::new();
+        let outside = Frustum2D {
+            min: [1.0, 0.0],
+            max: [2.0, 2.0],
+        };
+        push_sprite_quad(&mut v, &mut i, model, &sp, Some(outside), None);
+        assert!(v.is_empty() && i.is_empty());
+        let inside = Frustum2D {
+            min: [-20.0, 1.0],
+            max: [-19.0, 2.0],
+        };
+        push_sprite_quad(&mut v, &mut i, model, &sp, Some(inside), None);
+        assert_eq!(v.len(), 4);
+        assert_eq!(v[0].uv, [1.0 / 65536.0, 2.0 / 65536.0]);
+        assert!((v[2].position[0] + 20.0).abs() < 1e-4);
+        assert!((v[2].position[1] - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn shrinking_a_panel_never_crops_its_source_border() {
+        let (target, uv) = compute_nine_slice_splits(
+            [12.0, 3.0, 4.0, 1.0],
+            [8.0, 8.0],
+            2.0,
+            [0.0, 0.5, 0.0, 1.0],
+            Some([32, 8]),
+        );
+        assert_eq!(target, [6.0, 6.0, 2.0, 2.0]);
+        assert_eq!(uv, [0.75, 0.375, 0.25, 0.125]);
+        let (_, overflow) = compute_nine_slice_splits(
+            [24.0, 4.0, 8.0, 12.0],
+            [100.0; 2],
+            1.0,
+            [0.0, 1.0, 0.0, 1.0],
+            Some([16, 8]),
+        );
+        assert_eq!(overflow, [0.75, 0.25, 0.25, 0.75]);
+    }
+
+    #[test]
+    fn flipped_nine_slice_mirrors_asymmetric_borders_and_signed_size() {
+        let sp = Sprite2D {
+            size: [-40.0, 24.0],
+            pivot: [0.0; 2],
+            flip_x: true,
+            flip_y: true,
+            nine_slice: Some([6.0, 5.0, 2.0, 3.0]),
+            ..Default::default()
+        };
+        let mut v = Vec::new();
+        let mut i = Vec::new();
+        push_sprite_quad(&mut v, &mut i, Mat4::IDENTITY, &sp, None, Some([16; 2]));
+        assert_eq!(i.len(), 9 * 6);
+        assert_eq!(v[0].uv, [1.0, 0.0]);
+        assert_eq!(v[2].position, [-2.0, 5.0, 0.0]);
+        assert_eq!(v[2].uv, [0.875, 0.3125]);
+        assert!(v.iter().all(|v| (-40.0..=0.0).contains(&v.position[0])));
     }
 }

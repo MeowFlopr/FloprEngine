@@ -284,6 +284,37 @@ fn eval_grid(u: f32, v: f32) -> SamplePx {
     }
 }
 
+fn eval_fabric(u: f32, v: f32) -> SamplePx {
+    let threads = 28.0_f32;
+    let gx = u * threads;
+    let gy = v * threads;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+    let fx = gx - ix as f32;
+    let fy = gy - iy as f32;
+
+    let dx = (fx - 0.5).abs() * 2.0;
+    let dy = (fy - 0.5).abs() * 2.0;
+    let warp_crown = (1.0 - dx * dx).max(0.0);
+    let weft_crown = (1.0 - dy * dy).max(0.0);
+    let parity = (ix + iy).rem_euclid(2);
+    let over_warp = if parity == 0 {
+        lerp(weft_crown * 0.45, warp_crown, 0.72)
+    } else {
+        lerp(warp_crown * 0.45, weft_crown, 0.72)
+    };
+    let slub = tile_fbm(u * 1.5, v * 1.5, 8, 3, 977);
+    let micro = tile_noise(u, v, 64, 991);
+    let height = (0.30 + over_warp * 0.58 + (slub - 0.5) * 0.14 + (micro - 0.5) * 0.06).clamp(0.0, 1.0);
+    let tone = lerp(0.84, 1.0, height * 0.68 + slub * 0.32);
+    let rough = lerp(0.95, 0.82, over_warp * 0.65 + micro * 0.35);
+    SamplePx {
+        albedo: [tone, tone * 0.99, tone * 0.97],
+        height,
+        rough,
+    }
+}
+
 fn eval_pattern(pattern: MaterialPattern3D, u: f32, v: f32) -> SamplePx {
     match pattern {
         MaterialPattern3D::Grass => eval_grass(u, v),
@@ -295,6 +326,7 @@ fn eval_pattern(pattern: MaterialPattern3D, u: f32, v: f32) -> SamplePx {
         MaterialPattern3D::Snow => eval_snow(u, v),
         MaterialPattern3D::Cobble => eval_cobble(u, v),
         MaterialPattern3D::Grid => eval_grid(u, v),
+        MaterialPattern3D::Fabric => eval_fabric(u, v),
         MaterialPattern3D::None => SamplePx {
             albedo: [1.0, 1.0, 1.0],
             height: 0.5,
@@ -314,6 +346,7 @@ fn normal_strength_for(pattern: MaterialPattern3D) -> f32 {
         MaterialPattern3D::Snow => 3.2,
         MaterialPattern3D::Cobble => 8.5,
         MaterialPattern3D::Grid => 4.2,
+        MaterialPattern3D::Fabric => 2.8,
         MaterialPattern3D::None => 0.0,
     }
 }

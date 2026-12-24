@@ -6,6 +6,7 @@ pub mod branch_loft;
 pub mod builders;
 pub mod decal;
 pub mod decimate;
+pub mod env_kit;
 mod gait;
 pub mod garment;
 pub mod glb_export;

@@ -171,6 +171,48 @@ impl ScriptMesh {
         self.indices.extend(other.indices.iter().map(|&i| base + i));
     }
 
+    pub fn join_all(meshes: &[ScriptMesh]) -> Self {
+        let mut total_verts = 0usize;
+        let mut total_inds = 0usize;
+        let mut any_uv = false;
+        for m in meshes {
+            if m.positions.is_empty() || m.indices.is_empty() {
+                continue;
+            }
+            total_verts += m.positions.len();
+            total_inds += m.indices.len();
+            any_uv |= m.uvs.is_some();
+        }
+        let mut positions = Vec::with_capacity(total_verts);
+        let mut normals = Vec::with_capacity(total_verts);
+        let mut uvs = any_uv.then(|| Vec::with_capacity(total_verts));
+        let mut indices = Vec::with_capacity(total_inds);
+
+        for m in meshes {
+            if m.positions.is_empty() || m.indices.is_empty() {
+                continue;
+            }
+            let base = positions.len() as u32;
+            positions.extend_from_slice(&m.positions);
+            normals.extend_from_slice(&m.normals);
+            if let Some(ref mut dst_uv) = uvs {
+                if let Some(ref src_uv) = m.uvs {
+                    dst_uv.extend_from_slice(src_uv);
+                } else {
+                    dst_uv.resize(positions.len(), [0.0, 0.0]);
+                }
+            }
+            indices.extend(m.indices.iter().map(|&i| base + i));
+        }
+
+        Self {
+            positions,
+            normals,
+            uvs,
+            indices,
+        }
+    }
+
     fn transform_mat4(&mut self, mat: Mat4) {
         let nrm_mat = mat.inverse().transpose();
         let flip = mat.determinant() < 0.0;

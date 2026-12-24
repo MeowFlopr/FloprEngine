@@ -166,17 +166,35 @@ fn decode_hdri_or_ldr(bytes: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>), String>
     Ok((w, h, pixels))
 }
 
+fn sample_equirect_spherical(src: &[[f32; 4]], sw: usize, sh: usize, x: isize, y: isize) -> [f32; 4] {
+    let mut sy = y;
+    let mut sx = x;
+    if sy < 0 {
+        sy = (-sy - 1).min(sh as isize - 1);
+        sx += sw as isize / 2;
+    } else if sy >= sh as isize {
+        sy = (2 * sh as isize - 1 - sy).clamp(0, sh as isize - 1);
+        sx += sw as isize / 2;
+    }
+    let wx = sx.rem_euclid(sw as isize) as usize;
+    let wy = sy as usize;
+    src[wy * sw + wx]
+}
+
 fn blur_downsample_mip(src: &[[f32; 4]], sw: usize, sh: usize) -> (usize, usize, Vec<[f32; 4]>) {
     let dw = (sw / 2).max(1);
     let dh = (sh / 2).max(1);
     let weights = [0.10_f32, 0.22, 0.36, 0.22, 0.10];
     let mut horiz = vec![[0.0_f32; 4]; sw * sh];
     for y in 0..sh {
+        let theta = ((y as f32 + 0.5) / sh as f32) * std::f32::consts::PI;
+        let lat_stretch = (1.0 / theta.sin().max(0.2)).min(4.0);
+        let step_x = lat_stretch.round() as isize;
         for x in 0..sw {
             let mut acc = [0.0_f32; 4];
             for (k, &wt) in weights.iter().enumerate() {
-                let sx = (x as isize + k as isize - 2).rem_euclid(sw as isize) as usize;
-                let p = src[y * sw + sx];
+                let offset = (k as isize - 2) * step_x;
+                let p = sample_equirect_spherical(src, sw, sh, x as isize + offset, y as isize);
                 acc[0] += p[0] * wt;
                 acc[1] += p[1] * wt;
                 acc[2] += p[2] * wt;
@@ -187,13 +205,12 @@ fn blur_downsample_mip(src: &[[f32; 4]], sw: usize, sh: usize) -> (usize, usize,
     }
     let mut out = vec![[0.0_f32; 4]; dw * dh];
     for y in 0..dh {
-        let sy_base = (y * 2).min(sh - 1);
+        let sy_base = (y * 2).min(sh - 1) as isize;
         for x in 0..dw {
-            let sx = (x * 2).min(sw - 1);
+            let sx = (x * 2).min(sw - 1) as isize;
             let mut acc = [0.0_f32; 4];
             for (k, &wt) in weights.iter().enumerate() {
-                let sy = (sy_base as isize + k as isize - 2).clamp(0, sh as isize - 1) as usize;
-                let p = horiz[sy * sw + sx];
+                let p = sample_equirect_spherical(&horiz, sw, sh, sx, sy_base + k as isize - 2);
                 acc[0] += p[0] * wt;
                 acc[1] += p[1] * wt;
                 acc[2] += p[2] * wt;
@@ -405,5 +422,21 @@ mod tests {
         assert!(px[1][0] > px[1][1] && px[1][1] > px[1][2]);
         assert_eq!(f32_to_f16(1.0), 0x3c00);
         assert_eq!(f32_to_f16(0.0), 0x0000);
+    }
+
+    #[test]
+    fn equirect_downsample_wraps_seam_and_poles() {
+        let sw = 8;
+        let sh = 4;
+        let mut img = vec![[0.0_f32, 0.0, 0.0, 1.0]; sw * sh];
+        for y in 0..sh {
+            img[y * sw] = [1.0, 0.0, 0.0, 1.0];
+            img[y * sw + (sw - 1)] = [1.0, 0.0, 0.0, 1.0];
+        }
+        img[0 * sw + 4] = [0.0, 1.0, 0.0, 1.0];
+        let (dw, dh, out) = blur_downsample_mip(&img, sw, sh);
+        assert_eq!((dw, dh), (4, 2));
+        assert!(out[0][0] > 0.25 && out[dw - 1][0] > 0.05);
+        assert!(out[0][1] > 0.0, "pole wrap should share energy across +PI longitude");
     }
 }

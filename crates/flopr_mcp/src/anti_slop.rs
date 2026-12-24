@@ -179,16 +179,6 @@ pub(crate) fn contrast_ratio_hex(a: &str, b: &str) -> Option<f32> {
     Some(contrast_ratio_rgba(ca, cb))
 }
 
-fn default_forbidden_patterns() -> Vec<String> {
-    vec![
-        String::from("dark_translucent_saas_card"),
-        String::from("purple_indigo_neon_default"),
-        String::from("eyebrow_pill_plus_2line_title_clone"),
-        String::from("uniform_plastic_roughness"),
-        String::from("static_1frame_characters"),
-    ]
-}
-
 pub(crate) fn execute_set_art_direction(
     runtime: &EngineRuntime,
     args: &Value,
@@ -199,25 +189,10 @@ pub(crate) fn execute_set_art_direction(
         .as_ref()
         .ok_or_else(|| String::from("No project loaded"))?;
 
-    let mut spec: ArtDirectionSpec = serde_json::from_value(args.clone())
+    let spec: ArtDirectionSpec = serde_json::from_value(args.clone())
         .map_err(|e| format!("Invalid art_direction spec: {e}"))?;
 
     crate::model_review::validate(&spec.models)?;
-    let arch_norm = spec.ui_archetype.trim().to_ascii_lowercase();
-    if arch_norm.is_empty()
-        || matches!(
-            arch_norm.as_str(),
-            "default" | "generic" | "dark_saas_card" | "saas_card" | "ai_slop"
-        )
-    {
-        return Err(String::from(
-            "ui_archetype must specify a concrete non-generic style (e.g. 'full_bleed_diegetic', 'handcrafted_nineslice', 'editorial_poster', 'retro_terminal', 'comic_cutout', 'minimal_edge_hud')",
-        ));
-    }
-
-    if spec.forbidden_patterns.is_empty() {
-        spec.forbidden_patterns = default_forbidden_patterns();
-    }
 
     let ron_text = ron::ser::to_string_pretty(&spec, Default::default())
         .map_err(|e| format!("Failed to serialize art_direction.ron: {e}"))?;
@@ -479,7 +454,6 @@ fn audit_ui_craft(
     art_spec: Option<&ArtDirectionSpec>,
     vw: f32,
     vh: f32,
-    warnings: &mut Vec<String>,
 ) -> UiAuditSummary {
     let resolved = world.resolve_all_ui_rects(vw, vh);
     let art_bg = art_spec
@@ -632,18 +606,12 @@ fn audit_ui_craft(
                     + (color[3] - hover_color[3]).abs();
                 if hover_diff < 0.03 {
                     summary.hoverless_buttons += 1;
-                    warnings.push(format!(
-                        "UI Button '{name}' has no visual hover feedback (hover_color == color)"
-                    ));
                 }
                 if !text.trim().is_empty() && color[3] > 0.25 {
                     let eff_bg = blend_over(*color, art_bg);
                     let cr = contrast_ratio_rgba(eff_bg, *text_color);
                     if cr < 3.5 {
                         summary.low_contrast_buttons += 1;
-                        warnings.push(format!(
-                            "UI Button '{name}' has low text contrast ({cr:.2} < 3.5)"
-                        ));
                     }
                 }
             }
@@ -671,7 +639,7 @@ fn audit_ui_craft(
         }
     }
 
-    for (name, rect, fs, color, has_protection) in &visible_labels {
+    for (_name, rect, fs, color, has_protection) in &visible_labels {
         if *has_protection {
             continue;
         }
@@ -689,9 +657,6 @@ fn audit_ui_craft(
         let cr = contrast_ratio_rgba(backing, *color);
         if cr < min_cr {
             summary.low_contrast_labels += 1;
-            warnings.push(format!(
-                "UI Label '{name}' has low contrast against backdrop ({cr:.2} < {min_cr:.1}) without shadow/outline"
-            ));
         }
     }
 
@@ -700,29 +665,7 @@ fn audit_ui_craft(
         let max_fs = label_sizes.iter().copied().fold(0.0_f32, f32::max);
         if (max_fs >= 20.0 && max_fs - min_fs < 2.5) || (max_fs < 18.0 && label_sizes.len() >= 5) {
             summary.flat_typography = true;
-            warnings.push(format!(
-                "Flat UI typographic hierarchy ({} visible labels span {:.1}..{:.1}px)",
-                label_sizes.len(),
-                min_fs,
-                max_fs
-            ));
         }
-    }
-
-    if !summary.placeholder_copy_hits.is_empty() {
-        warnings.push(format!(
-            "Placeholder/showcase UI copy detected ({}): replace with in-world game title/pitch",
-            summary.placeholder_copy_hits.join(", ")
-        ));
-    }
-
-    if art_spec.is_some_and(|s| s.ui_archetype.eq_ignore_ascii_case("handcrafted_nineslice"))
-        && summary.panel_count > 0
-        && summary.nineslice_ui_count == 0
-    {
-        warnings.push(String::from(
-            "ui_archetype is 'handcrafted_nineslice' but zero UI Panel/Button/Image elements use texture + nine_slice",
-        ));
     }
 
     summary
@@ -774,19 +717,8 @@ pub(crate) fn execute_audit_slop(
                 Some(spec) => art_spec = Some(spec),
                 None => blockers.push(String::from("art_direction.ron exists but failed to parse")),
             }
-        } else {
-            blockers.push(String::from(
-                "Missing art_direction.ron: call set_art_direction before building assets or UI",
-            ));
         }
     }
-
-    let forbids_saas_card = art_spec.as_ref().is_some_and(|s| {
-        s.forbidden_patterns.iter().any(|p| {
-            p.eq_ignore_ascii_case("dark_translucent_saas_card")
-                || p.eq_ignore_ascii_case("eyebrow_pill_plus_2line_title_clone")
-        })
-    });
 
     let panel_overlaps = collect_ui_panel_overlaps(&runtime.world, vw, vh);
     for (a, b, rect, kind) in &panel_overlaps {
@@ -796,52 +728,44 @@ pub(crate) fn execute_audit_slop(
         ));
     }
 
-    let ui_audit = audit_ui_craft(&runtime.world, art_spec.as_ref(), vw, vh, &mut warnings);
+    let ui_audit = audit_ui_craft(&runtime.world, art_spec.as_ref(), vw, vh);
     let panel_count = ui_audit.panel_count;
     let saas_card_count = ui_audit.saas_card_count;
-    let label_count = ui_audit.label_count;
     let low_contrast_buttons = ui_audit.low_contrast_buttons;
-
-    if panel_count >= 2 && (saas_card_count as f32 / panel_count as f32) >= 0.7 {
-        let msg = format!(
-            "UI slop detected: {saas_card_count}/{panel_count} visible panels use generic dark translucent cards without custom textures or genre styling"
-        );
-        if forbids_saas_card {
-            blockers.push(msg);
-        } else {
-            warnings.push(msg);
-        }
-    }
-    if ui_audit.saas_left_rail {
-        let msg = String::from(
-            "UI slop detected: left-rail SaaS title template (eyebrow/footer controls + left-docked title + button stack)",
-        );
-        if forbids_saas_card {
-            blockers.push(msg);
-        } else {
-            warnings.push(msg);
-        }
-    }
-
-    if label_count > 0
-        && runtime
-            .world
-            .project_config
-            .as_ref()
-            .and_then(|c| c.default_font.as_deref())
-            .is_none_or(|f| f.trim().is_empty())
-    {
-        warnings.push(String::from(
-            "UI labels present but project.ron default_font is unset (using raw fallback bitmap font)",
-        ));
-    }
 
     let mut models_checked = 0usize;
     let mut low_res_models = 0usize;
     let mut total_materials = 0usize;
     let mut plastic_materials = 0usize;
+    let mut scene_materials_checked = 0usize;
+    let mut glb_materials_checked = 0usize;
     let mut glb_models_checked = 0usize;
     let mut low_detail_glb_models = 0usize;
+
+    let mat_report = flopr_core::inspect_scene_materials(&runtime.world, None, None);
+    let mut inspected_glb_paths = std::collections::HashSet::new();
+    for entry in &mat_report.materials {
+        scene_materials_checked += 1;
+        total_materials += 1;
+        if let Some(ap) = &entry.asset_path {
+            inspected_glb_paths.insert(ap.replace('\\', "/"));
+        }
+        let has_mr_variation = entry.pattern != "none"
+            || entry
+                .channels
+                .iter()
+                .any(|c| c.channel == "metallic_roughness" && c.source != "none");
+        if !entry.unlit && !has_mr_variation && (0.45..=0.55).contains(&entry.roughness) {
+            plastic_materials += 1;
+        }
+        if !entry.missing_files.is_empty() {
+            warnings.push(format!(
+                "Entity '{}' material missing file(s): {}",
+                entry.entity_name,
+                entry.missing_files.join(", ")
+            ));
+        }
+    }
 
     if let Some(root) = &runtime.world.project_root {
         let models_dir = root.join("assets").join("models");
@@ -854,12 +778,6 @@ pub(crate) fn execute_audit_slop(
                 models_checked += 1;
                 if spec.parts.len() >= 10 && spec.resolution < 22 {
                     low_res_models += 1;
-                    warnings.push(format!(
-                        "Low-resolution complex 3D model '{}' ({} parts at resolution {})",
-                        mf.file_name().and_then(|s| s.to_str()).unwrap_or("model"),
-                        spec.parts.len(),
-                        spec.resolution
-                    ));
                 }
                 for mat in spec.materials.values() {
                     total_materials += 1;
@@ -877,6 +795,23 @@ pub(crate) fn execute_audit_slop(
                 && let Ok(asset) = parse_gltf_bytes(&bytes, None)
             {
                 glb_models_checked += 1;
+                let rel_glb = gf
+                    .strip_prefix(root)
+                    .unwrap_or(&gf)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if !inspected_glb_paths.contains(&rel_glb) {
+                    for gm in &asset.materials {
+                        glb_materials_checked += 1;
+                        total_materials += 1;
+                        if !gm.material.unlit
+                            && gm.mr_tex_index.is_none()
+                            && (0.45..=0.55).contains(&gm.material.roughness)
+                        {
+                            plastic_materials += 1;
+                        }
+                    }
+                }
                 let tri_count: usize = asset
                     .meshes
                     .iter()
@@ -889,12 +824,6 @@ pub(crate) fn execute_audit_slop(
             }
         }
     }
-    if total_materials >= 4 && (plastic_materials as f32 / total_materials as f32) >= 0.75 {
-        warnings.push(format!(
-            "3D material monoculture: {plastic_materials}/{total_materials} materials have default-like roughness (~0.5)"
-        ));
-    }
-
     let review = crate::model_review::review(&mut runtime.world, art_spec.as_ref().map_or(&[], |a| a.models.as_slice()), [vw as u32, vh as u32]);
     blockers.extend(review.blockers.iter().cloned());
     warnings.extend(review.warnings.iter().cloned());
@@ -902,24 +831,6 @@ pub(crate) fn execute_audit_slop(
     let require_motion = art_spec.as_ref().is_some_and(|s| s.motion_budget.require_character_animations);
     let characters = crate::character_quality::audit_scene(&runtime.world, require_motion, &mut blockers, &mut warnings);
     let layout_summary = crate::spatial::summarize_layout_issues(&mut runtime.world);
-    if layout_summary.floating_props >= 2 {
-        warnings.push(format!(
-            "{} floating 3D props positioned >0.15m above any static surface (run inspect_scene_layout)",
-            layout_summary.floating_props
-        ));
-    }
-    if layout_summary.overlapping_props >= 2 {
-        warnings.push(format!(
-            "{} overlapping solid prop/collider pairs detected (run inspect_scene_layout)",
-            layout_summary.overlapping_props
-        ));
-    }
-    if layout_summary.collider_mismatches >= 2 {
-        warnings.push(format!(
-            "{} collider-to-visual size mismatches detected (use auto_collider3d or inspect_scene_layout)",
-            layout_summary.collider_mismatches
-        ));
-    }
 
     let mut anim_count = 0usize;
     anim_count += runtime.world.ecs.query::<&SpriteAnimation>().iter().count();
@@ -928,8 +839,8 @@ pub(crate) fn execute_audit_slop(
     let particle_count = runtime.world.ecs.query::<&ParticleEmitter2D>().iter().count()
         + runtime.world.ecs.query::<&ParticleEmitter3D>().iter().count();
 
-    let mut gameplay_entities = 0usize;
-    let root_entities = runtime.world.children_of(None).len();
+    let mut root_entities = runtime.world.children_of(None).len();
+    let _ = &mut root_entities;
     let mut group_entities = 0usize;
     let mut untextured_sprites = 0usize;
     let mut pixel_sprites = 0usize;
@@ -942,13 +853,12 @@ pub(crate) fn execute_audit_slop(
     corpus.push_str(&runtime.world.scene_name);
     corpus.push('\n');
 
-    for (meta, ui, cam, sp, col2) in runtime
+    for (meta, ui, sp, col2) in runtime
         .world
         .ecs
         .query::<(
             &EntityMeta,
             Option<&UiElement>,
-            Option<&flopr_core::Camera>,
             Option<&Sprite2D>,
             Option<&Collider2D>,
         )>()
@@ -956,9 +866,6 @@ pub(crate) fn execute_audit_slop(
     {
         if meta.tag.eq_ignore_ascii_case("group") || meta.tag.eq_ignore_ascii_case("folder") {
             group_entities += 1;
-        }
-        if ui.is_none() && cam.is_none() {
-            gameplay_entities += 1;
         }
         if let Some(u) = ui {
             match &u.kind {
@@ -1023,12 +930,6 @@ pub(crate) fn execute_audit_slop(
         }
     }
 
-    if gameplay_entities > 3 && anim_count == 0 {
-        warnings.push(String::from(
-            "Zero animated entities (no SpriteAnimation, Animator3D, or AnimationPlayer)",
-        ));
-    }
-
     let mut scripts_checked = 0usize;
     let mut hints = motion::MotionHints::default();
     let mut direct_loads = Vec::new();
@@ -1054,116 +955,18 @@ pub(crate) fn execute_audit_slop(
         }
     }
     let mut transition_widgets = 0;
-    let mut instant_buttons = 0;
     for ui in runtime.world.ecs.query::<&UiElement>().iter() {
         if ui.transition_ms > 0 {
             transition_widgets += 1;
-        } else if matches!(ui.kind, UiKind::Button { .. }) {
-            instant_buttons += 1;
         }
     }
-    if let Some(contract) = &art_spec {
-        if contract.motion_budget.require_ui_transitions && instant_buttons > 0 && !hints.ui {
-            warnings.push(format!("{instant_buttons} button(s) lack transition_ms and no UI tween was found. Verify motion or opt into instant UI."));
-        }
-        if !contract.motion_budget.require_scene_transitions && hints.scene_loads_any {
-            warnings.push(String::from(
-                "art_direction.motion_budget.require_scene_transitions is false, but scripts call load_scene/transition_to_scene: enable require_scene_transitions and verify scene_fade on transitions and restarts.",
-            ));
-        }
-    }
-    if !direct_loads.is_empty() {
-        direct_loads.sort();
-        warnings.push(format!(
-            "Direct load_scene calls in {}. Include restarts in verify_playtest. Use transition_to_scene(path) and assert scene_fade or document an intentional_cut.",
-            direct_loads.join(", ")
-        ));
-    }
-    if scripts_checked > 0 && hints.hits == 0 && transition_widgets == 0 {
-        warnings.push(String::from(
-            "Zero tweens, camera shakes, animations, or UI/scene transitions used in Rhai scripts",
-        ));
-    }
-    if runtime.world.view_mode == ViewMode::Mode2D
-        && scripts_checked > 0
-        && anim_count == 0
-        && particle_count == 0
-        && !hints.gameplay_feedback
-    {
-        warnings.push(String::from(
-            "Zero 2D gameplay motion or feedback (no SpriteAnimation, particles, entity tweens, or camera_shake — a startup UI fade alone is insufficient)",
-        ));
-    }
+    direct_loads.sort();
 
     let corpus_lower = corpus.to_lowercase();
-    const CLICHE_PATTERNS: &[&str] = &[
-        "echoes of",
-        "chronicles of",
-        "legacy of",
-        "veil of",
-        "whispering",
-        "shattered realm",
-        "shadow realm",
-        "neon nexus",
-        "neon abyss",
-        "abyssal",
-        "aether",
-        "aetheria",
-        "fragment of signal",
-        "signal lost",
-        "cybernetic",
-        "forgotten ruins",
-        "elara",
-        "kaelen",
-        "эхо ",
-        "хроники ",
-        "наследие ",
-        "завеса ",
-        "по ту сторону",
-        "обрывок сигнала",
-        "фрагмент сигнала",
-        "осколки ",
-        "шёпот ",
-        "шепот ",
-        "забытый архипелаг",
-        "неоновый",
-        "тени прошлого",
-        "древняя аномалия",
-        "тихий горизонт",
-    ];
-    let mut matched_cliches = std::collections::BTreeSet::new();
-    for &pat in CLICHE_PATTERNS {
-        if corpus_lower.contains(pat) {
-            matched_cliches.insert(pat.trim());
-        }
-    }
+    let matched_cliches = crate::design_pipeline::narrative_cliche_matches(&corpus_lower);
     let narrative_cliche_hits = matched_cliches.len();
-    if narrative_cliche_hits >= 2 {
-        let preview: Vec<&str> = matched_cliches.iter().take(4).copied().collect();
-        warnings.push(format!(
-            "LLM-speak narrative/title cliche stack detected ({narrative_cliche_hits} hits: {})",
-            preview.join(", ")
-        ));
-    }
-
     let mixed_2d_art_styles =
         runtime.world.view_mode == ViewMode::Mode2D && pixel_sprites >= 2 && vector_sprites >= 2;
-    if mixed_2d_art_styles {
-        warnings.push(format!(
-            "Mixed 2D art styles in gameplay sprites: {pixel_sprites} pixel_art=true vs {vector_sprites} pixel_art=false"
-        ));
-    }
-
-    if root_entities > 12 && group_entities == 0 {
-        warnings.push(format!(
-            "Flat scene hierarchy: {root_entities} root entities with 0 group folders"
-        ));
-    }
-    if untextured_sprites >= 3 {
-        warnings.push(format!(
-            "{untextured_sprites} untextured solid-color Sprite2D rectangles in gameplay layer"
-        ));
-    }
     let art2d = art2d::audit_2d_sprites(&runtime.world, &mut warnings);
 
     let design_metrics =
@@ -1202,6 +1005,8 @@ pub(crate) fn execute_audit_slop(
         "low_detail_glb_models": low_detail_glb_models,
         "plastic_materials": plastic_materials,
         "total_materials": total_materials,
+        "scene_materials_checked": scene_materials_checked,
+        "glb_materials_checked": glb_materials_checked,
         "un_animated_chars_3d": characters.without_motion,
         "character_models": characters.models,
         "model_review": review,
@@ -1264,43 +1069,18 @@ pub(crate) fn execute_audit_slop(
 pub(crate) fn tool_definition_set_art_direction() -> Value {
     json!({
         "name": "set_art_direction",
-        "description": "Define and persist the project's Anti-AI-Slop art contract (art_direction.ron): genre, visual style, non-generic UI archetype, color palette, typography, motion budget, and forbidden slop patterns.",
+        "description": "Save art_direction.ron metadata.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "genre": { "type": "string" },
                 "visual_style": { "type": "string" },
-                "ui_archetype": { "type": "string", "description": "Non-generic UI style such as full_bleed_diegetic, handcrafted_nineslice, editorial_poster, retro_terminal, comic_cutout, minimal_edge_hud" },
-                "palette": {
-                    "type": "object",
-                    "properties": {
-                        "background": { "type": "string" },
-                        "surface": { "type": "string" },
-                        "primary_accent": { "type": "string" },
-                        "secondary_accent": { "type": "string" },
-                        "text_primary": { "type": "string" },
-                        "text_muted": { "type": "string" }
-                    }
-                },
-                "typography": {
-                    "type": "object",
-                    "properties": {
-                        "heading_font": { "type": "string" },
-                        "body_font": { "type": "string" },
-                        "style_notes": { "type": "string" }
-                    }
-                },
-                "forbidden_patterns": { "type": "array", "items": { "type": "string" } },
-                "models": crate::model_review::schema(),
-                "motion_budget": {
-                    "type": "object",
-                    "properties": {
-                        "require_ui_transitions": { "type": "boolean" },
-                        "require_character_animations": { "type": "boolean" },
-                        "require_scene_transitions": { "type": "boolean" },
-                        "require_camera_motion": { "type": "boolean" }
-                    }
-                },
+                "ui_archetype": { "type": "string" },
+                "palette": {},
+                "typography": {},
+                "forbidden_patterns": { "type": "array" },
+                "models": { "type": "array" },
+                "motion_budget": {},
                 "scale_unit": { "type": "string" },
                 "notes": { "type": "string" }
             },
@@ -1312,13 +1092,10 @@ pub(crate) fn tool_definition_set_art_direction() -> Value {
 pub(crate) fn tool_definition_audit_slop() -> Value {
     json!({
         "name": "audit_slop",
-        "description": "Audit the current project against Anti-AI-Slop quality gates: art_direction.ron, story_bible.ron, pacing_spec.ron progression/TTK/economy math, cross-hierarchy UI panel/widget overlaps, bordered/borderless dark SaaS cards, left-rail SaaS title templates, label/button backdrop contrast, hoverless buttons, flat typographic hierarchy, placeholder/showcase copy, mixed 2D pixel/vector sprite styles, flat monochrome 2D mask sprites, disabled scene transition budgets with load_scene/transition_to_scene, missing 2D gameplay feedback, LLM-speak cliche titles/dialogue, verbose dialogue nodes, monolithic .rhai scripts (>750L), broken scene transitions, 3D model resolution & roughness variety, animation/tween/cinematic usage, and scene hierarchy.",
+        "description": "Project integrity checks (RON, UI overlaps, missing assets, transitions, models).",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "width": { "type": "integer" },
-                "height": { "type": "integer" }
-            }
+            "properties": { "width": { "type": "integer" }, "height": { "type": "integer" } }
         }
     })
 }
@@ -1329,7 +1106,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn set_art_direction_rejects_generic_and_saves_contract() {
+    fn set_art_direction_accepts_custom_and_default_archetypes() {
         let dir = std::env::temp_dir().join("flopr_mcp_art_dir_test");
         let _ = fs::remove_dir_all(&dir);
         let mut rt = EngineRuntime::new_headless();
@@ -1342,7 +1119,7 @@ mod tests {
             .ok
         );
 
-        let bad = rt.execute_tool(
+        let custom = rt.execute_tool(
             "set_art_direction",
             &json!({
                 "genre": "Cozy Island",
@@ -1351,7 +1128,7 @@ mod tests {
             }),
             None,
         );
-        assert!(!bad.ok);
+        assert!(custom.ok, "{:?}", custom.error);
 
         let ok_res = rt.execute_tool(
             "set_art_direction",
@@ -1378,18 +1155,93 @@ mod tests {
     }
 
     #[test]
-    fn audit_slop_catches_slop_and_passes_polished_project() {
+    fn audit_slop_allows_left_rail_menu_without_art_direction_and_flags_overlaps() {
         let dir = std::env::temp_dir().join("flopr_mcp_audit_slop_test");
         let _ = fs::remove_dir_all(&dir);
         let mut rt = EngineRuntime::new_headless();
         assert!(
             rt.execute_tool(
                 "create_project",
-                &json!({ "path": dir.display().to_string(), "name": "SlopAudit" }),
+                &json!({ "path": dir.display().to_string(), "name": "LeftMenuAudit" }),
                 None,
             )
             .ok
         );
+
+        assert!(
+            rt.execute_tool(
+                "spawn_entities",
+                &json!({
+                    "entities": [
+                        {
+                            "name": "HeroTitle",
+                            "ui": {
+                                "anchor": "top_left",
+                                "offset": [60.0, 90.0],
+                                "size": [340.0, 64.0],
+                                "kind": "label",
+                                "text": "ПОСЛЕ ЗАКРЫТИЯ",
+                                "font_size": 48.0,
+                                "color": [0.96, 0.94, 0.90, 1.0]
+                            }
+                        },
+                        {
+                            "name": "PlayBtn",
+                            "ui": {
+                                "anchor": "top_left",
+                                "offset": [60.0, 180.0],
+                                "size": [220.0, 44.0],
+                                "kind": "button",
+                                "text": "ИГРАТЬ",
+                                "font_size": 18.0,
+                                "color": [0.83, 0.28, 0.20, 1.0],
+                                "hover_color": [0.83, 0.28, 0.20, 1.0],
+                                "text_color": [1.0, 1.0, 1.0, 1.0],
+                                "event": "play"
+                            }
+                        },
+                        {
+                            "name": "ControlsBtn",
+                            "ui": {
+                                "anchor": "top_left",
+                                "offset": [60.0, 236.0],
+                                "size": [220.0, 44.0],
+                                "kind": "button",
+                                "text": "УПРАВЛЕНИЕ",
+                                "font_size": 18.0,
+                                "color": [0.10, 0.14, 0.18, 0.85],
+                                "hover_color": [0.18, 0.24, 0.30, 0.95],
+                                "text_color": [1.0, 1.0, 1.0, 1.0],
+                                "event": "controls"
+                            }
+                        },
+                        {
+                            "name": "ExitBtn",
+                            "ui": {
+                                "anchor": "top_left",
+                                "offset": [60.0, 292.0],
+                                "size": [220.0, 44.0],
+                                "kind": "button",
+                                "text": "ВЫХОД",
+                                "font_size": 18.0,
+                                "color": [0.10, 0.14, 0.18, 0.85],
+                                "hover_color": [0.18, 0.24, 0.30, 0.95],
+                                "text_color": [1.0, 1.0, 1.0, 1.0],
+                                "event": "exit"
+                            }
+                        }
+                    ]
+                }),
+                None,
+            )
+            .ok
+        );
+
+        let clean_audit = rt.execute_tool("audit_slop", &json!({}), None);
+        assert!(clean_audit.ok);
+        assert_eq!(clean_audit.result["passed"], true);
+        assert_eq!(clean_audit.result["blocker_count"], 0);
+        assert_eq!(clean_audit.result["warning_count"], 0);
 
         assert!(
             rt.execute_tool(
@@ -1403,10 +1255,7 @@ mod tests {
                                 "offset": [20.0, 20.0],
                                 "size": [300.0, 200.0],
                                 "kind": "panel",
-                                "color": [0.10, 0.14, 0.18, 0.85],
-                                "border_color": [0.3, 0.4, 0.5, 1.0],
-                                "border_width": 1.0,
-                                "corner_radius": 10.0
+                                "color": [0.10, 0.14, 0.18, 0.85]
                             }
                         },
                         {
@@ -1416,10 +1265,7 @@ mod tests {
                                 "offset": [100.0, 60.0],
                                 "size": [300.0, 200.0],
                                 "kind": "panel",
-                                "color": [0.12, 0.15, 0.20, 0.88],
-                                "border_color": [0.3, 0.4, 0.5, 1.0],
-                                "border_width": 1.0,
-                                "corner_radius": 12.0
+                                "color": [0.12, 0.15, 0.20, 0.88]
                             }
                         }
                     ]
@@ -1429,36 +1275,43 @@ mod tests {
             .ok
         );
 
-        let bad_audit = rt.execute_tool("audit_slop", &json!({}), None);
-        assert!(bad_audit.ok);
-        assert_eq!(bad_audit.result["passed"], false);
-        assert!(bad_audit.result["blocker_count"].as_u64().unwrap() >= 2);
-        assert_eq!(bad_audit.result["metrics"]["saas_card_panels"], 2);
-        assert_eq!(bad_audit.result["metrics"]["ui_panel_overlaps"], 1);
+        let overlap_audit = rt.execute_tool("audit_slop", &json!({}), None);
+        assert!(overlap_audit.ok);
+        assert_eq!(overlap_audit.result["passed"], false);
+        assert!(overlap_audit.result["metrics"]["ui_panel_overlaps"].as_u64().unwrap() >= 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn audit_slop_catches_llm_cliches_and_mixed_2d_styles() {
-        let dir = std::env::temp_dir().join("flopr_mcp_audit_cliche_mix_test");
+    fn audit_slop_allows_diverse_styles_and_flags_technical_faults() {
+        let dir = std::env::temp_dir().join("flopr_mcp_audit_tech_faults_test");
         let _ = fs::remove_dir_all(&dir);
         let mut rt = EngineRuntime::new_headless();
         assert!(
             rt.execute_tool(
                 "create_project",
-                &json!({ "path": dir.display().to_string(), "name": "EchoesOfAether" }),
+                &json!({ "path": dir.display().to_string(), "name": "TechAudit", "view_mode": "2d" }),
                 None,
             )
             .ok
         );
-
+        assert!(
+            rt.execute_tool(
+                "write_script",
+                &json!({
+                    "path": "scripts/play.rhai",
+                    "source": "fn on_update(dt) { if is_key_just_pressed(\"r\") { load_scene(\"scenes/main.ron\"); } }"
+                }),
+                None,
+            )
+            .ok
+        );
         assert!(
             rt.execute_tool(
                 "spawn_entities",
                 &json!({
                     "entities": [
-                        { "name": "Title", "ui": { "kind": "label", "text": "Эхо забытый архипелаг: Обрывок сигнала" } },
                         { "name": "Px1", "sprite": { "texture": "a.png", "pixel_art": true } },
                         { "name": "Px2", "sprite": { "texture": "b.png", "pixel_art": true } },
                         { "name": "Vec1", "sprite": { "texture": "c.png", "pixel_art": false } },
@@ -1470,304 +1323,42 @@ mod tests {
             .ok
         );
 
-        let audit = rt.execute_tool("audit_slop", &json!({}), None);
-        assert!(audit.ok);
-        assert!(audit.result["metrics"]["narrative_cliche_hits"].as_u64().unwrap() >= 2);
-        assert_eq!(audit.result["metrics"]["mixed_2d_art_styles"], true);
+        let clean = rt.execute_tool("audit_slop", &json!({}), None);
+        assert!(clean.ok);
+        assert_eq!(clean.result["passed"], true);
+        assert_eq!(clean.result["blocker_count"], 0);
+        assert_eq!(clean.result["warning_count"], 0);
 
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn audit_slop_reports_spatial_floating_overlap_and_collider_mismatch() {
-        let dir = std::env::temp_dir().join("flopr_mcp_audit_spatial_p3_test");
-        let _ = fs::remove_dir_all(&dir);
-        let mut rt = EngineRuntime::new_headless();
-        assert!(
-            rt.execute_tool(
-                "create_project",
-                &json!({ "path": dir.display().to_string(), "name": "SpatialAuditP3" }),
-                None,
-            )
-            .ok
-        );
+        fs::write(dir.join("art_direction.ron"), "(broken_ron: [").unwrap();
+        fs::write(
+            dir.join("scripts/play.rhai"),
+            "fn go() { transition_to_scene(\"scenes/missing_scene.ron\", 0.3); }",
+        )
+        .unwrap();
         assert!(rt.execute_tool("set_view_mode", &json!({ "mode": "3d" }), None).ok);
         assert!(
             rt.execute_tool(
                 "spawn_entities",
                 &json!({
-                    "entities": [
-                        { "name": "Floor", "tag": "ground", "position": [0.0, -0.5, 0.0], "scale": [20.0, 1.0, 20.0], "mesh": { "kind": "cube" }, "collider3d": { "is_static": true } },
-                        { "name": "FloatA", "position": [2.0, 4.0, 0.0], "mesh": { "kind": "cube" } },
-                        { "name": "FloatB", "position": [2.2, 4.0, 0.0], "mesh": { "kind": "cube" } },
-                        { "name": "BadCol", "position": [-3.0, 0.5, 0.0], "scale": [2.0, 2.0, 2.0], "mesh": { "kind": "cube" }, "collider3d": { "half_extents": [0.05, 0.05, 0.05], "is_static": true } }
-                    ]
-                }),
-                None,
-            )
-            .ok
-        );
-
-        let audit = rt.execute_tool("audit_slop", &json!({}), None);
-        assert!(audit.ok);
-        assert!(audit.result["metrics"]["floating_props"].as_u64().unwrap() >= 2);
-        assert!(audit.result["metrics"]["overlapping_props"].as_u64().unwrap() >= 1);
-        assert!(audit.result["metrics"]["collider_mismatches"].as_u64().unwrap() >= 1);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn audit_slop_catches_chamfered_saas_cards_and_reports_glb_metrics() {
-        let dir = std::env::temp_dir().join("flopr_mcp_audit_chamfer_glb_test");
-        let _ = fs::remove_dir_all(&dir);
-        let mut rt = EngineRuntime::new_headless();
-        assert!(
-            rt.execute_tool(
-                "create_project",
-                &json!({ "path": dir.display().to_string(), "name": "ChamferAudit" }),
-                None,
-            )
-            .ok
-        );
-        assert!(
-            rt.execute_tool(
-                "spawn_entities",
-                &json!({
-                    "entities": [
-                        {
-                            "name": "ChamferA",
-                            "ui": {
-                                "anchor": "top_left",
-                                "offset": [20.0, 20.0],
-                                "size": [220.0, 120.0],
-                                "kind": "panel",
-                                "color": [0.16, 0.14, 0.12, 0.90],
-                                "border_color": [0.9, 0.55, 0.25, 1.0],
-                                "border_width": 2.0,
-                                "corner_radius": 0.0,
-                                "chamfer": 8.0
-                            }
-                        },
-                        {
-                            "name": "ChamferB",
-                            "ui": {
-                                "anchor": "bottom_center",
-                                "offset": [0.0, -20.0],
-                                "size": [260.0, 44.0],
-                                "kind": "panel",
-                                "color": [0.18, 0.15, 0.14, 0.88],
-                                "border_color": [0.9, 0.55, 0.25, 1.0],
-                                "border_width": 2.0,
-                                "corner_radius": 0.0,
-                                "chamfer": 6.0
-                            }
-                        }
-                    ]
-                }),
-                None,
-            )
-            .ok
-        );
-        let audit = rt.execute_tool("audit_slop", &json!({}), None);
-        assert!(audit.ok);
-        assert_eq!(audit.result["metrics"]["saas_card_panels"], 2);
-        assert!(audit.result["metrics"]["glb_models_checked"].is_u64());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn audit_slop_catches_left_rail_template_low_contrast_labels_and_hoverless_buttons() {
-        let dir = std::env::temp_dir().join("flopr_mcp_audit_ui_v2_test");
-        let _ = fs::remove_dir_all(&dir);
-        let mut rt = EngineRuntime::new_headless();
-        assert!(
-            rt.execute_tool(
-                "create_project",
-                &json!({ "path": dir.display().to_string(), "name": "LeftRailTest" }),
-                None,
-            )
-            .ok
-        );
-        assert!(
-            rt.execute_tool(
-                "set_art_direction",
-                &json!({
-                    "genre": "Island Adventure",
-                    "visual_style": "Low poly coast",
-                    "ui_archetype": "minimal_edge_hud",
-                    "palette": {
-                        "background": "#102C34",
-                        "surface": "#173B42",
-                        "primary_accent": "#F5BD68",
-                        "secondary_accent": "#9EE2CF",
-                        "text_primary": "#FFF4D8",
-                        "text_muted": "#C3DEDA"
-                    }
-                }),
-                None,
-            )
-            .ok
-        );
-        assert!(
-            rt.execute_tool(
-                "spawn_entities",
-                &json!({
-                    "entities": [
-                        {
-                            "name": "Eyebrow",
-                            "ui": {
-                                "anchor": "top_left",
-                                "offset": [60.0, 90.0],
-                                "size": [200.0, 20.0],
-                                "kind": "label",
-                                "text": "THE ISLAND EXPEDITIONS",
-                                "font_size": 12.0,
-                                "color": [0.95, 0.95, 0.95, 1.0]
-                            }
-                        },
-                        {
-                            "name": "HeroTitle",
-                            "ui": {
-                                "anchor": "top_left",
-                                "offset": [60.0, 130.0],
-                                "size": [340.0, 64.0],
-                                "kind": "label",
-                                "text": "Tide Showcase",
-                                "font_size": 52.0,
-                                "color": [0.14, 0.20, 0.24, 1.0]
-                            }
-                        },
-                        {
-                            "name": "StartBtn",
-                            "ui": {
-                                "anchor": "top_left",
-                                "offset": [60.0, 260.0],
-                                "size": [220.0, 44.0],
-                                "kind": "button",
-                                "text": "Set sail",
-                                "font_size": 17.0,
-                                "color": [0.85, 0.55, 0.25, 1.0],
-                                "hover_color": [0.85, 0.55, 0.25, 1.0],
-                                "text_color": [0.1, 0.1, 0.1, 1.0],
-                                "event": "play"
-                            }
-                        },
-                        {
-                            "name": "ControlsFooter",
-                            "ui": {
-                                "anchor": "top_left",
-                                "offset": [60.0, 340.0],
-                                "size": [320.0, 22.0],
-                                "kind": "label",
-                                "text": "WASD - move / Shift - dash",
-                                "font_size": 13.0,
-                                "color": [0.85, 0.85, 0.85, 1.0]
-                            }
-                        }
-                    ]
-                }),
-                None,
-            )
-            .ok
-        );
-
-        let audit = rt.execute_tool("audit_slop", &json!({}), None);
-        assert!(audit.ok);
-        assert_eq!(audit.result["passed"], false);
-        assert_eq!(audit.result["metrics"]["saas_left_rail_detected"], true);
-        assert!(
-            audit.result["metrics"]["low_contrast_labels"]
-                .as_u64()
-                .unwrap()
-                >= 1
-        );
-        assert_eq!(audit.result["metrics"]["hoverless_buttons"], 1);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn audit_slop_catches_flat_2d_masks_disabled_scene_transitions_and_missing_2d_feedback() {
-        let dir = std::env::temp_dir().join("flopr_mcp_audit_2d_craft_test");
-        let _ = fs::remove_dir_all(&dir);
-        let mut rt = EngineRuntime::new_headless();
-        assert!(
-            rt.execute_tool(
-                "create_project",
-                &json!({ "path": dir.display().to_string(), "name": "Craft2DTest", "view_mode": "2d" }),
-                None,
-            )
-            .ok
-        );
-        assert!(
-            rt.execute_tool(
-                "set_art_direction",
-                &json!({
-                    "genre": "Puzzle",
-                    "visual_style": "Cut paper",
-                    "ui_archetype": "minimal_edge_hud",
-                    "motion_budget": {
-                        "require_ui_transitions": true,
-                        "require_character_animations": false,
-                        "require_scene_transitions": false,
-                        "require_camera_motion": false
-                    }
-                }),
-                None,
-            )
-            .ok
-        );
-        assert!(
-            rt.execute_tool(
-                "generate_art",
-                &json!({
-                    "path": "assets/textures/disc.png",
-                    "width": 64,
-                    "height": 64,
-                    "layers": [{
-                        "name": "disc",
-                        "shape": { "shape": "circle", "cx": 32.0, "cy": 32.0, "r": 28.0 },
-                        "fill": { "type": "solid", "color": "#ffffff" }
+                    "entities": [{
+                        "name": "MissingMatCube",
+                        "mesh": { "kind": "cube" },
+                        "material3d": { "albedo_texture": "assets/textures/does_not_exist.png" }
                     }]
                 }),
                 None,
             )
             .ok
         );
-        assert!(
-            rt.execute_tool(
-                "write_script",
-                &json!({
-                    "path": "scripts/play.rhai",
-                    "source": "fn on_start() { tween_ui(\"Title\", \"alpha\", 1.0, 0.25, \"smooth_step\"); }\nfn on_update(dt) { if is_key_just_pressed(\"r\") { load_scene(\"scenes/main.ron\"); } }"
-                }),
-                None,
-            )
-            .ok
-        );
-        assert!(
-            rt.execute_tool(
-                "spawn_entities",
-                &json!({
-                    "entities": [
-                        { "name": "Title", "ui": { "kind": "label", "text": "Puzzle", "font_size": 32.0 } },
-                        { "name": "Tile0", "sprite": { "texture": "assets/textures/disc.png", "size": [64.0, 64.0], "pixel_art": false } },
-                        { "name": "Tile1", "sprite": { "texture": "assets/textures/disc.png", "size": [64.0, 64.0], "pixel_art": false } }
-                    ]
-                }),
-                None,
-            )
-            .ok
-        );
 
-        let audit = rt.execute_tool("audit_slop", &json!({}), None);
-        assert!(audit.ok);
-        assert_eq!(audit.result["metrics"]["monochrome_2d_sprites"], 2);
-        assert_eq!(audit.result["metrics"]["script_gameplay_feedback"], false);
-        let warns = audit.result["warnings"].as_array().unwrap();
-        assert!(warns.iter().any(|w| w.as_str().is_some_and(|s| s.contains("flat single-color mask textures"))));
-        assert!(warns.iter().any(|w| w.as_str().is_some_and(|s| s.contains("require_scene_transitions is false"))));
-        assert!(warns.iter().any(|w| w.as_str().is_some_and(|s| s.contains("Zero 2D gameplay motion or feedback"))));
+        let broken = rt.execute_tool("audit_slop", &json!({}), None);
+        assert!(broken.ok);
+        assert_eq!(broken.result["passed"], false);
+        let blockers = broken.result["blockers"].as_array().unwrap();
+        let warnings = broken.result["warnings"].as_array().unwrap();
+        assert!(blockers.iter().any(|b| b.as_str().is_some_and(|s| s.contains("failed to parse"))));
+        assert!(blockers.iter().any(|b| b.as_str().is_some_and(|s| s.contains("missing_scene.ron"))));
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("missing file"))));
 
         let _ = fs::remove_dir_all(&dir);
     }

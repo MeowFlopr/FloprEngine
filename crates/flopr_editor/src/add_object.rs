@@ -96,6 +96,12 @@ pub const OBJECT_PRESETS: &[ObjectPreset] = &[
         icon: Icon::Screen,
     },
     ObjectPreset {
+        name: "UI Keycap",
+        short: "Keycap",
+        category: AddObjectCategory::Ui,
+        icon: Icon::Screen,
+    },
+    ObjectPreset {
         name: "UI Button",
         short: "Button",
         category: AddObjectCategory::Ui,
@@ -188,6 +194,48 @@ pub const OBJECT_PRESETS: &[ObjectPreset] = &[
     ObjectPreset {
         name: "GLTF Model",
         short: "GLTF Model",
+        category: AddObjectCategory::Mode3D,
+        icon: Icon::Cube,
+    },
+    ObjectPreset {
+        name: "Kit: wall_corner",
+        short: "Wall Corner",
+        category: AddObjectCategory::Mode3D,
+        icon: Icon::Cube,
+    },
+    ObjectPreset {
+        name: "Kit: window_frame",
+        short: "Window Frame",
+        category: AddObjectCategory::Mode3D,
+        icon: Icon::Cube,
+    },
+    ObjectPreset {
+        name: "Kit: pipe_bracket",
+        short: "Pipe Bracket",
+        category: AddObjectCategory::Mode3D,
+        icon: Icon::Cube,
+    },
+    ObjectPreset {
+        name: "Kit: floor_drain",
+        short: "Floor Drain",
+        category: AddObjectCategory::Mode3D,
+        icon: Icon::Cube,
+    },
+    ObjectPreset {
+        name: "Kit: wall_lamp",
+        short: "Wall Lamp",
+        category: AddObjectCategory::Mode3D,
+        icon: Icon::Cube,
+    },
+    ObjectPreset {
+        name: "Kit: sign_plate",
+        short: "Sign Plate",
+        category: AddObjectCategory::Mode3D,
+        icon: Icon::Cube,
+    },
+    ObjectPreset {
+        name: "Kit: metal_grate",
+        short: "Metal Grate",
         category: AddObjectCategory::Mode3D,
         icon: Icon::Cube,
     },
@@ -472,10 +520,31 @@ mod tests {
 
     #[test]
     fn preset_catalog_filters_by_category_and_search() {
-        assert_eq!(OBJECT_PRESETS.len(), 26);
-        assert_eq!(filter_presets(AddObjectCategory::All, "").len(), 26);
+        assert_eq!(OBJECT_PRESETS.len(), 34);
+        assert_eq!(filter_presets(AddObjectCategory::All, "").len(), 34);
         assert_eq!(filter_presets(AddObjectCategory::Lights, "").len(), 2);
-        assert_eq!(filter_presets(AddObjectCategory::Mode3D, "").len(), 7);
+        assert_eq!(filter_presets(AddObjectCategory::Mode3D, "").len(), 14);
+        let all = filter_presets(AddObjectCategory::All, "");
+        for name in [
+            "Folder / Group", "Empty", "Camera", "Sprite", "Particles", "TileMap",
+            "UI Label", "UI Bar", "UI Keycap", "UI Button", "UI HBox", "UI VBox", "UI Margin",
+            "UI Scroll", "UI Grid", "UI Slider", "UI Toggle", "UI TextInput",
+            "Cube", "Plane", "Sphere", "Capsule", "Cylinder", "Torus", "GLTF Model",
+            "Sun Light 3D", "Point Light 3D",
+        ] {
+            assert_eq!(all.iter().filter(|p| p.name == name).count(), 1, "{name}");
+        }
+        let kit = flopr_mesh::env_kit::env_kit_catalog();
+        assert_eq!(kit.len(), 7);
+        for piece in kit {
+            let name = format!("Kit: {}", piece.id);
+            assert_eq!(all.iter().filter(|p| p.name == name).count(), 1, "{name}");
+            for query in [piece.id.to_owned(), piece.id.replace('_', " ")] {
+                let hits = filter_presets(AddObjectCategory::Mode3D, &query);
+                assert_eq!(hits.len(), 1, "{query}");
+                assert_eq!(hits[0].name, name);
+            }
+        }
         let hits = filter_presets(AddObjectCategory::All, "slider");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "UI Slider");

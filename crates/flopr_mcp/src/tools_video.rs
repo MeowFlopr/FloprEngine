@@ -1,5 +1,5 @@
 use crate::{EngineRuntime, optional_output_dir};
-use flopr_core::{BlendMode2D, Camera, EntityMeta, Shape2D, ShapeKind2D};
+use flopr_core::{BlendMode2D, EntityMeta, Shape2D, ShapeKind2D};
 use flopr_render::{RenderOptions, SceneRenderer};
 use flopr_timeline::{
     EvalContext, SceneBaseSnapshot, Sequence, compile_rhai_sequence, evaluate_sequence,
@@ -86,10 +86,10 @@ pub(crate) fn parse_shape2d(val: &Value, existing: Option<&Shape2D>) -> Result<S
             other => return Err(format!("Unsupported shape2d kind '{other}'")),
         };
     }
-    if let Some(fc) = val.get("fill_color").and_then(parse_c4) {
+    if let Some(fc) = val.get("fill_color").and_then(crate::parse_color) {
         sh.fill_color = fc;
     }
-    if let Some(sc) = val.get("stroke_color").and_then(parse_c4) {
+    if let Some(sc) = val.get("stroke_color").and_then(crate::parse_color) {
         sh.stroke_color = sc;
     }
     if let Some(sw) = val.get("stroke_width").and_then(|v| v.as_f64()) {
@@ -118,19 +118,6 @@ pub(crate) fn parse_shape2d(val: &Value, existing: Option<&Shape2D>) -> Result<S
         };
     }
     Ok(sh)
-}
-
-fn parse_c4(v: &Value) -> Option<[f32; 4]> {
-    let a = v.as_array()?;
-    if a.len() < 4 {
-        return None;
-    }
-    Some([
-        a[0].as_f64()? as f32,
-        a[1].as_f64()? as f32,
-        a[2].as_f64()? as f32,
-        a[3].as_f64()? as f32,
-    ])
 }
 
 fn load_sequence_from_args(rt: &EngineRuntime, args: &Value) -> Result<Sequence, String> {
@@ -255,13 +242,11 @@ pub(crate) fn handle_evaluate_sequence(
         evaluate_sequence(&mut rt.world, eval_base, &seq, time_sec, &ctx)
             .map_err(|e| e.to_string())?;
 
-        let active_camera = rt
-            .world
-            .ecs
-            .query::<(&EntityMeta, &Camera)>()
-            .iter()
-            .find(|(_, cam)| cam.active)
-            .map(|(meta, _)| meta.name.clone());
+        let active_camera = rt.world.active_camera_id().and_then(|id| {
+            let ent = *rt.world.id_to_entity.get(&id)?;
+            let meta = rt.world.ecs.get::<&EntityMeta>(ent).ok()?;
+            Some(meta.name.clone())
+        });
 
         let mut preview_saved: Option<String> = None;
         if let Some(preview_rel) = args.get("preview_path").and_then(|v| v.as_str()) {
@@ -441,21 +426,21 @@ pub(crate) fn video_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "create_sequence",
-            "description": "Compile or save a deterministic animation/motion-design/3D-clip sequence (.seq.ron) from a Rhai timeline DSL script, RON, or JSON. Works standalone without an open game project.",
+            "description": "Compile/save a .seq.ron timeline from Rhai DSL, RON, or JSON (standalone OK).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Output .seq.ron path (relative to project/output_dir, or absolute)" },
-                    "output_dir": { "type": "string", "description": "Optional base directory for relative output paths" },
-                    "rhai_script": { "type": "string", "description": "Rhai timeline builder script using sequence(), resolution(), track_pos(), track_prop(), env_track(), camera_cut(), spline_camera(), skeletal_clip(), audio_clip(), add_wiggle(), add_audio_reactive()" },
-                    "sequence_ron": { "type": "string", "description": "Raw Sequence RON source" },
-                    "sequence_json": { "type": "object", "description": "Structured Sequence object" }
+                    "path": { "type": "string" },
+                    "output_dir": { "type": "string" },
+                    "rhai_script": { "type": "string" },
+                    "sequence_ron": { "type": "string" },
+                    "sequence_json": { "type": "object" }
                 }
             }
         }),
         json!({
             "name": "evaluate_sequence",
-            "description": "Deterministically evaluate a .seq.ron or rhai_script sequence at an exact timestamp t (scrubbing forward/backward without drift), optionally applying state or rendering a PNG frame preview.",
+            "description": "Evaluate a sequence at exact time_sec, optionally rendering a PNG preview.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -465,8 +450,8 @@ pub(crate) fn video_tool_definitions() -> Vec<Value> {
                     "sequence_json": { "type": "object" },
                     "output_dir": { "type": "string" },
                     "time_sec": { "type": "number" },
-                    "apply": { "type": "boolean", "description": "If false (default), restores scene after optional preview render; if true, keeps evaluated state active." },
-                    "preview_path": { "type": "string", "description": "Optional PNG preview path to render at time_sec" },
+                    "apply": { "type": "boolean" },
+                    "preview_path": { "type": "string" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" }
                 }
@@ -474,27 +459,27 @@ pub(crate) fn video_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "export_video",
-            "description": "Headless deterministic video/clip exporter for 2D/3D/motion sequences. Supports MP4 (H.264), WebM (VP9), animated GIF, and PNG image sequences with optional sub-frame motion blur and mixed .wav/.sfx.ron/.music.ron stereo audio.",
+            "description": "Export sequence to mp4/webm/gif/png_sequence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sequence_path": { "type": "string" },
                     "rhai_script": { "type": "string" },
                     "sequence_ron": { "type": "string" },
-                    "sequence_json": { "type": "object" },
-                    "output_path": { "type": "string", "description": "Output file path (mp4/webm/gif) or directory (png_sequence)" },
-                    "output_dir": { "type": "string", "description": "Optional base directory for relative paths (works standalone)" },
-                    "format": { "type": "string", "enum": ["mp4", "webm", "gif", "png_sequence"] },
+                    "sequence_json": {},
+                    "output_path": { "type": "string" },
+                    "output_dir": { "type": "string" },
+                    "format": { "type": "string" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "fps": { "type": "number" },
                     "start_sec": { "type": "number" },
                     "end_sec": { "type": "number" },
                     "crf": { "type": "integer" },
-                    "motion_blur_samples": { "type": "integer", "description": "1 = off, 2..=16 = linear sub-frame shutter accumulation" },
-                    "shutter_angle_deg": { "type": "number", "description": "Default 180.0" },
+                    "motion_blur_samples": { "type": "integer" },
+                    "shutter_angle_deg": { "type": "number" },
                     "sample_rate": { "type": "integer" },
-                    "transparent_bg": { "type": "boolean", "description": "2D alpha-capable export for PNG sequence/overlays" }
+                    "transparent_bg": { "type": "boolean" }
                 }
             }
         }),
@@ -535,7 +520,7 @@ pub(crate) fn engine_api_video_section() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flopr_core::{CameraMode, EntityData, Mesh3D, MeshKind, ViewMode};
+    use flopr_core::{Camera, CameraMode, EntityData, Mesh3D, MeshKind, ViewMode};
 
     #[test]
     fn mcp_sequence_create_evaluate_and_export_png_sequence() {

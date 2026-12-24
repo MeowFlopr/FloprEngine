@@ -729,6 +729,115 @@ pub(crate) fn eval_single_assertion(
     }
 }
 
+fn with_visibility_viewport<T>(
+    world: &mut EngineWorld,
+    size: [u32; 2],
+    render: impl FnOnce(&EngineWorld) -> Result<T, String>,
+) -> Result<T, String> {
+    let previous = std::mem::replace(&mut world.viewport_size, size);
+    let result = render(world);
+    world.viewport_size = previous;
+    result
+}
+
+fn eval_entity_visible_assertion(
+    world: &mut EngineWorld,
+    assn: &Value,
+    gpu: &mut Option<(&wgpu::Device, &wgpu::Queue, &mut SceneRenderer)>,
+) -> Result<(), (bool, String)> {
+    let lbl = entity_label(assn);
+    let Some((dev, queue, ren)) = gpu.as_mut().map(|(d, q, r)| (*d, *q, &mut **r)) else {
+        return Err((
+            true,
+            format!("entity_visible({lbl}): unverified because GPU renderer is unavailable"),
+        ));
+    };
+    let id = resolve_optional_entity_id(world, assn)
+        .ok_or_else(|| (false, format!("entity_visible({lbl}): entity not found")))?;
+    let expected = assn.get("expected").and_then(|v| v.as_bool()).unwrap_or(true);
+    let min_changed = assn
+        .get("min_changed_pixels")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16) as usize;
+    let vw = assn
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(160, 1920) as u32)
+        .unwrap_or_else(|| world.viewport_size[0].max(320));
+    let vh = assn
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(90, 1080) as u32)
+        .unwrap_or_else(|| world.viewport_size[1].max(180));
+
+    let changed = if let Some((lo, hi)) = world.entity_world_aabb_3d(id) {
+        let mut bounds = [vw, vh, 0u32, 0u32];
+        for x in [lo[0], hi[0]] {
+            for y in [lo[1], hi[1]] {
+                for z in [lo[2], hi[2]] {
+                    let (p, _) = world.world_to_screen_3d([x, y, z], [vw, vh]);
+                    if p == [-10000., -10000.] || !p.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    bounds[0] = bounds[0].min(p[0].floor().max(0.0) as u32);
+                    bounds[1] = bounds[1].min(p[1].floor().max(0.0) as u32);
+                    bounds[2] = bounds[2].max((p[0].ceil().max(0.0) as u32).min(vw));
+                    bounds[3] = bounds[3].max((p[1].ceil().max(0.0) as u32).min(vh));
+                }
+            }
+        }
+        if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
+            0
+        } else {
+            let (base, hidden) = with_visibility_viewport(world, [vw, vh], |world| {
+                let target = ren.create_video_capture_target(dev, vw, vh);
+                let mut render = |exclude_mesh_id: Option<u64>| -> Result<Vec<u8>, String> {
+                    let mut out = Vec::new();
+                    ren.render_to_rgba_into(
+                        dev,
+                        queue,
+                        world,
+                        &target,
+                        flopr_render::RenderOptions {
+                            exclude_mesh_id,
+                            show_ui: true,
+                            ..Default::default()
+                        },
+                        &mut out,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(out)
+                };
+                Ok((render(None)?, render(Some(id))?))
+            }).map_err(|e| (false, e))?;
+            let mut cnt = 0usize;
+            for y in bounds[1]..bounds[3] {
+                for x in bounds[0]..bounds[2] {
+                    let idx = ((y as usize) * (vw as usize) + (x as usize)) * 4;
+                    if (idx..idx + 3).any(|k| base[k].abs_diff(hidden[k]) >= 12) {
+                        cnt += 1;
+                    }
+                }
+            }
+            cnt
+        }
+    } else {
+        0
+    };
+
+    let actual_vis = changed >= min_changed;
+    if actual_vis != expected {
+        return Err((
+            false,
+            format!(
+                "entity_visible({lbl}): expected {}, got {changed} changed pixels (threshold {min_changed})",
+                if expected { "visible" } else { "hidden" }
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_verify_playtest(
     runtime: &mut EngineRuntime,
     args: &Value,
@@ -797,6 +906,7 @@ pub(crate) fn execute_verify_playtest(
     let mut total_frames: u64 = 0;
     let mut assertion_count: usize = 0;
     let mut passed_count: usize = 0;
+    let mut unverified = false;
     let mut failures: Vec<Value> = Vec::new();
     let mut phase_results: Vec<Value> = Vec::new();
     let mut screenshots: Vec<String> = Vec::new();
@@ -882,18 +992,32 @@ pub(crate) fn execute_verify_playtest(
         if let Some(assns) = phase.get("assertions").and_then(|v| v.as_array()) {
             for a in assns {
                 assertion_count += 1;
-                match eval_single_assertion(
-                    runtime,
-                    a,
-                    &start_pos,
-                    &phase_start_pos,
-                    &tracker,
-                    errors_before,
+                if matches!(
+                    a.get("type").and_then(|v| v.as_str()),
+                    Some("entity_visible" | "model_visible")
                 ) {
-                    Ok(()) => passed_count += 1,
-                    Err(msg) => {
-                        phase_failures.push(msg.clone());
-                        failures.push(json!({ "phase": pname, "error": msg, "assertion": a }));
+                    match eval_entity_visible_assertion(&mut runtime.world, a, &mut gpu) {
+                        Ok(()) => passed_count += 1,
+                        Err((is_unv, msg)) => {
+                            unverified |= is_unv;
+                            phase_failures.push(msg.clone());
+                            failures.push(json!({ "phase": pname, "error": msg, "assertion": a, "unverified": is_unv }));
+                        }
+                    }
+                } else {
+                    match eval_single_assertion(
+                        runtime,
+                        a,
+                        &start_pos,
+                        &phase_start_pos,
+                        &tracker,
+                        errors_before,
+                    ) {
+                        Ok(()) => passed_count += 1,
+                        Err(msg) => {
+                            phase_failures.push(msg.clone());
+                            failures.push(json!({ "phase": pname, "error": msg, "assertion": a }));
+                        }
                     }
                 }
             }
@@ -959,17 +1083,30 @@ pub(crate) fn execute_verify_playtest(
         let empty_tracker = PhaseTracker::default();
         for a in top_assns {
             assertion_count += 1;
-            match eval_single_assertion(
-                runtime,
-                a,
-                &start_pos,
-                &start_pos,
-                &empty_tracker,
-                errors_before,
+            if matches!(
+                a.get("type").and_then(|v| v.as_str()),
+                Some("entity_visible" | "model_visible")
             ) {
-                Ok(()) => passed_count += 1,
-                Err(msg) => {
-                    failures.push(json!({ "phase": "final", "error": msg, "assertion": a }));
+                match eval_entity_visible_assertion(&mut runtime.world, a, &mut gpu) {
+                    Ok(()) => passed_count += 1,
+                    Err((is_unv, msg)) => {
+                        unverified |= is_unv;
+                        failures.push(json!({ "phase": "final", "error": msg, "assertion": a, "unverified": is_unv }));
+                    }
+                }
+            } else {
+                match eval_single_assertion(
+                    runtime,
+                    a,
+                    &start_pos,
+                    &start_pos,
+                    &empty_tracker,
+                    errors_before,
+                ) {
+                    Ok(()) => passed_count += 1,
+                    Err(msg) => {
+                        failures.push(json!({ "phase": "final", "error": msg, "assertion": a }));
+                    }
                 }
             }
         }
@@ -1023,7 +1160,9 @@ pub(crate) fn execute_verify_playtest(
     if args["enforce_motion_budget"] == true && motion_budget["status"] != "passed" {
         failures.push(json!({"phase":"motion_budget","error":"Motion requirements failed or lack evidence","details":motion_budget}));
     }
-    let status = if !failures.is_empty() {
+    let status = if unverified {
+        "unverified"
+    } else if !failures.is_empty() {
         "failed"
     } else if total_frames == 0 && assertion_count == 0 {
         "not_run"
@@ -1034,6 +1173,7 @@ pub(crate) fn execute_verify_playtest(
         json!({
             "passed": status == "passed",
             "status": status,
+            "unverified": unverified,
             "total_frames": total_frames,
             "assertion_count": assertion_count,
             "passed_count": passed_count,
@@ -1052,43 +1192,24 @@ pub(crate) fn execute_verify_playtest(
 pub(crate) fn tool_definition_verify_playtest() -> Value {
     json!({
         "name": "verify_playtest",
-        "description": "Automated deterministic playtest verifier: runs start_play -> ordered input/click_ui/set_globals phases -> evaluates physics, movement, trigger, narrative/quest, UI text/visibility/layout, and error-log assertions -> cleanly restores the scene via stop_play.",
+        "description": "Deterministic playtest runner with phases, inputs, assertions, and scene restore.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scene_path": { "type": "string", "description": "Optional scene RON path to verify (restored afterward when restore_after is true)" },
-                "enforce_motion_budget": {"type":"boolean","description":"Require an art contract, gradual evidence for every required category and no motion issues."},
-                "intentional_cut":{"type":"string","description":"Reason for a direct scene cut in single-phase mode."},
-                "restore_after": { "type": "boolean", "description": "Restore scene via stop_play when finished (default true)" },
-                "allow_errors": { "type": "boolean", "description": "Fail when runtime LogLevel::Error occurs unless true (default false)" },
-                "dt": { "type": "number", "description": "Timestep in seconds (default 1/60)" },
+                "scene_path": { "type": "string" },
+                "enforce_motion_budget": { "type": "boolean" },
+                "intentional_cut": { "type": "string" },
+                "restore_after": { "type": "boolean" },
+                "allow_errors": { "type": "boolean" },
+                "dt": { "type": "number" },
                 "width": { "type": "integer" },
                 "height": { "type": "integer" },
-                "phases": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": { "type": "string" },
-                            "dt": { "type": "number" },
-                            "intentional_cut":{"type":"string","description":"Reason for a deliberate direct scene cut. Does not count as a fade."},
-                            "set_globals": { "type": "object" },
-                            "expect_outcome": {"type":"string","description":"Require all checks of this story_bible outcome and no competing outcome in that act. Use real inputs without set_globals."},
-                            "click_ui": { "description": "UI element name or array of names to click at rect center" },
-                            "steps": { "type": "array", "items": { "type": "object" } },
-                            "frames": { "type": "integer" },
-                            "assertions": { "type": "array", "items": { "type": "object" } },
-                            "capture_screenshot": { "type": "boolean" },
-                            "screenshot_path": { "type": "string" },
-                            "screenshot_on_failure": { "type": "boolean" }
-                        }
-                    }
-                },
-                "frames": { "type": "integer", "minimum": 0 },
-                "expect_outcome": {"type":"string","description":"Single phase story outcome id"},
-                "click_ui": { "description": "UI element name or array of names for a single phase" },
-                "steps": { "type": "array", "items": { "type": "object" }, "description": "Shorthand single-phase steps when 'phases' is omitted" },
-                "assertions": { "type": "array", "items": { "type": "object" } },
+                "phases": { "type": "array" },
+                "frames": { "type": "integer" },
+                "expect_outcome": { "type": "string" },
+                "click_ui": {},
+                "steps": { "type": "array" },
+                "assertions": { "type": "array" },
                 "capture_screenshot": { "type": "boolean" },
                 "screenshot_path": { "type": "string" }
             }
@@ -1102,7 +1223,7 @@ pub(crate) fn engine_api_playtest_section() -> Value {
             "tool": "verify_playtest",
             "assertion_types": [
                 "motion", "scene_is", "exists", "despawned", "grounded", "grounded_2d", "grounded_3d",
-                "position", "peak_position", "moved_by", "velocity",
+                "position", "peak_position", "moved_by", "velocity", "entity_visible",
                 "global_equals", "global_at_least", "quest_status", "quest_step_completed",
                 "dialogue_active", "interactable_active", "ui_visible", "ui_text",
                 "ui_clicked", "trigger_entered", "ui_layout_clean", "no_error_logs"
@@ -1357,5 +1478,110 @@ mod tests {
             assert!(!rt.world.playing, "{proj} left playing=true after verify_playtest");
         }
         assert!(all_issues.is_empty(), "Demo quality issues:\n{}", all_issues.join("\n"));
+    }
+
+    #[test]
+    fn verify_playtest_entity_visible_restores_viewport_on_error() {
+        let mut rt = EngineRuntime::new_headless();
+        let before = rt.world.viewport_size;
+        let result = super::with_visibility_viewport(&mut rt.world, [411, 205], |w| {
+            assert_eq!(w.viewport_size, [411, 205]);
+            Err::<(), _>("capture failed".to_owned())
+        });
+        assert!(result.is_err());
+        assert_eq!(rt.world.viewport_size, before);
+    }
+
+    #[test]
+    fn verify_playtest_entity_visible_unverified_without_gpu_and_detects_dark_scene() {
+        let mut rt = EngineRuntime::new_headless();
+        rt.execute_tool(
+            "build_scene_blueprint",
+            &json!({
+                "view_mode": "3d",
+                "clear_scene": true,
+                "scene_settings": {
+                    "env3d": {
+                        "sky_mode": "solid_color",
+                        "sky_top_color": [0.0, 0.0, 0.0],
+                        "sky_horizon_color": [0.0, 0.0, 0.0],
+                        "sky_ground_color": [0.0, 0.0, 0.0],
+                        "sun_intensity": 0.0,
+                        "ambient_intensity": 0.0,
+                        "ibl_intensity": 0.0
+                    }
+                },
+                "entities": [
+                    { "name": "Cam", "position": [0, 1.5, 4.0], "camera": { "mode": "perspective3d", "target": [0, 0.5, 0], "active": true } },
+                    { "name": "Keeper", "position": [0, 0.5, 0], "mesh": { "kind": "cube" }, "material3d": { "base_color": [0.8, 0.2, 0.2, 1.0], "roughness": 0.8 } }
+                ]
+            }),
+            None,
+        );
+
+        let logical = rt.execute_tool("verify_playtest", &json!({
+            "phases":[{"frames":2, "assertions":[{"type":"exists","entity":"Keeper"}]}]
+        }), None);
+        assert_eq!(logical.result["passed"], true, "{}", logical.result);
+        let no_gpu = rt.execute_tool(
+            "verify_playtest",
+            &json!({
+                "phases": [{
+                    "name": "dark_check",
+                    "frames": 2,
+                    "assertions": [{ "type": "entity_visible", "entity": "Keeper", "min_changed_pixels": 16 }]
+                }]
+            }),
+            None,
+        );
+        assert!(no_gpu.ok);
+        assert_eq!(no_gpu.result["status"].as_str(), Some("unverified"));
+        assert_eq!(no_gpu.result["passed"].as_bool(), Some(false));
+        assert_eq!(no_gpu.result["unverified"].as_bool(), Some(true));
+
+        let Ok((dev, q, mut ren)) = flopr_render::SceneRenderer::new_headless() else {
+            return;
+        };
+        let dark = rt.execute_tool(
+            "verify_playtest",
+            &json!({
+                "phases": [{
+                    "name": "dark_check",
+                    "frames": 2,
+                    "assertions": [{ "type": "entity_visible", "entity": "Keeper", "min_changed_pixels": 16 }]
+                }]
+            }),
+            Some((&dev, &q, &mut ren)),
+        );
+        assert!(dark.ok);
+        assert_eq!(dark.result["status"].as_str(), Some("failed"));
+        assert_eq!(dark.result["passed"].as_bool(), Some(false));
+
+        rt.execute_tool("set_scene_settings", &json!({ "env3d": { "preset": "studio" } }), None);
+        let lit = rt.execute_tool(
+            "verify_playtest",
+            &json!({
+                "phases": [{
+                    "name": "lit_check",
+                    "frames": 2,
+                    "assertions": [{ "type": "entity_visible", "entity": "Keeper", "min_changed_pixels": 16 }]
+                }]
+            }),
+            Some((&dev, &q, &mut ren)),
+        );
+        assert!(lit.ok);
+        assert_eq!(lit.result["status"].as_str(), Some("passed"));
+        assert_eq!(lit.result["passed"].as_bool(), Some(true));
+        let wall = rt.execute_tool("spawn_entity", &json!({
+            "name":"Screen","position":[0,1,2],"scale":[4,4,0.2],
+            "mesh":{"kind":"cube","unlit":true}
+        }), None);
+        assert!(wall.ok, "{:?}", wall.error);
+        let hidden = rt.execute_tool("verify_playtest", &json!({
+            "phases":[{"frames":2, "assertions":[{"type":"entity_visible","entity":"Keeper"}]}]
+        }), Some((&dev, &q, &mut ren)));
+        assert_eq!(hidden.result["status"], "failed", "{}", hidden.result);
+        assert!(hidden.result["failures"].to_string().contains("changed pixels"));
+        eprintln!("GPU exercised: dark, lit and occluded Keeper");
     }
 }

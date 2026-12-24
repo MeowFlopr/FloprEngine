@@ -48,7 +48,16 @@ pub(crate) const BANNED_TITLE_PHRASES: &[&str] = &[
     "прототип",
 ];
 
-const BANNED_CHARACTER_NAMES: &[&str] = &[
+pub(crate) const EXTRA_CLICHE_PATTERNS: &[&str] = &[
+    "abyssal",
+    "aether",
+    "cybernetic",
+    "неоновый",
+    "тени прошлого",
+    "древняя аномалия",
+];
+
+pub(crate) const BANNED_CHARACTER_NAMES: &[&str] = &[
     "elara",
     "kaelen",
     "lyra",
@@ -62,6 +71,20 @@ const BANNED_CHARACTER_NAMES: &[&str] = &[
     "лира",
     "зефир",
 ];
+
+pub(crate) fn narrative_cliche_matches(corpus_lower: &str) -> std::collections::BTreeSet<&'static str> {
+    let mut matched = std::collections::BTreeSet::new();
+    for &pat in BANNED_TITLE_PHRASES
+        .iter()
+        .chain(EXTRA_CLICHE_PATTERNS.iter())
+        .chain(BANNED_CHARACTER_NAMES.iter())
+    {
+        if corpus_lower.contains(pat) {
+            matched.insert(pat.trim());
+        }
+    }
+    matched
+}
 
 fn default_max_words() -> usize {
     26
@@ -1130,11 +1153,6 @@ pub(crate) fn audit_design_and_narrative(
     let (max_lines, monoliths, _) = collect_script_metrics(root);
     m.max_script_lines = max_lines;
     m.monolithic_scripts = monoliths;
-    if monoliths > 0 {
-        warnings.push(format!(
-            "{monoliths} monolithic .rhai script(s) exceed 750 lines (max {max_lines}L): split into modules, data/*.ron tables, and separate scenes"
-        ));
-    }
 
     let broken_transitions = collect_broken_scene_transitions(root);
     m.broken_scene_transitions = broken_transitions.len();
@@ -1152,7 +1170,7 @@ pub(crate) fn audit_design_and_narrative(
             .count();
     }
 
-    for (meta, dlg) in world.ecs.query::<(&EntityMeta, &Dialogue)>().iter() {
+    for (_meta, dlg) in world.ecs.query::<(&EntityMeta, &Dialogue)>().iter() {
         for node in &dlg.nodes {
             let words = node.text.split_whitespace().count();
             let cap = max_words_by_speaker
@@ -1161,10 +1179,6 @@ pub(crate) fn audit_design_and_narrative(
                 .unwrap_or(40);
             if words > cap {
                 m.verbose_dialogue_nodes += 1;
-                warnings.push(format!(
-                    "Verbose dialogue node '{}/{}' has {words} words (> {cap}): trim exposition into concise reactive lines",
-                    meta.name, node.id
-                ));
             }
         }
     }
@@ -1488,8 +1502,8 @@ mod tests {
         assert_eq!(m.verbose_dialogue_nodes, 1);
         assert_eq!(m.broken_scene_transitions, 1);
         assert!(blockers.iter().any(|b| b.contains("ghost_level.ron")));
-        assert!(warnings.iter().any(|w| w.contains("monolithic")));
-        assert!(warnings.iter().any(|w| w.contains("Verbose dialogue node")));
+        assert!(!warnings.iter().any(|w| w.contains("monolithic")));
+        assert!(!warnings.iter().any(|w| w.contains("Verbose dialogue node")));
 
         let _ = fs::remove_dir_all(&dir);
     }

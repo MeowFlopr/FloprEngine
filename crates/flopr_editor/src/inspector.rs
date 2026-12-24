@@ -70,92 +70,107 @@ impl EditorApp {
                             if self.runtime.world.playing {
                                 ui.disable();
                             }
+                            let exp_mode = self.settings.experience_mode;
+                            let is_vibe = exp_mode == crate::config::ExperienceMode::VibeCoder;
+                            let is_expert = exp_mode == crate::config::ExperienceMode::Expert;
                             let field_width = (ui.available_width() - 59.0).max(0.0);
                             egui::Grid::new("identity")
                                 .num_columns(2)
                                 .min_col_width(0.0)
                                 .show(ui, |ui| {
-                                    for (label, value) in
-                                        [("Name", &mut data.name), ("Tag", &mut data.tag)]
-                                    {
-                                        ui.weak(label);
+                                    ui.weak("Name");
+                                    let response = ui.add(
+                                        egui::TextEdit::singleline(&mut data.name)
+                                            .desired_width(field_width),
+                                    );
+                                    changed |= response.changed();
+                                    undo_needed |= self.track_inspector_edit(&response);
+                                    ui.end_row();
+                                    if !is_vibe {
+                                        ui.weak("Tag");
                                         let response = ui.add(
-                                            egui::TextEdit::singleline(value)
+                                            egui::TextEdit::singleline(&mut data.tag)
                                                 .desired_width(field_width),
                                         );
                                         changed |= response.changed();
                                         undo_needed |= self.track_inspector_edit(&response);
                                         ui.end_row();
-                                    }
-                                    ui.weak(tr("Parent"));
-                                    let parent_label = data
-                                        .parent
-                                        .and_then(|pid| {
-                                            all_entities
-                                                .iter()
-                                                .find(|e| e.id == pid)
-                                                .map(|e| format!("{} (#{})", e.name, e.id))
-                                        })
-                                        .unwrap_or_else(|| String::from("(None)"));
-                                    egui::ComboBox::from_id_salt("entity_parent_combo")
-                                        .selected_text(parent_label)
-                                        .width(field_width)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(data.parent.is_none(), "(None)")
-                                                .clicked()
-                                            {
-                                                data.parent = None;
-                                                undo_needed = true;
-                                                changed = true;
-                                            }
-                                            let is_group = |entity: &EntityData| {
-                                                entity.tag.eq_ignore_ascii_case("group")
-                                                    || entity.tag.eq_ignore_ascii_case("folder")
-                                            };
-                                            let parents = all_entities
-                                                .iter()
-                                                .filter(|entity| is_group(entity))
-                                                .chain(
-                                                    all_entities
-                                                        .iter()
-                                                        .filter(|entity| !is_group(entity)),
-                                                );
-                                            for other in parents {
-                                                if self
-                                                    .runtime
-                                                    .world
-                                                    .would_create_cycle(sel_id, other.id)
+                                        ui.weak(tr("Parent"));
+                                        let parent_label = data
+                                            .parent
+                                            .and_then(|pid| {
+                                                all_entities
+                                                    .iter()
+                                                    .find(|e| e.id == pid)
+                                                    .map(|e| format!("{} (#{})", e.name, e.id))
+                                            })
+                                            .unwrap_or_else(|| String::from("(None)"));
+                                        egui::ComboBox::from_id_salt("entity_parent_combo")
+                                            .selected_text(parent_label)
+                                            .width(field_width)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(data.parent.is_none(), "(None)")
+                                                    .clicked()
                                                 {
-                                                    continue;
-                                                }
-                                                let is_selected = data.parent == Some(other.id);
-                                                let label =
-                                                    format!("{} (#{})", other.name, other.id);
-                                                let button = if is_group(other) {
-                                                    egui::Button::selectable(
-                                                        is_selected,
-                                                        (Icon::Folder.tinted(MUTED), label),
-                                                    )
-                                                } else {
-                                                    egui::Button::selectable(is_selected, label)
-                                                };
-                                                if ui.add(button).clicked() {
-                                                    data.parent = Some(other.id);
+                                                    data.parent = None;
                                                     undo_needed = true;
                                                     changed = true;
                                                 }
-                                            }
-                                        });
-                                    ui.end_row();
+                                                let is_group = |entity: &EntityData| {
+                                                    entity.tag.eq_ignore_ascii_case("group")
+                                                        || entity.tag.eq_ignore_ascii_case("folder")
+                                                };
+                                                let parents = all_entities
+                                                    .iter()
+                                                    .filter(|entity| is_group(entity))
+                                                    .chain(
+                                                        all_entities
+                                                            .iter()
+                                                            .filter(|entity| !is_group(entity)),
+                                                    );
+                                                for other in parents {
+                                                    if self
+                                                        .runtime
+                                                        .world
+                                                        .would_create_cycle(sel_id, other.id)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let is_selected = data.parent == Some(other.id);
+                                                    let label =
+                                                        format!("{} (#{})", other.name, other.id);
+                                                    let button = if is_group(other) {
+                                                        egui::Button::selectable(
+                                                            is_selected,
+                                                            (Icon::Folder.tinted(MUTED), label),
+                                                        )
+                                                    } else {
+                                                        egui::Button::selectable(is_selected, label)
+                                                    };
+                                                    if ui.add(button).clicked() {
+                                                        data.parent = Some(other.id);
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                        ui.end_row();
+                                    }
                                 });
                             ui.horizontal(|ui| {
                                 let active_changed = ui.checkbox(&mut data.active, tr("Active")).changed();
-                                let persist_changed =
-                                    ui.checkbox(&mut data.persistent, "Persistent").changed();
+                                let persist_changed = if !is_vibe {
+                                    ui.checkbox(&mut data.persistent, "Persistent").changed()
+                                } else {
+                                    false
+                                };
                                 changed |= active_changed || persist_changed;
                                 undo_needed |= active_changed || persist_changed;
                             });
+                            if is_expert {
+                                ui.weak(format!("ECS ID: #{}", data.id));
+                            }
                             ui.add_space(4.0);
 
                             egui::CollapsingHeader::new(heading(tr("Transform"), 14.0))
@@ -360,6 +375,14 @@ impl EditorApp {
                                                         undo_needed = true;
                                                         changed = true;
                                                     }
+                                                    if ui.button("Switch to Ortho3D").clicked() {
+                                                        cam.mode = CameraMode::Ortho3D {
+                                                            ortho_height: 10.0,
+                                                            target: [0.0, 0.0, 0.0],
+                                                        };
+                                                        undo_needed = true;
+                                                        changed = true;
+                                                    }
                                                 }
                                                 CameraMode::Perspective3D { fov_deg, target } => {
                                                     changed |= ui
@@ -371,13 +394,59 @@ impl EditorApp {
                                                         )
                                                         .changed();
                                                     changed |= edit_vec3(ui, "Target", target, 0.1);
+                                                    let tgt_copy = *target;
                                                     changed |= crate::editor3d::inspector3d::draw_camera3d_extra(ui, cam);
-                                                    if ui.button(tr("Switch to Ortho2D")).clicked() {
-                                                        cam.mode =
-                                                            CameraMode::Ortho2D { zoom: 1.0 };
-                                                        undo_needed = true;
-                                                        changed = true;
-                                                    }
+                                                    ui.horizontal(|ui| {
+                                                        if ui.button("Switch to Ortho3D").clicked() {
+                                                            cam.mode = CameraMode::Ortho3D {
+                                                                ortho_height: 10.0,
+                                                                target: tgt_copy,
+                                                            };
+                                                            undo_needed = true;
+                                                            changed = true;
+                                                        }
+                                                        if ui.button(tr("Switch to Ortho2D")).clicked() {
+                                                            cam.mode =
+                                                                CameraMode::Ortho2D { zoom: 1.0 };
+                                                            undo_needed = true;
+                                                            changed = true;
+                                                        }
+                                                    });
+                                                }
+                                                CameraMode::Ortho3D {
+                                                    ortho_height,
+                                                    target,
+                                                } => {
+                                                    changed |= ui
+                                                        .add(
+                                                            egui::DragValue::new(ortho_height)
+                                                                .speed(0.1)
+                                                                .range(0.5..=200.0)
+                                                                .prefix("Ortho Height: "),
+                                                        )
+                                                        .changed();
+                                                    changed |= edit_vec3(ui, "Target", target, 0.1);
+                                                    let tgt_copy = *target;
+                                                    changed |= crate::editor3d::inspector3d::draw_camera3d_extra(ui, cam);
+                                                    ui.horizontal(|ui| {
+                                                        if ui
+                                                            .button("Switch to Perspective3D")
+                                                            .clicked()
+                                                        {
+                                                            cam.mode = CameraMode::Perspective3D {
+                                                                fov_deg: 55.0,
+                                                                target: tgt_copy,
+                                                            };
+                                                            undo_needed = true;
+                                                            changed = true;
+                                                        }
+                                                        if ui.button(tr("Switch to Ortho2D")).clicked() {
+                                                            cam.mode =
+                                                                CameraMode::Ortho2D { zoom: 1.0 };
+                                                            undo_needed = true;
+                                                            changed = true;
+                                                        }
+                                                    });
                                                 }
                                             }
                                         }
@@ -1417,6 +1486,7 @@ impl EditorApp {
                                                 UiKind::Panel { .. } => "Panel",
                                                 UiKind::Label { .. } => "Label",
                                                 UiKind::ProgressBar { .. } => "ProgressBar",
+                                                UiKind::Keycap { .. } => "Keycap",
                                                 UiKind::Button { .. } => "Button",
                                                 UiKind::Image { .. } => "Image",
                                                 UiKind::HBox { .. } => "HBox",
@@ -1444,6 +1514,7 @@ impl EditorApp {
                                                     "Panel",
                                                     "Label",
                                                     "ProgressBar",
+                                                    "Keycap",
                                                     "Button",
                                                     "Image",
                                                     "HBox",
@@ -1481,6 +1552,18 @@ impl EditorApp {
                                                                 max: 100.0,
                                                                 fill_color: [0.28, 0.85, 0.42, 1.0],
                                                                 bg_color: [0.16, 0.18, 0.24, 0.92],
+                                                                trail_value: None,
+                                                                trail_color: [1.0, 0.90, 0.35, 0.85],
+                                                                segments: 0,
+                                                                slant_deg: 0.0,
+                                                            },
+                                                            "Keycap" => UiKind::Keycap {
+                                                                key: String::from("E"),
+                                                                label: Some(String::from("Interact")),
+                                                                bg_color: [0.14, 0.16, 0.22, 0.92],
+                                                                border_color: [0.55, 0.62, 0.78, 0.95],
+                                                                text_color: [1.0, 1.0, 1.0, 1.0],
+                                                                font_size: 16.0,
                                                             },
                                                             "Button" => UiKind::Button {
                                                                 text: String::from("Button"),
@@ -1843,6 +1926,10 @@ impl EditorApp {
                                                     max,
                                                     fill_color,
                                                     bg_color,
+                                                    trail_value,
+                                                    trail_color,
+                                                    segments,
+                                                    slant_deg,
                                                 } => {
                                                     ui.horizontal(|ui| {
                                                         changed |= ui
@@ -1866,6 +1953,81 @@ impl EditorApp {
                                                         changed |= edit_srgb_rgba(ui, fill_color);
                                                         ui.label("Bg:");
                                                         changed |= edit_srgb_rgba(ui, bg_color);
+                                                    });
+                                                    if self.settings.experience_mode != crate::config::ExperienceMode::VibeCoder {
+                                                        ui.horizontal(|ui| {
+                                                            let mut has_trail = trail_value.is_some();
+                                                            if ui.checkbox(&mut has_trail, "Trail").changed() {
+                                                                *trail_value = has_trail.then_some(*value);
+                                                                undo_needed = true;
+                                                                changed = true;
+                                                            }
+                                                            if let Some(tv) = trail_value {
+                                                                changed |= ui
+                                                                    .add(
+                                                                        egui::DragValue::new(tv)
+                                                                            .speed(1.0)
+                                                                            .prefix("T: "),
+                                                                    )
+                                                                    .changed();
+                                                                changed |= edit_srgb_rgba(ui, trail_color);
+                                                            }
+                                                        });
+                                                        ui.horizontal(|ui| {
+                                                            changed |= ui
+                                                                .add(
+                                                                    egui::DragValue::new(segments)
+                                                                        .range(0..=64)
+                                                                        .prefix("Seg: "),
+                                                                )
+                                                                .changed();
+                                                            changed |= ui
+                                                                .add(
+                                                                    egui::DragValue::new(slant_deg)
+                                                                        .speed(0.5)
+                                                                        .range(-45.0..=45.0)
+                                                                        .prefix("Slant: ")
+                                                                        .suffix("°"),
+                                                                )
+                                                                .changed();
+                                                        });
+                                                    }
+                                                }
+                                                UiKind::Keycap {
+                                                    key,
+                                                    label,
+                                                    bg_color,
+                                                    border_color,
+                                                    text_color,
+                                                    font_size,
+                                                } => {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Key:");
+                                                        changed |= ui.text_edit_singleline(key).changed();
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Label:");
+                                                        let mut lbl_str = label.clone().unwrap_or_default();
+                                                        if ui.text_edit_singleline(&mut lbl_str).changed() {
+                                                            *label = (!lbl_str.trim().is_empty()).then_some(lbl_str);
+                                                            changed = true;
+                                                        }
+                                                    });
+                                                    changed |= ui
+                                                        .add(
+                                                            egui::DragValue::new(font_size)
+                                                                .speed(0.5)
+                                                                .range(6.0..=72.0)
+                                                                .prefix("Size: "),
+                                                        )
+                                                        .changed();
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label("Bg:");
+                                                        changed |= edit_srgb_rgba(ui, bg_color);
+                                                        ui.label("Border:");
+                                                        changed |= edit_srgb_rgba(ui, border_color);
+                                                        ui.label("Text:");
+                                                        changed |= edit_srgb_rgba(ui, text_color);
                                                     });
                                                 }
                                                 UiKind::Button {
@@ -2351,6 +2513,78 @@ impl EditorApp {
                                                     let _ = font;
                                                 }
                                             }
+                                            if !is_vibe {
+                                                egui::CollapsingHeader::new(tr("Advanced"))
+                                                    .default_open(is_expert)
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            changed |= ui
+                                                                .add(
+                                                                    egui::DragValue::new(&mut u.letter_spacing)
+                                                                        .speed(0.1)
+                                                                        .range(-4.0..=24.0)
+                                                                        .prefix("Track: "),
+                                                                )
+                                                                .changed();
+                                                            changed |= ui
+                                                                .checkbox(&mut u.tabular_nums, "Tabular Nums")
+                                                                .changed();
+                                                        });
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            let mut has_sh = u.text_shadow.is_some();
+                                                            if ui.checkbox(&mut has_sh, "Text Shadow").changed() {
+                                                                u.text_shadow = has_sh.then_some(flopr_core::UiTextShadow::default());
+                                                                undo_needed = true;
+                                                                changed = true;
+                                                            }
+                                                            if let Some(sh) = u.text_shadow.as_mut() {
+                                                                changed |= edit_srgb_rgba(ui, &mut sh.color);
+                                                                changed |= edit_vec2(ui, "Off", &mut sh.offset, 0.5);
+                                                            }
+                                                        });
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            let mut has_ol = u.text_outline.is_some();
+                                                            if ui.checkbox(&mut has_ol, "Text Outline").changed() {
+                                                                u.text_outline = has_ol.then_some(flopr_core::UiTextOutline::default());
+                                                                undo_needed = true;
+                                                                changed = true;
+                                                            }
+                                                            if let Some(ol) = u.text_outline.as_mut() {
+                                                                changed |= edit_srgb_rgba(ui, &mut ol.color);
+                                                                changed |= ui
+                                                                    .add(
+                                                                        egui::DragValue::new(&mut ol.width)
+                                                                            .speed(0.1)
+                                                                            .range(0.0..=8.0)
+                                                                            .prefix("W: "),
+                                                                    )
+                                                                    .changed();
+                                                            }
+                                                        });
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            let mut has_w3d = u.world_anchor_3d.is_some();
+                                                            if ui.checkbox(&mut has_w3d, "World Anchor 3D").changed() {
+                                                                u.world_anchor_3d = has_w3d.then_some([0.0, 1.5, 0.0]);
+                                                                undo_needed = true;
+                                                                changed = true;
+                                                            }
+                                                            if let Some(pos) = u.world_anchor_3d.as_mut() {
+                                                                changed |= edit_vec3(ui, "Pos", pos, 0.1);
+                                                            }
+                                                        });
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Anchor Entity:");
+                                                            let mut ent_str = u.world_anchor_entity.clone().unwrap_or_default();
+                                                            if ui.text_edit_singleline(&mut ent_str).changed() {
+                                                                u.world_anchor_entity = (!ent_str.trim().is_empty()).then_some(ent_str);
+                                                                changed = true;
+                                                            }
+                                                        });
+                                                        if u.world_anchor_entity.is_some() || u.world_anchor_3d.is_some() {
+                                                            changed |= edit_vec3(ui, "Anchor Off", &mut u.world_anchor_offset, 0.1);
+                                                        }
+                                                    });
+                                            }
                                         }
                                         if ui
                                             .add(
@@ -2484,14 +2718,29 @@ impl EditorApp {
                                     });
                             }
 
+                            let asset_slots = data
+                                .mesh
+                                .as_ref()
+                                .filter(|m| m.kind == flopr_core::MeshKind::Asset)
+                                .and_then(|m| m.asset_path.as_deref())
+                                .and_then(|ap| {
+                                    self.gpu
+                                        .as_ref()
+                                        .and_then(|g| g.scene_renderer.gltf_material_slots(ap))
+                                });
+                            let mut edit_id = self.inspector_edit;
                             crate::editor3d::inspector3d::draw_extra_3d_components(
                                 ui,
                                 &self.runtime.world,
                                 &mut data,
                                 &texture_list,
+                                asset_slots.as_deref(),
+                                exp_mode,
+                                &mut edit_id,
                                 &mut undo_needed,
                                 &mut changed,
                             );
+                            self.inspector_edit = edit_id;
 
                             if data.velocity.is_some() {
                                 egui::CollapsingHeader::new(heading("Velocity", 14.0))
@@ -2851,6 +3100,8 @@ impl EditorApp {
                 let mut changed = false;
                 let mut undo_needed = false;
 
+                let is_vibe = self.settings.experience_mode == crate::config::ExperienceMode::VibeCoder;
+                let is_expert = self.settings.experience_mode == crate::config::ExperienceMode::Expert;
                 egui::CollapsingHeader::new(heading(tr("2D Lighting"), 14.0))
                     .default_open(true)
                     .show(ui, |ui| {
@@ -2872,44 +3123,46 @@ impl EditorApp {
                         }
                     });
 
-                egui::CollapsingHeader::new(heading(tr("Post-Processing"), 14.0))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for (label, val, speed, range) in [
-                            ("Bloom Int: ", &mut post_process.bloom_intensity, 0.02, 0.0..=5.0),
-                            ("Bloom Thr: ", &mut post_process.bloom_threshold, 0.02, 0.0..=1.0),
-                            ("Vignette: ", &mut post_process.vignette, 0.02, 0.0..=2.0),
-                            (
-                                "Chromatic: ",
-                                &mut post_process.chromatic_aberration,
-                                0.001,
-                                -0.1..=0.1,
-                            ),
-                        ] {
-                            let resp = ui.add(
-                                egui::DragValue::new(val)
-                                    .speed(speed)
-                                    .range(range)
-                                    .prefix(label),
-                            );
-                            changed |= resp.changed();
-                            undo_needed |= self.track_inspector_edit(&resp);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.weak(tr("Tint:"));
-                            changed |= edit_srgb_rgba(ui, &mut post_process.tint);
+                if !is_vibe {
+                    egui::CollapsingHeader::new(heading(tr("Post-Processing"), 14.0))
+                        .default_open(is_expert)
+                        .show(ui, |ui| {
+                            for (label, val, speed, range) in [
+                                ("Bloom Int: ", &mut post_process.bloom_intensity, 0.02, 0.0..=5.0),
+                                ("Bloom Thr: ", &mut post_process.bloom_threshold, 0.02, 0.0..=1.0),
+                                ("Vignette: ", &mut post_process.vignette, 0.02, 0.0..=2.0),
+                                (
+                                    "Chromatic: ",
+                                    &mut post_process.chromatic_aberration,
+                                    0.001,
+                                    -0.1..=0.1,
+                                ),
+                            ] {
+                                let resp = ui.add(
+                                    egui::DragValue::new(val)
+                                        .speed(speed)
+                                        .range(range)
+                                        .prefix(label),
+                                );
+                                changed |= resp.changed();
+                                undo_needed |= self.track_inspector_edit(&resp);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.weak(tr("Tint:"));
+                                changed |= edit_srgb_rgba(ui, &mut post_process.tint);
+                            });
                         });
-                    });
 
-                egui::CollapsingHeader::new(heading(tr("Global / 3D Light"), 14.0))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.weak("Ambient:");
-                            changed |= edit_srgb_rgb(ui, &mut ambient_color);
+                    egui::CollapsingHeader::new(heading(tr("Global / 3D Light"), 14.0))
+                        .default_open(is_expert)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.weak("Ambient:");
+                                changed |= edit_srgb_rgb(ui, &mut ambient_color);
+                            });
+                            changed |= edit_vec3(ui, "LightDir", &mut light_dir, 0.05);
                         });
-                        changed |= edit_vec3(ui, "LightDir", &mut light_dir, 0.05);
-                    });
+                }
 
                 if undo_needed {
                     self.push_undo();

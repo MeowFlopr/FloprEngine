@@ -1,4 +1,4 @@
-# <img src="assets/brand/flopr_logo_512.png" alt="Flopr" width="36" valign="middle" /> Flopr `v0.6.0`
+# <img src="assets/brand/flopr_logo_512.png" alt="Flopr" width="36" valign="middle" /> Flopr `v0.7.0`
 
 [English](README.md) | [Русский](README.ru.md)
 
@@ -8,7 +8,7 @@
 
 Flopr — это не просто классический движок, к которому сбоку прикрутили нейросеть. Вся его архитектура изначально построена под замкнутый и проверяемый цикл работы ИИ-агента:
 
-- **Встроенный MCP-сервер (`flopr_mcp`) + готовые скиллы**: stdio JSON-RPC сервер ([`skills/flopr-engine`](skills/flopr-engine/SKILL.md)) с авто-описанием всех схем (`get_engine_api`), контрактами арт-дирекшна, нарратива и пейсинга (`set_art_direction`, `set_story_bible`, `set_pacing_spec`), сборкой целых уровней и UI-деревьев в один вызов (`build_scene_blueprint`, `build_ui_screen`), пакетным редактированием сущностей и тайлмапов (`spawn_entities`, `update_entities`, `set_tiles`, `scatter_entities`), префабами и записью Rhai-скриптов.
+- **Встроенный MCP-сервер (`flopr_mcp`) + готовые скиллы**: компактный stdio JSON-RPC сервер ([`skills/flopr-engine`](skills/flopr-engine/SKILL.md)) с `--toolset core|full` (55 core-инструментов, ~18.8 КБ), секционным `get_engine_api`, пакетным `run_batch`, параллельной изоляцией игр (динамический порт + Headless по умолчанию), top-down планированием 3D-локаций (`plan_floorplan_3d` PNG-чертежи и `build_floorplan_3d`), сборкой сцен/UI в один вызов (`build_scene_blueprint`, `build_ui_screen`), пакетным редактированием (`spawn_entities`, `update_entities`, `set_tiles`, `scatter_entities`), standalone-генерацией без мусорных проектов, префабами и записью Rhai-скриптов.
 - **Замкнутая визуальная, композиционная и геймплейная проверка**: агент может делать headless-скриншоты напрямую с GPU (`screenshot` с сеткой и коллайдерами), получать многоракурсные превью 3D-моделей и анимаций (`turnaround`, `character_sheet`, `anim_strip_dual`), запускать аудит раскладки и анти-слоп гейты (`inspect_scene_layout`, `inspect_ui_layout`, `audit_slop`), проверять достижимость и темп (`simulate_pacing`), прогонять автоплейтесты (`verify_playtest`, `run_input_sequence`, `simulate_input`, `step_simulation`) и читать логи (`get_logs`).
 - **Встроенная генерация всех 2D/3D ассетов**: процедурные 3D-модели в `.glb` (`generate_model3d` через программируемый `.model3d.rhai` DSL, Surface Nets SDF, `BranchLoft`/`SectionLoft`, hard-surface примитивы, PBR-карты, скелет и пресеты анимаций), пиксель-арт и спрайтшиты (`generate_pixel_sprite`), стилизованный HD 2D SDF/векторный арт (`generate_art`), синтез звуковых эффектов (`generate_sfx`) и бесшовной зацикленной стерео-музыки (`generate_music`) сразу в `assets/` проекта — без внешних редакторов.
 - **Экспорт в один вызов**: сборка под Windows/Linux/macOS (единый пакет `game.fpk`), Web (`wasm`) и Android (`apk`) прямо из MCP или визуального редактора.
@@ -30,13 +30,13 @@ Flopr — это не просто классический движок, к к�
 ## Основные возможности
 
 - **2D-рендерер (`flopr_render`, `wgpu`)**: батчинг спрайтов, Y-сортировка, `Sprite2D.pivot` и `y_sort_offset`, режимы камеры `CameraAspectMode::{Expand, Fit, Cover}`, 9-slice спрайты, `clip_rect` scissor-клиппинг, параллакс-слои, аддитивные частицы, чанковый кэш `TileMap2D`, 2D-освещение (`PointLight2D` с конусами прожекторов + лайтмапа), постобработка (bloom, виньетка, хроматическая аберрация, tint), кастомные `.wgsl` фрагментные шейдеры с параметрами на сущность, а также рендер TTF/OTF и растровых шрифтов с поддержкой кириллицы.
-- **3D-рендерер (`flopr_render::render3d`, `wgpu`)**: изолированный 4x MSAA forward+ конвейер PBR / Clay / Toon-Cel (`diffuse_wrap`, цветная тень `shadow_color`, Fresnel `rim`, инвертированная обводка), библиотека бесшовных 256x256 PBR-текстур (`grass`, `stone`, `brick`, `wood`, `metal`, `sand`, `snow`, `cobble`, `grid`), GPU instancing для непрозрачных мешей, 3-каскадные CSM-тени с 12-tap Poisson PCF, half-res GTAO, процедурное небо с FBM-облаками и дымкой + sky/ground-bounce IBL, HDR bloom + тонмаппинг (AgX, ACES, Neutral, Reinhard), `Terrain3D` с пресетами биомов и `flatten_zones`, `Billboard3D`, `ParticleEmitter3D`, GPU-скиннинг (`Animator3D`), загрузчик glTF 2.0 / `.glb` и бесконечная 3D-сетка (`fwidth`).
-- **2D и 3D-физика, контроллеры, нарратив и катсцены (`flopr_core`, `flopr_physics3d`, `hecs`)**: spatial hash broadphase, OBB `Box` и `Circle` коллайдеры, односторонние платформы, триггеры, слои/маски столкновений, `restitution`/`mass`/`friction`, перенос движущимися платформами, CCD, DDA-рейкаст, поиск пути `A*`, импорт из Tiled/LDtk JSON; чистый Rust + `glam` 3D-физдвижок (`flopr_physics3d`: Box/OBB, Sphere, Capsule, Cylinder, `TriMeshBvh`, GJK/EPA, солвер + CCD, `move_and_slide_3d`, 3D raycast/overlap); встроенные контроллеры (`PlatformerController2D`, `TopDownController2D`, `ThirdPersonController3D`), `Interactable`, ветвящиеся диалоги `Dialogue`, многошаговый `QuestTracker`, `CutscenePlayer` и экранные переходы `ScreenOverlayState` (`fade`/`wipe`/`letterbox`).
-- **Скриптинг на Rhai (`flopr_script`)**: колбэки `on_start`, `on_update`, `on_collision_*`, `on_trigger_*`, `on_event`, `on_destroy`; кэшируемый `import` модулей; `ExtraScripts` (несколько скриптов на одну сущность); полный API для 2D, 3D (`api3d`), катсцен (`api_cinematics`) и диалогов/квестов (`api_gameplay`); слои 3D-анимаций и процедурные переопределения костей; встроенная матбиблиотека (`clamp`, `lerp`, `move_toward`, `smoothstep`, `atan2`, `sign`, `angle_lerp_deg`); ввод с клавиатуры, мыши, мульти-геймпада и мультитача; сохранения в JSON/RON.
-- **Система UI (`ui_pass` + `flopr_core`)**: адаптивное масштабирование (`ui_reference_size`, `ui_scale`) и якоря, `Panel` (скругление, `chamfer`-фаски, градиенты, 9-slice), `Label` (перенос строк, выравнивание, печатная машинка `visible_chars`, `[color=...]` rich-text), `Image`, `Button`, `ProgressBar`, `Slider`, `Toggle`, `TextInput`, контейнеры `HBox`, `VBox`, `GridContainer`, `ScrollContainer`, `Margin`, `UiAlign` (`Start`/`Center`/`End`/`Stretch`), навигация фокусом и генератор экранов `build_ui_screen`.
+- **3D-рендерер (`flopr_render::render3d`, `wgpu`)**: изолированный 4x MSAA forward+ конвейер PBR / Clay / Toon-Cel (`diffuse_wrap`, цветная тень `shadow_color`, Fresnel `rim`, инвертированная обводка, `wetness`), half-res SSR, локальные box-projected GGX `ReflectionProbe3D`, проецируемые `Decal3D`, библиотека 256x256 PBR-текстур, GPU instancing, 3-каскадные CSM-тени с плавным блендингом и PCSS, 32 слоя локальных теней (включая `Area`), screen-space contact shadows, half-res GTAO, volumetric-туман для Sun/Spot/Point, процедурное небо с FBM-облаками и исправленным по швам/полюсам IBL, HDR bloom + AgX/ACES/Neutral/Reinhard + FXAA 3.11 (`alpha_to_coverage`), `Terrain3D`, `Billboard3D`, `ParticleEmitter3D`, GPU-скиннинг (`Animator3D`), glTF 2.0 / `.glb` и бесконечная 3D-сетка (`fwidth`).
+- **2D и 3D-физика, Floorplan/NavGrid, контроллеры, нарратив и катсцены (`flopr_core`, `flopr_physics3d`, `hecs`)**: 2D spatial hash broadphase, OBB/Circle коллайдеры, односторонние платформы, триггеры, слои/маски, перенос платформами, CCD, DDA-рейкаст, `A*`, импорт Tiled/LDtk; чистый Rust + `glam` 3D-физдвижок (`flopr_physics3d`: X-axis SAP broadphase, Box/OBB, Sphere, Capsule, Cylinder, QuickHull `ConvexHull`, `Compound`, `Arc<TriMeshBvh>`, GJK/EPA, тензоры инерции и крутящий момент, 4-точечные persistent manifolds с warm starting и sleeping, `Joint3D` `Fixed`/`Hinge`/`BallSocket`/`SpringDistance`, точные `ray_cylinder`/`overlap_sphere`/`raycast_all_3d`/swept-запросы, `move_and_slide_3d` с толканием тел и платформами); top-down `Floorplan3D` и бит-пакованный `NavGrid3D`; встроенные контроллеры, `Interactable`, ветвящиеся диалоги `Dialogue`, `QuestTracker`, `CutscenePlayer` и `ScreenOverlayState`.
+- **Скриптинг на Rhai (`flopr_script`)**: колбэки `on_start`, `on_update`, `on_collision_*`, `on_trigger_*`, `on_event`, `on_destroy`; кэшируемый `import`; `ExtraScripts`; API для 2D, 3D (`api3d`), рантаймового процедурного 3D (`spawn_primitive_3d`, `spawn_proc_mesh_3d`, `set_material_3d`, `set_shader_params_3d`), `nav_*`, UI-микровзаимодействий (`ui_punch_scale`, `ui_shake`, `ui_flash`), катсцен и диалогов/квестов; слои 3D-анимаций и переопределения костей; матбиблиотека; ввод с клавиатуры, мыши, мульти-геймпада и мультитача; сохранения в JSON/RON.
+- **Система UI (`ui_pass`, `ui_widgets`, `ui_loading`, `flopr_core`)**: адаптивное масштабирование (`ui_reference_size`, `ui_scale`), `Panel` (`chamfer`, градиенты, 9-slice), `Label` (перенос строк, `letter_spacing`, `tabular_nums`, `text_shadow`, `text_outline`, `visible_chars`, rich-text), бейджи `Keycap`, `Image`, `Button`, скошенный сегментированный `ProgressBar` с `trail_value`, `Slider`, `Toggle`, `TextInput`, 3D-якоря `world_anchor_3d`/`world_anchor_entity`, контейнеры, `StartupAnimationStyle` и 7 жанровых пресетов `build_ui_screen` по атласу `skills/flopr-engine/references/game-ui-atlas.md`.
 - **Аудиосистема, процедурные SFX и музыка (`flopr_audio`, `flopr_sfx`, `flopr_music`, `rodio`)**: неблокирующий аудиопоток, воспроизведение WAV, OGG Vorbis, `.sfx.ron` и `.music.ron`, раздельные каналы громкости, кроссфейд музыки, эмбиент-каналы, ограничение голосов, 2D-панорамирование и 3D-пространственный звук (`play_sfx_spatial_3d`, `set_listener_3d`), процедурный синтез SFX (`flopr_sfx`: 16 пресетов и DSP-эффекты) и процедурная стерео-музыка (`flopr_music`: 8 жанровых пресетов, step-секвенсор и драм-сетки).
 - **Процедурные 3D-модели, Pixel Art и HD 2D Art (`flopr_mesh`, `flopr_pixel`, `flopr_art`)**: программируемый `.model3d.rhai` `bmesh` DSL, Surface Nets SDF, `BranchLoft`/`SectionLoft`/`Lathe`/`Loft`/hard-surface билдеры, запекание UV/AO и экспорт `.glb` (`flopr_mesh`); пиксель-арт генератор и упаковщик спрайтшитов (`flopr_pixel`); HD 2D SDF/векторный рендерер с SSAA (`flopr_art`).
-- **Визуальный редактор и нативный установщик Windows (`flopr_editor`, `flopr_installer`, `egui`)**: темы Material 3 Expressive и GPU **Liquid Glass** с палитрами акцента, русский и английский интерфейсы, менеджер проектов, 2D- и 3D-вьюпорты с гизмо и пикингом, кнопки «Snap to Surface» и «Fit to Mesh», лента AI Activity, редактор Rhai, редактор пиксель-арта, Art Studio, Model Studio, Music Studio, таймлайн, SFX Studio, live-профайлер, дифф-Undo/Redo, окно экспорта, проверка обновлений на GitHub и нативный установщик Windows в стиле Liquid Glass (`flopr_installer`).
+- **Визуальный редактор и нативный установщик Windows (`flopr_editor`, `flopr_installer`, `egui`)**: режимы **Вайбкодер / Обычный / Эксперт**, переработанный **Material 3 Expressive**, строгий Apple HIG **Liquid Glass** (непрозрачные панели контента + GPU-преломляющие плавающие капсулы с двойным линзированием и адаптивной яркостью) и новый стиль **Pro Studio**, командная палитра `Ctrl+K`, новые анимации загрузки, локализация EN/RU, Project Hub, 2D/3D-вьюпорты с контекстной плавающей панелью, динамический IPC (`127.0.0.1:0`), мульти-сессионная лента AI Activity, творческие студии, таймлайн, SFX Studio, профайлер, Undo/Redo, окно экспорта, автообновление и установщик.
 - **MCP-сервер и AI-скиллы (`flopr_mcp`)**: stdio JSON-RPC MCP-сервер и скиллы в [`skills/flopr-engine`](skills/flopr-engine/SKILL.md) и [`skills/flopr-engine-dev`](skills/flopr-engine-dev/SKILL.md).
 
 ## Архитектура workspace
@@ -94,6 +94,15 @@ cargo run --release --bin flopr_player -- --project path/to/your_project
 cargo test --workspace
 ```
 
+### Проверка проекта без запуска игры
+
+В Windows можно проверить стартовую сцену и пути к скриптам без окна, GPU и выполнения игрового кода. Ключ `--json` включает отчёт в JSON. Чтобы проверить несколько проектов, укажи `--project` или `--pack` несколько раз.
+
+```powershell
+cargo run -p flopr_player --bin flopr_player -- --check --project "C:\Games\MyProject"
+cargo run -p flopr_player --bin flopr_player -- --check --json --pack "C:\Games\Game.fpk"
+```
+
 ### Сборка релизного бандла и установщика под Windows
 
 ```powershell
@@ -101,6 +110,8 @@ cargo test --workspace
 ```
 
 Скрипт собирает `flopr_editor`, `flopr_player` и `flopr_mcp` и складывает готовый комплект в `dist/Flopr/`.
+
+Для экспорта самостоятельной игры под Windows запускайте редактор или MCP из этого комплекта. Скрипт создаёт `flopr-build.json` в папке сборки Cargo и в `dist/Flopr/`. Оставьте манифест рядом с программами. Если Player отсутствует или проверка комплекта не прошла, экспорт сохранит только данные игры (`data_only`). Для каждой сборки выбирайте новую папку, чтобы старый `game.fpk` или файлы проекта не попали в новую игру.
 
 Для сборки установщика Windows x86_64 используется тот же инструментарий Rust MSVC, что и для Flopr. Сам установщик использует только стандартную библиотеку Rust, `wgpu`/`egui` и API Windows.
 
@@ -112,32 +123,33 @@ cargo test --workspace
 
 ## Процесс разработки и объём кода
 
-Flopr `v0.6.0` расширяет workspace отдельными крейтами для таймлайна и видео. В релиз входят создание последовательностей и офлайн-экспорт видео, новые творческие студии, расширенные инструменты автоплейтеста и проверки качества, а также новые возможности 3D-освещения и постобработки. Подробности — в [чейнджлоге](CHANGELOG.md).
+Flopr `v0.7.0` — крупное обновление AI-инструментов, 3D-графики, чистой Rust 3D-физики, игрового UI и редактора: компактный MCP с параллельной изоляцией игр, top-down планирование 3D-локаций и `NavGrid3D`, рантаймовый процедурный 3D в Rhai, SSR + локальные `ReflectionProbe3D` + `Decal3D` + FXAA 3.11 + 32 слоя теней, вращательная динамика с `ConvexHull`/`Compound`/`Joint3D`/sleeping, жанровый атлас UI и новые виджеты, режимы **Вайбкодер / Обычный / Эксперт**, аутентичные темы `Material3Expressive`/`LiquidGlass`/`ProStudio`, палитра команд `Ctrl+K`, новые анимации загрузки, запуск дочерних процессов без всплывающих окон и фоновый `flopr_player --headless-smoke`. Подробности — в [чейнджлоге](CHANGELOG.md).
 
-В workspace **16 крейтов** и **234 исходных файла Rust/WGSL**: 216 файлов Rust (**160 802 строки**) и 18 WGSL-шейдеров (**2 927 строк**), всего **163 729 строк исходного кода**.
+В workspace **16 крейтов** и **303 исходных файла Rust/WGSL**: 280 файлов Rust (**200 364 строки**) и 23 WGSL-шейдера (**4 008 строк**), всего **204 372 строки исходного кода**.
 
 | Крейт | Исходные файлы | Строки |
 | --- | ---: | ---: |
 | `flopr_art` | 6 | 3 277 |
-| `flopr_audio` | 1 | 1 339 |
-| `flopr_core` | 24 | 21 861 |
-| `flopr_editor` | 42 | 30 225 |
-| `flopr_installer` | 10 | 7 394 |
-| `flopr_mcp` | 24 | 23 623 |
-| `flopr_mesh` | 35 | 26 202 |
+| `flopr_audio` | 5 | 2 026 |
+| `flopr_core` | 40 | 31 560 |
+| `flopr_editor` | 47 | 35 108 |
+| `flopr_installer` | 9 | 7 336 |
+| `flopr_mcp` | 47 | 30 502 |
+| `flopr_mesh` | 36 | 26 861 |
 | `flopr_music` | 6 | 2 685 |
-| `flopr_physics3d` | 9 | 2 608 |
+| `flopr_physics3d` | 12 | 6 571 |
 | `flopr_pixel` | 4 | 2 907 |
-| `flopr_player` | 3 | 1 149 |
-| `flopr_render` | 44 | 20 665 |
-| `flopr_script` | 9 | 10 903 |
-| `flopr_sfx` | 8 | 5 045 |
-| `flopr_timeline` | 5 | 2 598 |
-| `flopr_video` | 4 | 1 248 |
-| **Итого** | **234** | **163 729** |
+| `flopr_player` | 4 | 2 057 |
+| `flopr_render` | 61 | 31 018 |
+| `flopr_script` | 10 | 13 618 |
+| `flopr_sfx` | 7 | 4 948 |
+| `flopr_timeline` | 5 | 2 624 |
+| `flopr_video` | 4 | 1 274 |
+| **Итого** | **303** | **204 372** |
 
 ## Документация
 
+- [Плагины проектов: префабы и модули Rhai](docs/PROJECT_PLUGINS.ru.md)
 - [Туториал по созданию 2D и 3D-игр](docs/TUTORIAL.ru.md) ([English](docs/TUTORIAL.md))
 - [Архитектура и правила 3D-подсистемы](docs/3D_ARCHITECTURE.md)
 - [Гайд по сборке под Android и мультитачу](docs/ANDROID.ru.md) ([English](docs/ANDROID.md))

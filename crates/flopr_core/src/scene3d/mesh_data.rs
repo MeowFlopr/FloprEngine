@@ -51,8 +51,43 @@ impl MeshData3D {
         self.aabb_max = max_b;
     }
 
+    pub fn recompute_normals(&mut self) {
+        compute_vertex_normals(&mut self.vertices, &self.indices);
+    }
+
     pub fn recompute_tangents(&mut self) {
         compute_tangents(&mut self.vertices, &self.indices);
+    }
+}
+
+pub fn compute_vertex_normals(vertices: &mut [MeshVertex3D], indices: &[u32]) {
+    let n = vertices.len();
+    if n == 0 {
+        return;
+    }
+    let mut accum = vec![Vec3::ZERO; n];
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= n || i1 >= n || i2 >= n {
+            continue;
+        }
+        let p0 = Vec3::from_array(vertices[i0].position);
+        let p1 = Vec3::from_array(vertices[i1].position);
+        let p2 = Vec3::from_array(vertices[i2].position);
+        let face = (p1 - p0).cross(p2 - p0);
+        if face.length_squared() <= 1e-12 {
+            continue;
+        }
+        accum[i0] += face;
+        accum[i1] += face;
+        accum[i2] += face;
+    }
+    for (v, acc) in vertices.iter_mut().zip(accum) {
+        v.normal = if acc.length_squared() > 1e-12 {
+            acc.normalize().to_array()
+        } else {
+            [0.0, 1.0, 0.0]
+        };
     }
 }
 

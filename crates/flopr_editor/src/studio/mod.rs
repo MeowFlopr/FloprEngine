@@ -158,6 +158,31 @@ pub fn draw_studio(
     action
 }
 
+fn preview_layout(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui, f32)) {
+    let width = ui.available_width();
+    if width >= 720.0 {
+        ui.horizontal_top(|ui| draw(ui, (width * 0.42).min(420.0)));
+    } else {
+        ui.vertical(|ui| draw(ui, width.min(420.0)));
+    }
+}
+
+fn preview_panel(ui: &mut egui::Ui, width: Option<f32>, draw: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::palette();
+    ui.vertical(|ui| {
+        ui.set_width(width.unwrap_or_else(|| ui.available_width()));
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, with_alpha(p.border, 120)))
+            .corner_radius(14)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                draw(ui);
+            });
+    });
+}
+
 fn draw_overview(
     ui: &mut egui::Ui,
     state: &mut StudioState,
@@ -208,67 +233,196 @@ fn draw_overview(
     ];
 
     let p = theme::palette();
-    let card_w = ((ui.available_width() - 24.0) / 2.0).clamp(260.0, 440.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(12.0);
-        for (tool, icon, title, desc, badge, has_full_window) in cards {
-            egui::Frame::new()
-                .fill(p.panel)
-                .stroke(Stroke::new(1.0, with_alpha(p.border, 120)))
-                .corner_radius(16)
-                .inner_margin(14)
-                .show(ui, |ui| {
-                    ui.set_width(card_w);
-                    ui.horizontal(|ui| {
-                        icon.show(ui, p.accent);
-                        ui.label(heading(tr(title), 16.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(badge).small().color(p.accent));
+    let gap = 12.0;
+    let columns = ((ui.available_width() + gap) / 360.0).floor().clamp(1.0, 3.0) as usize;
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(gap);
+        for row in cards.chunks(columns) {
+            ui.columns(columns, |cells| {
+                for (ui, &(tool, icon, title, desc, badge, has_full_window)) in
+                    cells.iter_mut().zip(row)
+                {
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0, with_alpha(p.border, 120)))
+                        .corner_radius(16)
+                        .inner_margin(14)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.horizontal_wrapped(|ui| {
+                                icon.show(ui, p.accent);
+                                ui.label(heading(tr(title), 16.0));
+                                ui.label(RichText::new(badge).small().color(p.accent));
+                            });
+                            ui.add_space(6.0);
+                            ui.add(egui::Label::new(RichText::new(tr(desc)).color(p.muted)).wrap());
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if draw_primary_button(
+                                    ui,
+                                    None,
+                                    tr("Open"),
+                                    Vec2::new(90.0, 28.0),
+                                    p.primary,
+                                )
+                                .clicked()
+                                {
+                                    state.tool = tool;
+                                }
+                                if tool == StudioTool::Pixel2D
+                                    && draw_tonal_button(
+                                        ui,
+                                        None,
+                                        tr("Open Sprite Editor"),
+                                        Vec2::new(142.0, 28.0),
+                                    )
+                                    .clicked()
+                                {
+                                    action = HubAction::OpenSpriteEditor;
+                                }
+                                if has_full_window
+                                    && draw_tonal_button(
+                                        ui,
+                                        None,
+                                        tr("Open Full SFX Studio"),
+                                        Vec2::new(152.0, 28.0),
+                                    )
+                                    .clicked()
+                                {
+                                    action = HubAction::OpenSfxEditor;
+                                }
+                            });
                         });
-                    });
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(tr(desc)).small().color(p.muted));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if draw_primary_button(
-                            ui,
-                            None,
-                            tr("Open"),
-                            Vec2::new(90.0, 28.0),
-                            p.primary,
-                        )
-                        .clicked()
-                        {
-                            state.tool = tool;
-                        }
-                        if tool == StudioTool::Pixel2D
-                            && draw_tonal_button(
-                                ui,
-                                None,
-                                tr("Open Sprite Editor"),
-                                Vec2::new(142.0, 28.0),
-                            )
-                            .clicked()
-                        {
-                            action = HubAction::OpenSpriteEditor;
-                        }
-                        if has_full_window
-                            && draw_tonal_button(
-                                ui,
-                                None,
-                                tr("Open Full SFX Studio"),
-                                Vec2::new(152.0, 28.0),
-                            )
-                            .clicked()
-                        {
-                            action = HubAction::OpenSfxEditor;
-                        }
-                    });
-                });
+                }
+            });
         }
     });
 
     action
+}
+
+#[test]
+fn studio_overview_keeps_all_actions_inside_the_viewport() {
+    use crate::locale::{Language, set_language};
+
+    for language in Language::ALL {
+        set_language(language);
+        for width in [460.0, 600.0, 707.0, 708.0, 1040.0, 1068.0, 1318.0, 1500.0] {
+            let ctx = egui::Context::default();
+            theme::configure_editor_style(&ctx);
+            let full_hub = width == 1318.0;
+            let height = if full_hub {
+                778.0
+            } else if width >= 1040.0 {
+                700.0
+            } else {
+                1500.0
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut settings = EditorSettings::default();
+                if full_hub {
+                    use crate::hub::{HubState, HubTab, draw_hub};
+                    settings.projects_dir = String::new();
+                    let mut hub = HubState::new(&settings);
+                    hub.tab = HubTab::Studio;
+                    draw_hub(ui, &mut hub, &mut settings, "");
+                } else {
+                    draw_studio(ui, &mut StudioState::default(), &mut settings);
+                }
+            });
+            output.textures_delta.clear();
+            let mut labels = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    let label = text.galley.text();
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(
+                        screen
+                            .intersect(clipped.clip_rect)
+                            .expand(1.0)
+                            .contains_rect(rect),
+                        "{language:?} at {width}: {label:?} is clipped at {rect:?}"
+                    );
+                    labels.push(label);
+                }
+            }
+            for (label, count) in [
+                ("Open", 5),
+                ("Open Sprite Editor", 1),
+                ("Open Full SFX Studio", 1),
+            ] {
+                assert_eq!(
+                    labels.iter().filter(|&&s| s == tr(label)).count(),
+                    count,
+                    "{language:?} at {width}: {label}"
+                );
+            }
+        }
+    }
+    set_language(Language::English);
+}
+
+#[test]
+fn studio_preview_and_script_fit_side_by_side_or_stack() {
+    for width in [460.0, 600.0, 720.0, 1040.0, 1110.0] {
+        for model in [false, true] {
+            let ctx = egui::Context::default();
+            theme::configure_editor_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, 1600.0),
+                )),
+                ..Default::default()
+            };
+            let mut state = StudioState::default();
+            state.art2d.status = "Ready".into();
+            state.model3d.status = "Ready".into();
+            let settings = EditorSettings::default();
+            let mut bounds = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input, |ui| {
+                if model {
+                    model3d::draw(ui, &mut state.model3d, &settings);
+                } else {
+                    art2d::draw(ui, &mut state.art2d, &settings);
+                }
+                bounds = ui.min_rect();
+            });
+            output.textures_delta.clear();
+            assert!(
+                bounds.right() <= width + 1.0,
+                "3D={model}, {width}: {bounds:?}"
+            );
+            let heading_pos = |title: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == title => Some(t.pos),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let (preview, editor) = if model {
+                ("3D Viewport", "Rhai 3D Script (.model3d.rhai)")
+            } else {
+                ("Preview", "ArtSpec (RON / JSON)")
+            };
+            let delta = heading_pos(editor) - heading_pos(preview);
+            if width < 720.0 {
+                assert!(delta.y > 300.0);
+            } else {
+                assert!(delta.x > 280.0 && delta.y.abs() < 12.0);
+            }
+        }
+    }
 }
 
 fn draw_pixel_panel(ui: &mut egui::Ui, settings: &EditorSettings) -> HubAction {

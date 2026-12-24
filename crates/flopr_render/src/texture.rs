@@ -3,7 +3,24 @@ use flopr_core::AssetPack;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+use std::time::{Duration, SystemTime};
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+struct Instant;
+
+#[cfg(target_arch = "wasm32")]
+impl Instant {
+    fn now() -> Self {
+        Self
+    }
+
+    fn duration_since(&self, _earlier: Self) -> Duration {
+        Duration::ZERO
+    }
+}
 
 struct CachedGpuTexture {
     view: wgpu::TextureView,
@@ -24,6 +41,7 @@ pub struct TextureCache {
     gpu_textures: HashMap<PathBuf, CachedGpuTexture>,
     dimensions_cache: HashMap<PathBuf, ([u32; 2], Option<SystemTime>, Instant)>,
     bind_groups: HashMap<(PathBuf, bool, bool), wgpu::BindGroup>,
+    virtual_bind_groups: HashMap<(String, bool, bool), wgpu::BindGroup>,
 }
 
 impl TextureCache {
@@ -125,6 +143,7 @@ impl TextureCache {
             gpu_textures: HashMap::new(),
             dimensions_cache: HashMap::new(),
             bind_groups: HashMap::new(),
+            virtual_bind_groups: HashMap::new(),
         }
     }
 
@@ -254,6 +273,46 @@ impl TextureCache {
         self.gpu_textures.clear();
         self.dimensions_cache.clear();
         self.bind_groups.clear();
+        self.virtual_bind_groups.clear();
+    }
+
+    pub fn register_virtual_texture(
+        &mut self,
+        device: &wgpu::Device,
+        key: &str,
+        view: &wgpu::TextureView,
+        rebuilt: bool,
+    ) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !rebuilt
+            && self
+                .virtual_bind_groups
+                .contains_key(&(trimmed.to_string(), false, false))
+        {
+            return;
+        }
+        for pixel_art in [false, true] {
+            for repeat in [false, true] {
+                let sampler = match (pixel_art, repeat) {
+                    (true, false) => &self.sampler_nearest,
+                    (false, false) => &self.sampler_linear,
+                    (true, true) => &self.sampler_nearest_repeat,
+                    (false, true) => &self.sampler_linear_repeat,
+                };
+                let bg = create_bind_group_from_view(
+                    device,
+                    &self.bind_group_layout,
+                    view,
+                    sampler,
+                    trimmed,
+                );
+                self.virtual_bind_groups
+                    .insert((trimmed.to_string(), pixel_art, repeat), bg);
+            }
+        }
     }
 
     pub fn texture_dimensions(
@@ -331,7 +390,7 @@ impl TextureCache {
             return;
         };
         let trimmed = rel.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with("rt:") {
             return;
         }
         let sampler = match (pixel_art, repeat) {
@@ -470,6 +529,12 @@ impl TextureCache {
         let trimmed = rel.trim();
         if trimmed.is_empty() {
             return &self.white_bind_group;
+        }
+        if trimmed.starts_with("rt:") {
+            return self
+                .virtual_bind_groups
+                .get(&(trimmed.to_string(), pixel_art, repeat))
+                .unwrap_or(&self.white_bind_group);
         }
         if let Some(p) = pack
             && p.read_bytes(trimmed).is_some()

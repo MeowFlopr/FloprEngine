@@ -87,6 +87,21 @@ pub(crate) fn register_api(
     reg!("mouse_y", |s: &Arc<Mutex<SharedScriptFrame>>| -> f64 {
         s.lock().unwrap().input.mouse_pos[1] as f64
     });
+    reg!("mouse_delta_x", |s: &Arc<Mutex<SharedScriptFrame>>| -> f64 {
+        s.lock().unwrap().input.mouse_delta[0] as f64
+    });
+    reg!("mouse_delta_y", |s: &Arc<Mutex<SharedScriptFrame>>| -> f64 {
+        s.lock().unwrap().input.mouse_delta[1] as f64
+    });
+    reg!("is_window_focused", |s: &Arc<Mutex<SharedScriptFrame>>| -> bool {
+        s.lock().unwrap().input.window_focused
+    });
+    reg!("is_focus_just_lost", |s: &Arc<Mutex<SharedScriptFrame>>| -> bool {
+        s.lock().unwrap().input.focus_just_lost
+    });
+    reg!("is_focus_just_gained", |s: &Arc<Mutex<SharedScriptFrame>>| -> bool {
+        s.lock().unwrap().input.focus_just_gained
+    });
     reg!(
         "mouse_world_x",
         |s: &Arc<Mutex<SharedScriptFrame>>| -> f64 {
@@ -687,6 +702,156 @@ pub(crate) fn register_api(
                         id as u64,
                         value as f32,
                         max_val as f32,
+                    ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_ui_progress_trail",
+            move |name: &str, value: f64, max_val: f64, trail_val: f64| {
+                s.lock()
+                    .unwrap()
+                    .ui_mutations
+                    .push(UiMutation::SetProgressTrail(
+                        name.to_string(),
+                        value as f32,
+                        max_val as f32,
+                        trail_val as f32,
+                    ));
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "set_ui_progress_trail_by_id",
+            move |id: i64, value: f64, max_val: f64, trail_val: f64| {
+                if id > 0 {
+                    s.lock()
+                        .unwrap()
+                        .ui_mutations
+                        .push(UiMutation::SetProgressTrailById(
+                            id as u64,
+                            value as f32,
+                            max_val as f32,
+                            trail_val as f32,
+                        ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "ui_punch_scale",
+            move |name: &str, scale: f64, duration: f64| {
+                s.lock().unwrap().ui_mutations.push(UiMutation::PunchScale(
+                    name.to_string(),
+                    scale as f32,
+                    duration as f32,
+                ));
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "ui_punch_scale_by_id",
+            move |id: i64, scale: f64, duration: f64| {
+                if id > 0 {
+                    s.lock()
+                        .unwrap()
+                        .ui_mutations
+                        .push(UiMutation::PunchScaleById(
+                            id as u64,
+                            scale as f32,
+                            duration as f32,
+                        ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn("ui_shake", move |name: &str, amp_px: f64, duration: f64| {
+            s.lock().unwrap().ui_mutations.push(UiMutation::Shake(
+                name.to_string(),
+                amp_px as f32,
+                duration as f32,
+            ));
+        });
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "ui_shake_by_id",
+            move |id: i64, amp_px: f64, duration: f64| {
+                if id > 0 {
+                    s.lock().unwrap().ui_mutations.push(UiMutation::ShakeById(
+                        id as u64,
+                        amp_px as f32,
+                        duration as f32,
+                    ));
+                }
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "ui_flash",
+            move |name: &str, r: f64, g: f64, b: f64, a: f64, duration: f64| {
+                s.lock().unwrap().ui_mutations.push(UiMutation::Flash(
+                    name.to_string(),
+                    [
+                        (r as f32).clamp(0.0, 1.0),
+                        (g as f32).clamp(0.0, 1.0),
+                        (b as f32).clamp(0.0, 1.0),
+                        (a as f32).clamp(0.0, 1.0),
+                    ],
+                    duration as f32,
+                ));
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "ui_flash",
+            move |name: &str, color: rhai::Array, duration: f64| {
+                let chan = |i: usize, d: f32| -> f32 {
+                    color
+                        .get(i)
+                        .and_then(|v| v.as_float().ok().or_else(|| v.as_int().ok().map(|n| n as f64)))
+                        .map(|f| (f as f32).clamp(0.0, 1.0))
+                        .unwrap_or(d)
+                };
+                s.lock().unwrap().ui_mutations.push(UiMutation::Flash(
+                    name.to_string(),
+                    [chan(0, 1.0), chan(1, 1.0), chan(2, 1.0), chan(3, 1.0)],
+                    duration as f32,
+                ));
+            },
+        );
+    }
+    {
+        let s = Arc::clone(&shared);
+        engine.register_fn(
+            "ui_flash_by_id",
+            move |id: i64, r: f64, g: f64, b: f64, a: f64, duration: f64| {
+                if id > 0 {
+                    s.lock().unwrap().ui_mutations.push(UiMutation::FlashById(
+                        id as u64,
+                        [
+                            (r as f32).clamp(0.0, 1.0),
+                            (g as f32).clamp(0.0, 1.0),
+                            (b as f32).clamp(0.0, 1.0),
+                            (a as f32).clamp(0.0, 1.0),
+                        ],
+                        duration as f32,
                     ));
                 }
             },
@@ -2153,21 +2318,25 @@ pub(crate) fn register_api(
     {
         let s = Arc::clone(&shared);
         engine.register_fn("set_cursor_visible", move |vis: bool| {
-            s.lock()
-                .unwrap()
-                .window_queue
-                .push(WindowCommand::SetCursorVisible(vis));
+            let mut f = s.lock().unwrap();
+            f.cursor_visible = vis;
+            f.window_queue.push(WindowCommand::SetCursorVisible(vis));
         });
     }
     {
         let s = Arc::clone(&shared);
         engine.register_fn("set_cursor_locked", move |locked: bool| {
-            s.lock()
-                .unwrap()
-                .window_queue
-                .push(WindowCommand::SetCursorLocked(locked));
+            let mut f = s.lock().unwrap();
+            f.cursor_locked = locked;
+            f.window_queue.push(WindowCommand::SetCursorLocked(locked));
         });
     }
+    reg!("is_cursor_visible", |s: &Arc<Mutex<SharedScriptFrame>>| -> bool {
+        s.lock().unwrap().cursor_visible
+    });
+    reg!("is_cursor_locked", |s: &Arc<Mutex<SharedScriptFrame>>| -> bool {
+        s.lock().unwrap().cursor_locked
+    });
     {
         let s = Arc::clone(&shared);
         engine.register_fn(
@@ -3138,6 +3307,10 @@ pub fn rhai_api_reference() -> Value {
         "ui_functions": [
             "set_ui_text(name, text) / set_ui_text_by_id(id, text)",
             "set_ui_progress(name, value, max) / set_ui_progress_by_id(id, value, max)",
+            "set_ui_progress_trail(name, value, max, trail_01) / set_ui_progress_trail_by_id(id, value, max, trail_01)",
+            "ui_punch_scale(name, scale, duration) / ui_punch_scale_by_id(id, scale, duration) (peak multiplier, e.g. 1.25)",
+            "ui_shake(name, amp_px, duration) / ui_shake_by_id(id, amp_px, duration)",
+            "ui_flash(name, r, g, b, a, duration) / ui_flash(name, [r,g,b,a], duration) / ui_flash_by_id(id, r, g, b, a, duration)",
             "set_ui_visible(name, visible) / set_ui_visible_by_id(id, visible)",
             "set_ui_group_visible(name, visible) / set_ui_group_visible_by_id(id, visible)",
             "set_ui_visible_chars(name, count) / set_ui_visible_chars_by_id(id, count) -> negative count resets to show all",
@@ -3161,7 +3334,8 @@ pub fn rhai_api_reference() -> Value {
             "is_action_down(action) / is_action_just_pressed(action) / is_action_just_released(action)",
             "get_action_bindings(action) -> array / set_action_bindings(action, keys_array)",
             "is_mouse_down(button) / is_mouse_just_pressed(button) / is_mouse_just_released(button)",
-            "mouse_x() / mouse_y() / mouse_world_x() / mouse_world_y() / mouse_wheel()",
+            "mouse_x() / mouse_y() / mouse_delta_x() / mouse_delta_y() / mouse_world_x() / mouse_world_y() / mouse_wheel()",
+            "is_window_focused() / is_focus_just_lost() / is_focus_just_gained()",
             "touch_count() / touches() / touches_just_started() / touches_just_ended() / get_touch(id) / is_touch_down(id)",
             "is_mobile() -> bool / platform() -> string",
             "gamepad_axis(name) / is_gamepad_down(pad_id, button) / is_gamepad_just_pressed(pad_id, button) / gamepad_axis_id(pad_id, axis)"
@@ -3170,7 +3344,7 @@ pub fn rhai_api_reference() -> Value {
             "get_camera_x() / get_camera_y() / get_camera_zoom() / viewport_width() / viewport_height()",
             "set_camera_pos(x, y) / set_camera_zoom(zoom) / camera_shake(intensity, duration)",
             "set_fullscreen(bool) / is_fullscreen() / set_window_size(w, h) / set_vsync(bool) / is_vsync()",
-            "set_cursor_visible(bool) / set_cursor_locked(bool)",
+            "set_cursor_visible(bool) / is_cursor_visible() / set_cursor_locked(bool) / is_cursor_locked()",
             "set_time_scale(scale) / get_time_scale() / quit_game()"
         ],
         "rng_and_data_functions": [

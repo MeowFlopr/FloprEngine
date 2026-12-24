@@ -624,11 +624,11 @@ fn single_scene_restart_is_audited_even_with_scene_budget_off() {
     call(&mut rt, "save_scene", json!({"path":"scenes/main.ron"}));
     let audit = call(&mut rt, "audit_slop", json!({}));
     assert!(
-        audit["warnings"]
+        audit["metrics"]["direct_scene_load_scripts"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|w| w.as_str().unwrap().contains("reset.rhai"))
+            .any(|s| s.as_str().unwrap().contains("reset.rhai"))
     );
     for fps in [30, 60] {
         let dt = 1.0 / fps as f64;

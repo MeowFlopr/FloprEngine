@@ -8,7 +8,6 @@ use std::f32::consts::FRAC_PI_2;
 
 #[derive(Clone, Copy)]
 pub(crate) enum GlassVariant {
-    DockPanel,
     FloatingPill,
     Preview,
 }
@@ -50,6 +49,10 @@ pub(crate) fn paint_backdrop(painter: &Painter, rect: Rect, _palette: ThemePalet
     painter.add(Shape::Callback(glass_gpu::backdrop_callback(rect)));
 }
 
+pub(crate) fn concentric_radius(outer_r: f32, padding: f32) -> f32 {
+    (outer_r - padding).max(4.0)
+}
+
 pub(crate) fn paint_preview(painter: &Painter, rect: Rect, accent: Color32) {
     if rect.width() < 24.0 || rect.height() < 18.0 {
         return;
@@ -69,27 +72,40 @@ pub(crate) fn paint_preview(painter: &Painter, rect: Rect, accent: Color32) {
         p,
     ));
 
-    let left_card =
-        Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(42.0, rect.height() - 10.0));
-    let right_card = Rect::from_min_max(
-        rect.min + vec2(53.0, 7.0),
-        rect.right_top() + vec2(-6.0, 24.0),
+    let side = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(28.0, rect.height() - 8.0));
+    painter.rect_filled(side, 6.0, p.content_surface);
+    painter.rect_stroke(
+        side,
+        6.0,
+        egui::Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
     );
-    for (card, radius) in [(left_card, 8.0), (right_card, 7.0)] {
-        if card.width() > 12.0 && card.height() > 10.0 {
-            painter.add(surface_shape(
-                painter,
-                card,
-                radius,
-                GlassVariant::FloatingPill,
-                src,
-                p,
-            ));
-        }
+    for row in 0..3 {
+        let r = Rect::from_min_size(
+            side.min + vec2(4.0, 6.0 + row as f32 * 9.5),
+            vec2(20.0, 4.5),
+        );
+        painter.rect_filled(r, 2.0, with_alpha(p.muted, 90));
     }
-    if right_card.width() > 18.0 {
-        painter.circle_filled(rect.min + vec2(63.0, 15.5), 3.2, accent);
-    }
+
+    let floating_pill = Rect::from_center_size(
+        egui::pos2(side.right() + (rect.right() - side.right()) * 0.5, rect.bottom() - 12.0),
+        vec2((rect.width() - 48.0).clamp(28.0, 74.0), 14.0),
+    );
+    painter.add(surface_shape(
+        painter,
+        floating_pill,
+        concentric_radius(10.0, 3.0),
+        GlassVariant::FloatingPill,
+        src,
+        p,
+    ));
+    painter.circle_filled(floating_pill.left_center() + vec2(8.0, 0.0), 2.8, accent);
+    let bar = Rect::from_min_size(
+        floating_pill.left_center() + vec2(15.0, -1.8),
+        vec2((floating_pill.width() - 23.0).max(8.0), 3.6),
+    );
+    painter.rect_filled(bar, 1.8, with_alpha(Color32::WHITE, 190));
 }
 
 pub(crate) fn frosted_contents<R>(
@@ -135,13 +151,6 @@ fn surface_shape(
     p: ThemePalette,
 ) -> Shape {
     let (tint, tint_alpha, refraction_px, dispersion, blur_mix) = match variant {
-        GlassVariant::DockPanel => (
-            lerp_color(p.shell, p.accent, 0.045),
-            0.34,
-            13.0,
-            0.22,
-            0.88,
-        ),
         GlassVariant::FloatingPill => {
             let live = matches!(source, Source::Viewport(_));
             (

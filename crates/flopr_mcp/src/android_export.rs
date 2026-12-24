@@ -2,7 +2,6 @@ use flopr_core::{AndroidConfig, AssetPack, ProjectConfig};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub struct AndroidExportOptions {
     pub package_id: Option<String>,
@@ -65,13 +64,24 @@ pub fn export_android_project(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            project_config
+                .and_then(|c| c.icon_path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(|rel| {
             let p = PathBuf::from(rel);
             if p.is_absolute() { p } else { root.join(p) }
         })
         .filter(|p| p.is_file());
     if let Some(src_icon) = custom_icon {
-        fs::copy(&src_icon, &icon_dst).map_err(|e| e.to_string())?;
+        if let Ok(img) = image::open(&src_icon) {
+            img.save_with_format(&icon_dst, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+        } else {
+            fs::copy(&src_icon, &icon_dst).map_err(|e| e.to_string())?;
+        }
     } else {
         write_default_launcher_icon(&icon_dst)?;
     }
@@ -79,6 +89,12 @@ pub fn export_android_project(
     let sdk_dir = detect_android_sdk();
     let ndk_dir = sdk_dir.as_deref().and_then(detect_android_ndk);
     let java_home = detect_valid_java_home();
+    let gradle_major = detect_gradle_major_version(java_home.as_deref());
+    let agp_version = if gradle_major.is_some_and(|v| v >= 9) {
+        "9.1.0"
+    } else {
+        "8.7.3"
+    };
 
     fs::write(
         out_dir.join("settings.gradle"),
@@ -91,7 +107,7 @@ pub fn export_android_project(
 
     fs::write(
         out_dir.join("build.gradle"),
-        "plugins {\n    id 'com.android.application' version '8.7.3' apply false\n}\n",
+        format!("plugins {{\n    id 'com.android.application' version '{agp_version}' apply false\n}}\n"),
     )
     .map_err(|e| e.to_string())?;
 
@@ -139,13 +155,13 @@ pub fn export_android_project(
 
     fs::write(
         out_dir.join("build_android.ps1"),
-        "$ErrorActionPreference = 'Stop'\nif ($env:LOCALAPPDATA -and (Test-Path \"$env:LOCALAPPDATA\\Android\\Sdk\\ndk\")) {\n    $ndk = Get-ChildItem \"$env:LOCALAPPDATA\\Android\\Sdk\\ndk\" -Directory | Sort-Object Name -Descending | Select-Object -First 1\n    if ($ndk) { $env:ANDROID_NDK_HOME = $ndk.FullName }\n}\nif (!(Test-Path $env:JAVA_HOME)) {\n    $jdk = Get-ChildItem 'C:\\Program Files\\Java' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^jdk-(17|21|22|23)' } | Sort-Object Name -Descending | Select-Object -First 1\n    if ($jdk) { $env:JAVA_HOME = $jdk.FullName }\n}\nWrite-Host 'Building libflopr_player.so for arm64-v8a...'\ncargo ndk -t arm64-v8a -o app/src/main/jniLibs build -p flopr_player --lib --release\nWrite-Host 'Building Debug APK...'\ngradle assembleDebug\nWrite-Host 'APK output: app\\build\\outputs\\apk\\debug\\app-debug.apk'\n",
+        "$ErrorActionPreference = 'Stop'\nif ([string]::IsNullOrWhiteSpace($env:ANDROID_HOME) -and $env:LOCALAPPDATA -and (Test-Path \"$env:LOCALAPPDATA\\Android\\Sdk\")) {\n    $env:ANDROID_HOME = \"$env:LOCALAPPDATA\\Android\\Sdk\"\n    $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME\n}\nif ($env:LOCALAPPDATA -and (Test-Path \"$env:LOCALAPPDATA\\Android\\Sdk\\ndk\")) {\n    $ndk = Get-ChildItem \"$env:LOCALAPPDATA\\Android\\Sdk\\ndk\" -Directory | Sort-Object Name -Descending | Select-Object -First 1\n    if ($ndk) { $env:ANDROID_NDK_HOME = $ndk.FullName }\n}\nif ([string]::IsNullOrWhiteSpace($env:JAVA_HOME) -or !(Test-Path $env:JAVA_HOME)) {\n    $jdk = Get-ChildItem 'C:\\Program Files\\Java' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^jdk-(17|21|22|23)' } | Sort-Object Name -Descending | Select-Object -First 1\n    if ($jdk) { $env:JAVA_HOME = $jdk.FullName }\n}\nWrite-Host 'Building libflopr_player.so for arm64-v8a...'\ncargo ndk -t arm64-v8a -P 26 -o app/src/main/jniLibs build -p flopr_player --lib --release\nWrite-Host 'Building Debug APK...'\ngradle assembleDebug\nWrite-Host 'APK output: app\\build\\outputs\\apk\\debug\\app-debug.apk'\n",
     )
     .map_err(|e| e.to_string())?;
 
     fs::write(
         out_dir.join("build_android.sh"),
-        "#!/usr/bin/env bash\nset -euo pipefail\ncargo ndk -t arm64-v8a -o app/src/main/jniLibs build -p flopr_player --lib --release\ngradle assembleDebug\necho \"APK: app/build/outputs/apk/debug/app-debug.apk\"\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncargo ndk -t arm64-v8a -P 26 -o app/src/main/jniLibs build -p flopr_player --lib --release\ngradle assembleDebug\necho \"APK: app/build/outputs/apk/debug/app-debug.apk\"\n",
     )
     .map_err(|e| e.to_string())?;
 
@@ -185,13 +201,16 @@ pub fn export_android_project(
             && has_cargo_ndk
         {
             let jni_root = out_dir.join("app/src/main/jniLibs");
-            let mut cmd = Command::new("cargo");
+            let ndk_platform = min_sdk.max(26).to_string();
+            let mut cmd = crate::hidden_command("cargo");
             cmd.current_dir(ws)
                 .env("ANDROID_NDK_HOME", ndk)
                 .args([
                     "ndk",
                     "-t",
                     "arm64-v8a",
+                    "-P",
+                    &ndk_platform,
                     "-o",
                     &jni_root.display().to_string(),
                     "build",
@@ -206,10 +225,9 @@ pub fn export_android_project(
                     build_notes.push(String::from("Built libflopr_player.so (arm64-v8a)"));
                 }
                 Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
                     build_notes.push(format!(
                         "cargo ndk failed: {}",
-                        stderr.lines().last().unwrap_or("unknown error")
+                        summarize_tool_error(&out.stderr, &out.stdout)
                     ));
                 }
                 Err(e) => {
@@ -219,7 +237,7 @@ pub fn export_android_project(
         }
 
         if native_lib_bundled && sdk_dir.is_some() && has_gradle {
-            let mut cmd = Command::new("gradle");
+            let mut cmd = crate::hidden_command("gradle");
             cmd.current_dir(out_dir).arg("assembleDebug");
             if let Some(sdk) = &sdk_dir {
                 cmd.env("ANDROID_HOME", sdk);
@@ -238,10 +256,9 @@ pub fn export_android_project(
                     }
                 }
                 Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
                     build_notes.push(format!(
                         "gradle assembleDebug failed: {}",
-                        stderr.lines().last().unwrap_or("unknown error")
+                        summarize_tool_error(&out.stderr, &out.stdout)
                     ));
                 }
                 Err(e) => {
@@ -257,7 +274,7 @@ pub fn export_android_project(
 
     let readme_path = out_dir.join("README_ANDROID.txt");
     let readme = format!(
-        "Flopr Android Export ({game_title})\nPackage ID: {package_id}\nOrientation: {manifest_orientation}\n\n1. Install Android SDK + Android NDK (via Android Studio SDK Manager -> SDK Tools -> NDK).\n2. Add Rust target: rustup target add aarch64-linux-android\n3. Install cargo-ndk: cargo install cargo-ndk\n4. Compile player library from the engine workspace:\n   cargo ndk -t arm64-v8a -o \"{}\" build -p flopr_player --lib --release\n5. Build APK inside this folder:\n   gradle assembleDebug\n6. Install on phone over USB:\n   adb install -r app/build/outputs/apk/debug/app-debug.apk\n",
+        "Flopr Android Export ({game_title})\nPackage ID: {package_id}\nOrientation: {manifest_orientation}\n\n1. Install Android SDK + Android NDK (via Android Studio SDK Manager -> SDK Tools -> NDK).\n2. Add Rust target: rustup target add aarch64-linux-android\n3. Install cargo-ndk: cargo install cargo-ndk\n4. Compile player library from the engine workspace:\n   cargo ndk -t arm64-v8a -P 26 -o \"{}\" build -p flopr_player --lib --release\n5. Build APK inside this folder:\n   gradle assembleDebug\n6. Install on phone over USB:\n   adb install -r app/build/outputs/apk/debug/app-debug.apk\n",
         out_dir.join("app/src/main/jniLibs").display()
     );
     fs::write(&readme_path, readme).map_err(|e| e.to_string())?;
@@ -473,9 +490,11 @@ fn find_prebuilt_android_so(workspace_root: Option<&Path>) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let beside = dir.join("libflopr_player.so");
-        if beside.is_file() {
-            return Some(beside);
+        for rel in ["libflopr_player.so", "android/arm64-v8a/libflopr_player.so"] {
+            let beside = dir.join(rel);
+            if beside.is_file() {
+                return Some(beside);
+            }
         }
     }
     let ws = workspace_root?;
@@ -491,13 +510,64 @@ fn find_prebuilt_android_so(workspace_root: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+fn detect_gradle_major_version(java_home: Option<&Path>) -> Option<u32> {
+    let mut cmd = crate::hidden_command("gradle");
+    cmd.arg("--version");
+    if let Some(jh) = java_home {
+        cmd.env("JAVA_HOME", jh);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Gradle ") {
+            let major = rest.split('.').next()?.trim().parse::<u32>().ok()?;
+            return Some(major);
+        }
+    }
+    None
+}
+
+fn summarize_tool_error(stderr: &[u8], stdout: &[u8]) -> String {
+    let err_txt = String::from_utf8_lossy(stderr);
+    let out_txt = String::from_utf8_lossy(stdout);
+    let combined: Vec<&str> = err_txt
+        .lines()
+        .chain(out_txt.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let highlights: Vec<&str> = combined
+        .iter()
+        .copied()
+        .filter(|l| {
+            l.starts_with('>')
+                || l.starts_with("FAILURE:")
+                || l.contains("error:")
+                || l.contains("ERROR:")
+                || l.contains("Exception")
+        })
+        .take(4)
+        .collect();
+    if !highlights.is_empty() {
+        return highlights.join(" | ");
+    }
+    combined
+        .last()
+        .copied()
+        .unwrap_or("unknown error")
+        .to_string()
+}
+
 fn command_succeeds(
     program: &str,
     args: &[&str],
     java_home: Option<&Path>,
     cwd: Option<&Path>,
 ) -> bool {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::hidden_command(program);
     cmd.args(args);
     if let Some(jh) = java_home {
         cmd.env("JAVA_HOME", jh);

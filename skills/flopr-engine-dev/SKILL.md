@@ -10,8 +10,9 @@ Guide for modifying the Flopr Rust workspace (`edition = "2024"`, `resolver = "2
 ## Workspace Crates
 
 - `crates/flopr_core`: `EngineWorld`, `hecs` components (`components.rs`), serialization (`ProjectConfig`, `SceneData`, `PrefabData`, `EntityData`), 2D physics/UI step/picking (`physics.rs`), UI layout & world helpers (`world.rs`), built-in controllers (`controllers/`), narrative/dialogue/quests (`narrative/`), cinematics (`cinematics.rs`), 3D scene/terrain/bridge (`scene3d/`), tilemap tools, input state, `.fpk` asset pack.
-- `crates/flopr_physics3d`: pure-Rust + `glam` 3D rigidbody & character physics (`Box`/OBB, `Sphere`, `Capsule`, `Cylinder`, `TriMeshBvh`, GJK/EPA, PGS solver, CCD, `CharacterController3D`, raycast/overlap queries).
-- `crates/flopr_render`: `wgpu` 30 renderer (`lib.rs`), `OffscreenTarget` (`types.rs`), 2D batching (`batch2d.rs`), 3D PBR/Toon/Clay/CSM/GTAO/Sky/Terrain/Instancing (`render3d/`), 2D lightmap & post-processing (`postprocess.rs`), bitmap & `ab_glyph` TTF font atlases (`font.rs`), UI pass (`ui_pass.rs`), texture & custom WGSL shader caches (`texture.rs`, `pipeline.rs`), chunked tilemaps (`tilemap_mesh.rs`).
+- `crates/flopr_physics3d`: pure-Rust + `glam` 3D rigidbody & character physics (`Box`/OBB, `Sphere`, `Capsule`, `Cylinder`, `TriMeshBvh`, GJK/EPA, analytical sphere/capsule-cylinder narrowphase, PGS solver, CCD, `CharacterController3D`, raycast/overlap queries).
+- `crates/flopr_render`: `wgpu` 30 renderer (`lib.rs`), `OffscreenTarget` (`types.rs`), 2D batching (`batch2d.rs`), 3D PBR/Toon/Clay/CSM/GTAO/Sky/Terrain/Instancing/LocalShadows/Volumetric/DoF/HDR post (`render3d/`), 2D lightmap & post-processing (`postprocess.rs`), bitmap & `ab_glyph` TTF font atlases (`font.rs`), UI pass (`ui_pass.rs`), texture & custom WGSL shader caches (`texture.rs`, `pipeline.rs`), chunked tilemaps (`tilemap_mesh.rs`).
+- `crates/flopr_timeline`: deterministic keyframe/procedural timeline evaluation (`curve.rs`, `eval.rs`, `tracks.rs`) and Rhai sequence DSL (`rhai_dsl.rs`) for cutscenes and offline video export.
 - `crates/flopr_script`: Rhai host (`lib.rs`), registered script functions & `rhai_api_reference()` (`api.rs`, `api3d.rs`, `api_cinematics.rs`, `api_gameplay.rs`), immutable per-tick `SceneSnapshot` (`snapshot.rs`), `SharedScriptFrame` & deferred mutation queues (`state.rs`), module loader (`module_resolver.rs`), value conversions (`convert.rs`).
 - `crates/flopr_audio`: `rodio` playback, 2D/3D spatial panning, ambient channels, music crossfade, `.sfx.ron` / `.music.ron` resolution.
 - `crates/flopr_sfx`, `crates/flopr_music`, `crates/flopr_pixel`, `crates/flopr_art`, `crates/flopr_mesh`: procedural SFX, tracker music, pixel-art, SDF/vector 2D art, and `.model3d.rhai`/SDF 3D `.glb` generators.
@@ -46,21 +47,15 @@ Guide for modifying the Flopr Rust workspace (`edition = "2024"`, `resolver = "2
 
 6. **3D Architecture & File Size Discipline:**
    - Read `docs/3D_ARCHITECTURE.md` before modifying or extending 3D subsystems.
-   - Keep every new `.rs` and `.wgsl` file strictly `<= 1,500` lines (target 300-900 lines) inside dedicated crates/submodules (`flopr_physics3d`, `flopr_mesh`, `scene3d/`, `render3d/`, `editor3d/`) rather than growing legacy monoliths.
-   - Keep 2D and 3D render spaces strictly isolated (`Mode3D` never renders pixel-space `Sprite2D`/`TileMap2D`/`ParticleEmitter2D`).
+   - Keep every new `.rs` and `.wgsl` file strictly `<= 1,500` lines (target 300-900 lines) inside dedicated crates/submodules (`flopr_physics3d`, `flopr_mesh`, `flopr_timeline`, `scene3d/`, `render3d/`, `editor3d/`) rather than growing legacy monoliths.
+   - Keep pixel-space 2D components (`Sprite2D`/`TileMap2D`/`ParticleEmitter2D`) isolated to `Mode2D`, while world-space 2.5D sprites (`Sprite3D`/`Billboard3D`), decals, and RTT/UI-to-texture live cleanly inside `Mode3D`.
    - Implement all 3D physics in pure Rust + `glam` (`flopr_physics3d`) with zero external physics crates.
-
-## Motion and 3D quality checks
-
-- Read `docs/AI_QUALITY_ROADMAP.ru.md` before changing the quality workflow. Keep `playtest/motion.rs` aligned with actual rendered glTF node evaluation and scene loads. Exercise interrupted crossfades, parented cameras, repeated requests and player skips at 30 and 60 fps. Keep the optional motion contract backward compatible.
-- Keep `model_review.rs`, `character_quality.rs`, `tools3d/schema.rs` and `get_engine_api` consistent. Preserve `flopr_single_primitive` and `flopr_character` in glTF extras. For the silhouette comparison exclude the mesh only in the comparison pass. Preserve the active viewport and scene. Verify behavior with and without a GPU.
-- Run `cargo test --locked -p flopr_mcp --lib playtest_regressions` and `cargo test --locked -p flopr_mcp --lib model_review`. When benchmarking, freeze the previous MCP and instructions before building and keep blind reviewer files separate from the key.
 
 ## Verification & Release Commands
 
-- Run all workspace unit tests: `cargo test --workspace`
-- Build & package release (`target\release\` + `dist\Flopr\`): `.\scripts\build_release.ps1`
-- Sync engine skills after updating `skills\`: copy `skills\flopr-engine` and `skills\flopr-engine-dev` to `%USERPROFILE%\.codex\skills\` and `%USERPROFILE%\.gemini\config\skills\`, then verify SHA-256 parity.
+- Run all workspace unit tests: `cargo test --locked --workspace`
+- Build & package release (`target\release\` + `dist\Flopr\`): `.\scripts\build_release.ps1` (WARNING: overwrites `dist\Flopr\` and bundled demo projects; use a separate portable staging directory when testing locally without touching an existing installation).
+- Sync engine skills after updating `skills\` (only when requested or cutting a release): copy `skills\flopr-engine` and `skills\flopr-engine-dev` to `%USERPROFILE%\.codex\skills\` and `%USERPROFILE%\.gemini\config\skills\`, then verify SHA-256 parity.
 
 ## References
 

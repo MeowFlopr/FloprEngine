@@ -7,9 +7,17 @@ use crate::scene3d::skeleton::{
 };
 use glam::{Mat4, Quat, Vec3};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use thiserror::Error;
+
+mod accessors;
+mod primitive;
+mod sparse;
+
+use accessors::AccessorReader;
+use primitive::RawTexInfo;
 
 pub fn linear_to_srgb(c: f32) -> f32 {
     let x = c.clamp(0.0, 1.0);
@@ -17,6 +25,15 @@ pub fn linear_to_srgb(c: f32) -> f32 {
         x * 12.92
     } else {
         1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+pub fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
     }
 }
 
@@ -55,6 +72,7 @@ pub struct GltfTextureBytes {
 
 #[derive(Debug, Clone)]
 pub struct GltfMaterialEntry {
+    pub name: String,
     pub material: Material3D,
     pub albedo_tex_index: Option<usize>,
     pub mr_tex_index: Option<usize>,
@@ -129,6 +147,7 @@ impl GltfSceneAsset {
 
 #[derive(Deserialize)]
 struct RawGltf {
+    extras: Option<serde_json::Value>,
     #[serde(default)]
     buffers: Vec<RawBuffer>,
     #[serde(default, rename = "bufferViews")]
@@ -161,17 +180,6 @@ struct RawBuffer {
 #[derive(Deserialize)]
 struct RawBufferView {
     buffer: usize,
-    #[serde(default)]
-    byte_offset: usize,
-    #[serde(rename = "byteLength")]
-    byte_length: usize,
-    #[serde(rename = "byteStride")]
-    byte_stride: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct RawBufferViewSerde {
-    buffer: usize,
     #[serde(default, rename = "byteOffset")]
     byte_offset: usize,
     #[serde(rename = "byteLength")]
@@ -193,6 +201,7 @@ struct RawAccessor {
     kind: String,
     #[serde(default)]
     normalized: bool,
+    sparse: Option<sparse::Sparse>,
 }
 
 #[derive(Deserialize)]
@@ -216,25 +225,6 @@ struct RawSampler {
     mag_filter: Option<u32>,
     #[serde(rename = "minFilter")]
     min_filter: Option<u32>,
-}
-
-#[derive(Deserialize)]
-struct RawTexInfo {
-    index: usize,
-}
-
-#[derive(Deserialize)]
-struct RawNormalTexInfo {
-    index: usize,
-    #[serde(default = "default_one")]
-    scale: f32,
-}
-
-#[derive(Deserialize)]
-struct RawOcclusionTexInfo {
-    index: usize,
-    #[serde(default = "default_one")]
-    strength: f32,
 }
 
 fn default_one() -> f32 {
@@ -269,12 +259,14 @@ struct RawPbr {
 
 #[derive(Deserialize)]
 struct RawMaterial {
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default, rename = "pbrMetallicRoughness")]
     pbr_metallic_roughness: RawPbr,
     #[serde(rename = "normalTexture")]
-    normal_texture: Option<RawNormalTexInfo>,
+    normal_texture: Option<RawTexInfo>,
     #[serde(rename = "occlusionTexture")]
-    occlusion_texture: Option<RawOcclusionTexInfo>,
+    occlusion_texture: Option<RawTexInfo>,
     #[serde(rename = "emissiveTexture")]
     emissive_texture: Option<RawTexInfo>,
     #[serde(rename = "emissiveFactor")]
@@ -353,33 +345,6 @@ struct RawAnimSampler {
     output: usize,
 }
 
-#[derive(Deserialize)]
-struct RawGltfDoc {
-    extras: Option<serde_json::Value>,
-    #[serde(default)]
-    buffers: Vec<RawBuffer>,
-    #[serde(default, rename = "bufferViews")]
-    buffer_views: Vec<RawBufferViewSerde>,
-    #[serde(default)]
-    accessors: Vec<RawAccessor>,
-    #[serde(default)]
-    images: Vec<RawImage>,
-    #[serde(default)]
-    textures: Vec<RawTexture>,
-    #[serde(default)]
-    samplers: Vec<RawSampler>,
-    #[serde(default)]
-    materials: Vec<RawMaterial>,
-    #[serde(default)]
-    meshes: Vec<RawMesh>,
-    #[serde(default)]
-    nodes: Vec<RawNode>,
-    #[serde(default)]
-    skins: Vec<RawSkin>,
-    #[serde(default)]
-    animations: Vec<RawAnimation>,
-}
-
 fn decode_base64(input: &str) -> Result<Vec<u8>, GltfError> {
     let clean: Vec<u8> = input
         .bytes()
@@ -454,156 +419,6 @@ fn element_count(kind: &str) -> usize {
     }
 }
 
-struct AccessorReader<'a> {
-    doc: &'a RawGltf,
-    buffers: &'a [Vec<u8>],
-}
-
-impl<'a> AccessorReader<'a> {
-    fn slice_for(&self, acc_idx: usize) -> Option<(&'a [u8], &RawAccessor, usize)> {
-        let acc = self.doc.accessors.get(acc_idx)?;
-        let bv_idx = acc.buffer_view?;
-        let bv = self.doc.buffer_views.get(bv_idx)?;
-        let buf = self.buffers.get(bv.buffer)?;
-        let start = bv.byte_offset + acc.byte_offset;
-        let end = (bv.byte_offset + bv.byte_length).min(buf.len());
-        if start > end {
-            return None;
-        }
-        let comps = element_count(&acc.kind);
-        let csize = component_size(acc.component_type);
-        let stride = bv.byte_stride.unwrap_or(comps * csize);
-        Some((&buf[start..end], acc, stride))
-    }
-
-    fn read_scalar_f32(&self, slice: &[u8], comp_type: u32, normalized: bool) -> f32 {
-        match comp_type {
-            5126 if slice.len() >= 4 => f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
-            5121 if !slice.is_empty() => {
-                let v = slice[0] as f32;
-                if normalized { v / 255.0 } else { v }
-            }
-            5120 if !slice.is_empty() => {
-                let v = slice[0] as i8 as f32;
-                if normalized { (v / 127.0).max(-1.0) } else { v }
-            }
-            5123 if slice.len() >= 2 => {
-                let v = u16::from_le_bytes([slice[0], slice[1]]) as f32;
-                if normalized { v / 65535.0 } else { v }
-            }
-            5122 if slice.len() >= 2 => {
-                let v = i16::from_le_bytes([slice[0], slice[1]]) as f32;
-                if normalized { (v / 32767.0).max(-1.0) } else { v }
-            }
-            5125 if slice.len() >= 4 => u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f32,
-            _ => 0.0,
-        }
-    }
-
-    fn read_f32_vec(&self, acc_idx: usize) -> Vec<f32> {
-        let Some((data, acc, stride)) = self.slice_for(acc_idx) else {
-            return Vec::new();
-        };
-        let comps = element_count(&acc.kind);
-        let csize = component_size(acc.component_type);
-        let mut out = Vec::with_capacity(acc.count * comps);
-        for i in 0..acc.count {
-            let base = i * stride;
-            for c in 0..comps {
-                let off = base + c * csize;
-                if off + csize <= data.len() {
-                    out.push(self.read_scalar_f32(&data[off..], acc.component_type, acc.normalized));
-                } else {
-                    out.push(0.0);
-                }
-            }
-        }
-        out
-    }
-
-    fn read_vec2(&self, acc_idx: usize) -> Vec<[f32; 2]> {
-        self.read_f32_vec(acc_idx)
-            .chunks_exact(2)
-            .map(|c| [c[0], c[1]])
-            .collect()
-    }
-
-    fn read_vec3(&self, acc_idx: usize) -> Vec<[f32; 3]> {
-        self.read_f32_vec(acc_idx)
-            .chunks_exact(3)
-            .map(|c| [c[0], c[1], c[2]])
-            .collect()
-    }
-
-    fn read_vec4(&self, acc_idx: usize) -> Vec<[f32; 4]> {
-        self.read_f32_vec(acc_idx)
-            .chunks_exact(4)
-            .map(|c| [c[0], c[1], c[2], c[3]])
-            .collect()
-    }
-
-    fn read_mat4(&self, acc_idx: usize) -> Vec<[[f32; 4]; 4]> {
-        self.read_f32_vec(acc_idx)
-            .chunks_exact(16)
-            .map(|c| {
-                [
-                    [c[0], c[1], c[2], c[3]],
-                    [c[4], c[5], c[6], c[7]],
-                    [c[8], c[9], c[10], c[11]],
-                    [c[12], c[13], c[14], c[15]],
-                ]
-            })
-            .collect()
-    }
-
-    fn read_joints(&self, acc_idx: usize) -> Vec<[u16; 4]> {
-        let Some((data, acc, stride)) = self.slice_for(acc_idx) else {
-            return Vec::new();
-        };
-        let csize = component_size(acc.component_type);
-        let mut out = Vec::with_capacity(acc.count);
-        for i in 0..acc.count {
-            let base = i * stride;
-            let mut j = [0u16; 4];
-            for c in 0..4 {
-                let off = base + c * csize;
-                if off + csize <= data.len() {
-                    j[c] = match acc.component_type {
-                        5121 => data[off] as u16,
-                        5123 => u16::from_le_bytes([data[off], data[off + 1]]),
-                        5125 => u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as u16,
-                        _ => 0,
-                    };
-                }
-            }
-            out.push(j);
-        }
-        out
-    }
-
-    fn read_indices(&self, acc_idx: usize) -> Vec<u32> {
-        let Some((data, acc, stride)) = self.slice_for(acc_idx) else {
-            return Vec::new();
-        };
-        let csize = component_size(acc.component_type);
-        let mut out = Vec::with_capacity(acc.count);
-        for i in 0..acc.count {
-            let off = i * stride;
-            if off + csize > data.len() {
-                break;
-            }
-            let val = match acc.component_type {
-                5121 => data[off] as u32,
-                5123 => u16::from_le_bytes([data[off], data[off + 1]]) as u32,
-                5125 => u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]),
-                _ => 0,
-            };
-            out.push(val);
-        }
-        out
-    }
-}
-
 pub fn parse_gltf_bytes(
     bytes: &[u8],
     external_resolver: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
@@ -614,11 +429,14 @@ pub fn parse_gltf_bytes(
             return Err(GltfError::Unsupported(format!("GLB version {version}")));
         }
         let total_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let bound = total_len.min(bytes.len());
+        if !(12..=bytes.len()).contains(&total_len) {
+            return Err(GltfError::InvalidFormat(String::from("Bad GLB length")));
+        }
+        let bound = total_len;
         let mut cursor = 12usize;
         let mut json_slice: Option<&[u8]> = None;
         let mut bin_slice: Option<&[u8]> = None;
-        while cursor + 8 <= bound {
+        while bound.saturating_sub(cursor) >= 8 {
             let chunk_len = u32::from_le_bytes([
                 bytes[cursor],
                 bytes[cursor + 1],
@@ -627,7 +445,10 @@ pub fn parse_gltf_bytes(
             ]) as usize;
             let chunk_type = &bytes[cursor + 4..cursor + 8];
             cursor += 8;
-            let end = (cursor + chunk_len).min(bound);
+            let end = cursor
+                .checked_add(chunk_len)
+                .filter(|&n| n <= bound)
+                .ok_or_else(|| GltfError::InvalidFormat(String::from("Truncated GLB chunk")))?;
             if chunk_type == b"JSON" && json_slice.is_none() {
                 json_slice = Some(&bytes[cursor..end]);
             } else if chunk_type == b"BIN\0" && bin_slice.is_none() {
@@ -641,47 +462,18 @@ pub fn parse_gltf_bytes(
         (bytes, None)
     };
 
-    let raw_doc: RawGltfDoc = serde_json::from_slice(json_bytes)?;
-    let doc = RawGltf {
-        buffers: raw_doc.buffers,
-        buffer_views: raw_doc
-            .buffer_views
-            .into_iter()
-            .map(|bv| RawBufferView {
-                buffer: bv.buffer,
-                byte_offset: bv.byte_offset,
-                byte_length: bv.byte_length,
-                byte_stride: bv.byte_stride,
-            })
-            .collect(),
-        accessors: raw_doc.accessors,
-        images: raw_doc.images,
-        textures: raw_doc.textures,
-        samplers: raw_doc.samplers,
-        materials: raw_doc.materials,
-        meshes: raw_doc.meshes,
-        nodes: raw_doc.nodes,
-        skins: raw_doc.skins,
-        animations: raw_doc.animations,
-    };
-
-    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(doc.buffers.len());
+    let doc: RawGltf = serde_json::from_slice(json_bytes)?;
+    let mut buffers: Vec<Cow<'_, [u8]>> = Vec::with_capacity(doc.buffers.len());
     for (idx, buf) in doc.buffers.iter().enumerate() {
-        if idx == 0 && buf.uri.is_none() {
-            buffers.push(bin_chunk.map(|s| s.to_vec()).unwrap_or_default());
-        } else if let Some(uri) = &buf.uri {
-            if let Some((_, decoded)) = parse_data_uri(uri)? {
-                buffers.push(decoded);
-            } else if let Some(resolver) = external_resolver
-                && let Some(ext) = resolver(uri)
-            {
-                buffers.push(ext);
-            } else {
-                buffers.push(Vec::new());
-            }
-        } else {
-            buffers.push(Vec::new());
-        }
+        let data = match buf.uri.as_deref() {
+            None if idx == 0 => Cow::Borrowed(bin_chunk.unwrap_or_default()),
+            Some(uri) => Cow::Owned(match parse_data_uri(uri)? {
+                Some((_, decoded)) => decoded,
+                None => external_resolver.and_then(|get| get(uri)).unwrap_or_default(),
+            }),
+            None => Cow::Borrowed(&[][..]),
+        };
+        buffers.push(data);
     }
 
     let mut image_bytes: Vec<GltfTextureBytes> = Vec::with_capacity(doc.images.len());
@@ -691,9 +483,11 @@ pub fn parse_gltf_bytes(
             && let Some(bv) = doc.buffer_views.get(bv_idx)
             && let Some(buf) = buffers.get(bv.buffer)
         {
-            let start = bv.byte_offset.min(buf.len());
-            let end = (bv.byte_offset + bv.byte_length).min(buf.len());
-            buf[start..end].to_vec()
+            bv.byte_offset
+                .checked_add(bv.byte_length)
+                .and_then(|end| buf.get(bv.byte_offset..end))
+                .unwrap_or_default()
+                .to_vec()
         } else if let Some(uri) = &img.uri {
             if let Some((m, decoded)) = parse_data_uri(uri)? {
                 mime = m;
@@ -857,6 +651,7 @@ pub fn parse_gltf_bytes(
             }
         }
         materials.push(GltfMaterialEntry {
+            name: m.name.clone().unwrap_or_default(),
             material: mat,
             albedo_tex_index: pbr.base_color_texture.as_ref().and_then(|t| resolve_tex_source(t.index)),
             mr_tex_index: pbr
@@ -869,16 +664,14 @@ pub fn parse_gltf_bytes(
         });
     }
 
-    let reader = AccessorReader {
-        doc: &doc,
-        buffers: &buffers,
-    };
+    let reader = AccessorReader::new(&doc, &buffers)?;
 
     let mut meshes = Vec::with_capacity(doc.meshes.len());
     for (m_idx, raw_mesh) in doc.meshes.iter().enumerate() {
         let mut primitives = Vec::new();
         for prim in &raw_mesh.primitives {
-            if prim.mode.unwrap_or(4) != 4 {
+            let mode = prim.mode.unwrap_or(4);
+            if !matches!(mode, 4..=6) {
                 continue;
             }
             let Some(&pos_acc) = prim.attributes.get("POSITION") else {
@@ -899,11 +692,7 @@ pub fn parse_gltf_bytes(
                 .get("TANGENT")
                 .map(|&a| reader.read_vec4(a))
                 .unwrap_or_default();
-            let uvs = prim
-                .attributes
-                .get("TEXCOORD_0")
-                .map(|&a| reader.read_vec2(a))
-                .unwrap_or_default();
+            let uvs = primitive::uvs(&reader, prim, &doc.materials);
             // INVARIANT: Keep `COLOR_0` in linear space (glTF 2.0 spec) so GPU upload avoids double-gamma.
             let colors_v4 = prim
                 .attributes
@@ -921,17 +710,18 @@ pub fn parse_gltf_bytes(
                     }
                 })
                 .unwrap_or_default();
-            let joints = prim
+            let mut joints = prim
                 .attributes
                 .get("JOINTS_0")
                 .map(|&a| reader.read_joints(a))
                 .unwrap_or_default();
-            let weights = prim
+            let mut weights = prim
                 .attributes
                 .get("WEIGHTS_0")
                 .map(|&a| reader.read_vec4(a))
                 .unwrap_or_default();
 
+            primitive::strongest_weights(prim, &reader, &mut joints, &mut weights);
             let mut vertices = Vec::with_capacity(vcount);
             for i in 0..vcount {
                 let w_norm = weights
@@ -958,7 +748,7 @@ pub fn parse_gltf_bytes(
 
             let mut mesh_data = MeshData3D {
                 vertices,
-                indices,
+                indices: primitive::triangles(mode, indices, vcount)?,
                 ..Default::default()
             };
             if normals.is_empty() {
@@ -1118,8 +908,8 @@ pub fn parse_gltf_bytes(
     }
 
     Ok(GltfSceneAsset {
-        single_primitive: raw_doc.extras.as_ref().and_then(|e| e.get("flopr_single_primitive")).and_then(|v| v.as_bool()).unwrap_or(false),
-        character: raw_doc.extras.as_ref().and_then(|e| e.get("flopr_character")).and_then(|v| v.as_bool()).unwrap_or(false),
+        single_primitive: doc.extras.as_ref().and_then(|e| e.get("flopr_single_primitive")).and_then(|v| v.as_bool()).unwrap_or(false),
+        character: doc.extras.as_ref().and_then(|e| e.get("flopr_character")).and_then(|v| v.as_bool()).unwrap_or(false),
         meshes,
         materials,
         textures: image_bytes,
@@ -1168,10 +958,13 @@ pub fn load_gltf_from_file(path: &Path) -> Result<GltfSceneAsset, GltfError> {
 }
 
 #[cfg(test)]
+mod regression;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn pack_glb(json: &str, bin: &[u8]) -> Vec<u8> {
+    pub(super) fn pack_glb(json: &str, bin: &[u8]) -> Vec<u8> {
         let mut json_bytes = json.as_bytes().to_vec();
         while json_bytes.len() % 4 != 0 {
             json_bytes.push(b' ');

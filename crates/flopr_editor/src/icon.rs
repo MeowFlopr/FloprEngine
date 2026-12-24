@@ -456,17 +456,6 @@ pub(crate) fn describe_icon_button(response: Response, label: &str, selected: bo
     response.on_hover_text(label).on_disabled_hover_text(label)
 }
 
-pub fn paint_flopr_logo(painter: &egui::Painter, rect: Rect, progress: f32) {
-    paint_flopr_logo_styled(
-        painter,
-        rect,
-        progress,
-        0.0,
-        1.0,
-        theme::palette().accent,
-    );
-}
-
 pub fn paint_flopr_logo_styled(
     painter: &egui::Painter,
     rect: Rect,

@@ -1,7 +1,7 @@
 use crate::shapes::{ColliderShape3D, Contact3D};
 use glam::{Quat, Vec3};
 
-pub fn support_point(shape: ColliderShape3D, pos: Vec3, rot: Quat, dir: Vec3) -> Vec3 {
+pub fn support_point(shape: &ColliderShape3D, pos: Vec3, rot: Quat, dir: Vec3) -> Vec3 {
     let local_dir = rot.conjugate() * dir;
     let local_pt = match shape {
         ColliderShape3D::Box { half_extents } => Vec3::new(
@@ -21,17 +21,17 @@ pub fn support_point(shape: ColliderShape3D, pos: Vec3, rot: Quat, dir: Vec3) ->
                 -half_extents[2]
             },
         ),
-        ColliderShape3D::Sphere { radius } => local_dir.normalize_or_zero() * radius,
+        ColliderShape3D::Sphere { radius } => local_dir.normalize_or_zero() * *radius,
         ColliderShape3D::Capsule {
             radius,
             half_height,
         } => {
             let y_off = if local_dir.y >= 0.0 {
-                half_height
+                *half_height
             } else {
-                -half_height
+                -*half_height
             };
-            Vec3::new(0.0, y_off, 0.0) + local_dir.normalize_or_zero() * radius
+            Vec3::new(0.0, y_off, 0.0) + local_dir.normalize_or_zero() * *radius
         }
         ColliderShape3D::Cylinder {
             radius,
@@ -40,18 +40,34 @@ pub fn support_point(shape: ColliderShape3D, pos: Vec3, rot: Quat, dir: Vec3) ->
             let xz = Vec3::new(local_dir.x, 0.0, local_dir.z);
             let xz_len = xz.length();
             let rad_pt = if xz_len > 1e-6 {
-                xz * (radius / xz_len)
+                xz * (*radius / xz_len)
             } else {
                 Vec3::ZERO
             };
             let y_off = if local_dir.y >= 0.0 {
-                half_height
+                *half_height
             } else {
-                -half_height
+                -*half_height
             };
             Vec3::new(rad_pt.x, y_off, rad_pt.z)
         }
-        ColliderShape3D::TriMesh => Vec3::ZERO,
+        ColliderShape3D::ConvexHull(pts) => {
+            if pts.is_empty() {
+                Vec3::ZERO
+            } else {
+                let mut best = pts[0];
+                let mut best_d = best.dot(local_dir);
+                for &v in &pts[1..] {
+                    let d = v.dot(local_dir);
+                    if d > best_d {
+                        best_d = d;
+                        best = v;
+                    }
+                }
+                best
+            }
+        }
+        ColliderShape3D::TriMesh | ColliderShape3D::Compound(_) => Vec3::ZERO,
     };
     pos + rot * local_pt
 }
@@ -64,10 +80,10 @@ struct SupPt {
 }
 
 fn minkowski_support(
-    sa: ColliderShape3D,
+    sa: &ColliderShape3D,
     pa: Vec3,
     ra: Quat,
-    sb: ColliderShape3D,
+    sb: &ColliderShape3D,
     pb: Vec3,
     rb: Quat,
     dir: Vec3,
@@ -162,10 +178,10 @@ fn handle_simplex(simplex: &mut Vec<SupPt>, dir: &mut Vec3) -> bool {
 }
 
 pub fn gjk_epa(
-    sa: ColliderShape3D,
+    sa: &ColliderShape3D,
     pa: Vec3,
     ra: Quat,
-    sb: ColliderShape3D,
+    sb: &ColliderShape3D,
     pb: Vec3,
     rb: Quat,
 ) -> Option<Contact3D> {
@@ -250,7 +266,7 @@ pub fn gjk_epa(
             let ca = polytope[f[0]].a * u + polytope[f[1]].a * v + polytope[f[2]].a * w;
             let cb = polytope[f[0]].b * u + polytope[f[1]].b * v + polytope[f[2]].b * w;
             return Some(Contact3D {
-                normal: -best_normal.normalize_or_zero(),
+                normal: best_normal.normalize_or_zero(),
                 depth: min_dist.max(1e-4),
                 point: (ca + cb) * 0.5,
             });
@@ -299,7 +315,7 @@ pub fn gjk_epa(
             d = -d;
         }
         return Some(Contact3D {
-            normal: -n,
+            normal: n,
             depth: d.max(1e-4),
             point: (pa + pb) * 0.5,
         });

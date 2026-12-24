@@ -9,6 +9,26 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> Option<&PathBuf> {
+        self.0.as_ref()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -130,7 +150,7 @@ where
     )?;
 
     let mut report_audio_path: Option<PathBuf> = None;
-    let mut temp_ffmpeg_audio: Option<PathBuf> = None;
+    let mut temp_ffmpeg_audio = TempFileGuard(None);
     if let Some(audio) = &mixed_audio {
         match config.format {
             VideoFormat::PngSequence => {
@@ -157,14 +177,15 @@ where
                 {
                     std::fs::create_dir_all(p)?;
                 }
+                let guard = TempFileGuard::new(wav_path.clone());
                 audio.save_wav(&wav_path).map_err(|e| VideoError::Audio(e.to_string()))?;
-                temp_ffmpeg_audio = Some(wav_path);
+                temp_ffmpeg_audio = guard;
             }
             VideoFormat::Gif => {}
         }
     }
 
-    let mut sink = FrameSink::open(config, temp_ffmpeg_audio)?;
+    let mut sink = FrameSink::open(config, temp_ffmpeg_audio.path().map(|p| p.as_path()))?;
     let capture = renderer.create_video_capture_target(device, config.width, config.height);
     renderer.warmup_world_textures(device, queue, world);
 

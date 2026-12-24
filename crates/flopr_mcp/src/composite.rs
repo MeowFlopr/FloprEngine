@@ -1290,6 +1290,9 @@ fn align_preset_children(node: &mut Value) {
 }
 
 fn build_preset_ui_roots(world: &EngineWorld, preset: &str, args: &Value, theme: &UiTheme) -> Result<Vec<Value>, String> {
+    if let Some(roots) = crate::ui_presets::build_genre_preset_roots(preset, args) {
+        return Ok(roots);
+    }
     match preset.to_ascii_lowercase().as_str() {
         "hud_minimal" => Ok(build_hud_minimal_preset(args, theme)),
         "dialogue_box" => Ok(build_dialogue_box_preset(args, theme)),
@@ -1741,28 +1744,28 @@ pub(crate) fn execute_build_scene_blueprint(
 pub(crate) fn tool_definition_build_ui_screen() -> Value {
     json!({
         "name": "build_ui_screen",
-        "description": "Build a complete UI hierarchy (HUD, dialogue box, quest tracker, title menu, pause modal, or custom nested containers/widgets) in one call, inheriting art_direction.ron theme and optionally running layout checks.",
+        "description": "Build themed UI preset (see get_engine_api 'ui') or tree.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "preset": { "type": "string", "description": "Optional template: 'hud_minimal', 'dialogue_box', 'quest_hud', 'title_menu', or 'pause_modal'" },
-                "transition_ms": {"type":"integer","minimum":0,"maximum":65535,"description":"Fade and button feedback on all nodes. Defaults: title 200 ms, pause 160, dialogue 140, others 0. Override per node. Set 0 for instant."},
-                "replace": { "type": "boolean", "description": "Replace existing UI roots with matching names (default true)" },
+                "preset": { "type": "string" },
+                "transition_ms": { "type": "integer" },
+                "replace": { "type": "boolean" },
                 "clear_existing_ui": { "type": "boolean" },
-                "theme": { "type": "object", "description": "Optional theme overrides (ui_archetype, surface_color, accent_color, secondary_color, text_color, muted_color, border_color, button_color, button_text_color, corner_radius, chamfer, font, heading_font, texture, button_texture, pixel_art, nine_slice, button_nine_slice, shadow_color, gradient_bottom_color)" },
-                "root": { "type": "object", "description": "Root UI node with recursive 'children' array and flat or nested 'ui' properties" },
-                "elements": { "type": "array", "items": { "type": "object" }, "description": "One or more root UI trees" },
+                "theme": {},
+                "root": {},
+                "elements": { "type": "array" },
                 "title": { "type": "string" },
                 "subtitle": { "type": "string" },
-                "counters": { "type": "array", "items": { "type": "object" } },
-                "health_bar": { "type": "object" },
-                "buttons": { "type": "array", "items": { "type": "object" } },
+                "counters": { "type": "array" },
+                "health_bar": {},
+                "buttons": { "type": "array" },
                 "choice_count": { "type": "integer" },
                 "include_prompt": { "type": "boolean" },
-                "bind_dialogue": { "description": "true to auto-bind preset dialogue_box UI, or object { root_ui, speaker_ui, text_ui, choice_uis }" },
+                "bind_dialogue": {},
                 "bind_interact_prompt": { "type": "string" },
-                "run_layout_check": { "type": "boolean", "description": "Run inspect_ui_layout after spawning (default true)" },
-                "save_scene": { "description": "true to save active scene or relative path string" }
+                "run_layout_check": { "type": "boolean" },
+                "save_scene": {}
             }
         }
     })
@@ -1771,23 +1774,23 @@ pub(crate) fn tool_definition_build_ui_screen() -> Value {
 pub(crate) fn tool_definition_build_scene_blueprint() -> Value {
     json!({
         "name": "build_scene_blueprint",
-        "description": "Build an entire 2D or 3D scene/level in one composite call: view mode, scene settings/env3d, Terrain3D, autotiled TileMap2D, grouped entity trees with children/snap_to_surface/auto_collider3d/controllers/narrative, scatter_groups, UI, layout audit, and optional save_scene.",
+        "description": "Build a 2D/3D scene (settings, terrain3d, tilemaps, groups, entities, scatter, ui, save).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "clear_scene": { "type": "boolean" },
                 "replace": { "type": "boolean" },
                 "scene_name": { "type": "string" },
-                "view_mode": { "type": "string", "enum": ["2d", "3d"] },
-                "scene_settings": { "type": "object" },
-                "terrain3d": { "type": "object" },
-                "tilemaps": { "type": "array", "items": { "type": "object" } },
-                "groups": { "type": "array", "items": { "type": "object" } },
-                "entities": { "type": "array", "items": { "type": "object" } },
-                "scatter_groups": { "type": "array", "items": { "type": "object" } },
-                "ui": { "type": "object", "description": "Arguments passed to build_ui_screen" },
-                "inspect_layout": { "type": "boolean", "description": "Run inspect_scene_layout summary (default true)" },
-                "save_scene": { "description": "true to save active scene or relative path string" }
+                "view_mode": { "type": "string" },
+                "scene_settings": {},
+                "terrain3d": {},
+                "tilemaps": { "type": "array" },
+                "groups": { "type": "array" },
+                "entities": { "type": "array" },
+                "scatter_groups": { "type": "array" },
+                "ui": {},
+                "inspect_layout": { "type": "boolean" },
+                "save_scene": {}
             }
         }
     })
@@ -1796,7 +1799,7 @@ pub(crate) fn tool_definition_build_scene_blueprint() -> Value {
 pub(crate) fn engine_api_composite_section() -> Value {
     json!({
         "composite_builders": {
-            "build_ui_screen": "Assemble themed HUD/dialogue/quest/menu hierarchies in 1 call from presets or nested 'root'/'elements' with 'children', reading art_direction.ron defaults and checking layout.",
+            "build_ui_screen": "Assemble themed HUD/dialogue/quest/menu hierarchies from classic presets (hud_minimal, dialogue_box, quest_hud, title_menu, pause_modal), genre presets (diegetic_prompt, tactical_visor, analog_terminal, editorial_dialogue, minimal_action_hud, cozy_parchment_menu, roguelike_card_bar), or nested 'root'/'elements' with 'children'.",
             "build_scene_blueprint": "Assemble a complete 2D or 3D level in 1 call (view_mode, scene_settings, terrain3d, autotiled tilemaps, grouped entity trees with children, scatter_groups, ui, layout check, save_scene)."
         }
     })

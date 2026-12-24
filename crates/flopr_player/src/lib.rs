@@ -1,17 +1,150 @@
 //! Standalone desktop/Android game runner driving the `EngineWorld`, `ScriptHost`, `AudioEngine`, and `SceneRenderer` loop.
 
 use flopr_audio::AudioEngine;
-use flopr_core::{AssetPack, EngineWorld, LogLevel, StartupConfig, WindowCommand};
+use flopr_core::{AssetPack, EngineWorld, InputState, LogLevel, StartupConfig, WindowCommand};
 use flopr_render::{LoadingOverlayState, RenderOptions, SceneRenderer};
 use flopr_script::ScriptHost;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use std::{cell::RefCell, rc::Rc};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase,
+    WindowEvent,
+};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+pub mod headless_smoke;
+
+#[derive(Clone, Copy)]
+struct PlayerClock {
+    #[cfg(not(target_arch = "wasm32"))]
+    instant: std::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    ms: f64,
+}
+
+impl PlayerClock {
+    fn now() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                instant: std::time::Instant::now(),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ms = web_sys::window()
+                .and_then(|w| w.performance())
+                .map(|p| p.now())
+                .unwrap_or_else(js_sys::Date::now);
+            Self { ms }
+        }
+    }
+
+    fn elapsed_secs_since(self, earlier: Self) -> f32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.instant.duration_since(earlier.instant).as_secs_f32()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            ((self.ms - earlier.ms) / 1000.0) as f32
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawMouseState {
+    pub focused: bool,
+    pub captured: bool,
+    pub device_motion: bool,
+    pub absolute_raw: Option<(f64, f64)>,
+    pub saved_cursor_pos: [f32; 2],
+    pub has_cursor_pos: bool,
+}
+
+impl Default for RawMouseState {
+    fn default() -> Self {
+        Self {
+            focused: true,
+            captured: false,
+            device_motion: false,
+            absolute_raw: None,
+            saved_cursor_pos: [0.0, 0.0],
+            has_cursor_pos: false,
+        }
+    }
+}
+
+impl RawMouseState {
+    pub fn on_device_motion(&mut self, input: &mut InputState, (dx, dy): (f64, f64)) {
+        if !self.focused {
+            return;
+        }
+        let (x, y) = if dx >= 0.0 && dy >= 0.0 && dx.max(dy) >= 4096.0 {
+            // Windows can report absolute device positions in 0..65535 when raw deltas spike.
+            let Some((px, py)) = self.absolute_raw.replace((dx, dy)) else {
+                return;
+            };
+            ((dx - px) / 32.0, (dy - py) / 32.0)
+        } else {
+            self.absolute_raw = None;
+            (dx, dy)
+        };
+        if self.captured && (x != 0.0 || y != 0.0) {
+            self.device_motion = true;
+            input.add_mouse_delta(x as f32, y as f32);
+            input.mouse_pos[0] += x as f32;
+            input.mouse_pos[1] += y as f32;
+        }
+    }
+
+    pub fn on_cursor_moved(&mut self, input: &mut InputState, pos: [f32; 2]) -> bool {
+        self.saved_cursor_pos = pos;
+        if self.captured && self.device_motion {
+            return false;
+        }
+        if self.has_cursor_pos {
+            input.add_mouse_delta(pos[0] - input.mouse_pos[0], pos[1] - input.mouse_pos[1]);
+        }
+        self.has_cursor_pos = true;
+        input.mouse_pos = pos;
+        true
+    }
+
+    pub fn set_captured(&mut self, input: &mut InputState, active: bool) {
+        if active == self.captured {
+            return;
+        }
+        self.captured = active;
+        self.device_motion = false;
+        self.absolute_raw = None;
+        if active {
+            self.saved_cursor_pos = input.mouse_pos;
+        } else {
+            input.mouse_pos = self.saved_cursor_pos;
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn apply_os_cursor_grab(window: &Window, locked: bool) {
+    if locked {
+        if window
+            .set_cursor_grab(winit::window::CursorGrabMode::Locked)
+            .is_err()
+        {
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::Confined);
+        }
+    } else {
+        let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+    }
+}
 
 struct PlayerGpu {
     window: Arc<Window>,
@@ -22,7 +155,7 @@ struct PlayerGpu {
     renderer: SceneRenderer,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum PlayerSource {
     ProjectDir(PathBuf),
     PackFile(PathBuf),
@@ -50,8 +183,13 @@ pub struct PlayerApp {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     gamepad_ids: Vec<gilrs::GamepadId>,
     primary_touch_id: Option<u64>,
+    raw_mouse: RawMouseState,
     gpu: Option<PlayerGpu>,
-    last_frame: Instant,
+    #[cfg(target_arch = "wasm32")]
+    pending_gpu: Rc<RefCell<Option<PlayerGpu>>>,
+    #[cfg(target_arch = "wasm32")]
+    proxy: Option<winit::event_loop::EventLoopProxy<()>>,
+    last_frame: PlayerClock,
     accum_dt: f32,
     boot_phase: BootPhase,
     boot_elapsed: f32,
@@ -87,8 +225,13 @@ impl PlayerApp {
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
             gamepad_ids: Vec::new(),
             primary_touch_id: None,
+            raw_mouse: RawMouseState::default(),
             gpu: None,
-            last_frame: Instant::now(),
+            #[cfg(target_arch = "wasm32")]
+            pending_gpu: Rc::new(RefCell::new(None)),
+            #[cfg(target_arch = "wasm32")]
+            proxy: None,
+            last_frame: PlayerClock::now(),
             accum_dt: 0.0,
             boot_phase: BootPhase::OpenSource(source),
             boot_elapsed: 0.0,
@@ -116,42 +259,51 @@ impl PlayerApp {
             .unwrap_or("Flopr")
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn build_window_icon(&self) -> Option<winit::window::Icon> {
+        let custom_bytes = self
+            .world
+            .project_config
+            .as_ref()
+            .and_then(|c| c.icon_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|rel| self.world.read_project_bytes(rel).ok());
+        let img = custom_bytes
+            .as_deref()
+            .and_then(|bytes| image::load_from_memory(bytes).ok())
+            .or_else(|| image::load_from_memory(flopr_core::FLOPR_LOGO_256_PNG).ok())?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+    }
+
     fn run_one_boot_stage(&mut self, gpu: &mut PlayerGpu) -> bool {
         let phase = std::mem::replace(&mut self.boot_phase, BootPhase::HoldOrFade);
         match phase {
             BootPhase::OpenSource(source) => {
-                let res = match &source {
-                    PlayerSource::ProjectDir(p) => {
-                        self.world.open_project_manifest_only(p).map(|s| (s, true))
-                    }
-                    PlayerSource::PackFile(p) => AssetPack::from_file(p).and_then(|pack| {
-                        self.world
-                            .open_pack_manifest_only(Arc::new(pack), p.parent().map(PathBuf::from))
-                            .map(|s| (s, false))
-                    }),
-                    PlayerSource::PackBytes(bytes) => AssetPack::from_bytes(bytes).and_then(|pack| {
-                        self.world
-                            .open_pack_manifest_only(Arc::new(pack), None)
-                            .map(|s| (s, false))
-                    }),
-                };
+                let res = open_source_into_world(&mut self.world, &source)
+                    .map(|s| (s, matches!(source, PlayerSource::ProjectDir(_))));
                 match res {
                     Ok((scene_rel, is_project_dir)) => {
                         gpu.window.set_title(self.game_title());
                         #[cfg(not(target_os = "android"))]
-                        if let Some(cfg) = &self.world.project_config {
-                            let mode = if cfg.fullscreen {
-                                Some(winit::window::Fullscreen::Borderless(None))
-                            } else {
-                                None
-                            };
-                            gpu.window.set_fullscreen(mode);
-                            gpu.surface_config.present_mode = if cfg.vsync {
-                                wgpu::PresentMode::AutoVsync
-                            } else {
-                                wgpu::PresentMode::AutoNoVsync
-                            };
-                            gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                        {
+                            gpu.window.set_window_icon(self.build_window_icon());
+                            if let Some(cfg) = &self.world.project_config {
+                                let mode = if cfg.fullscreen {
+                                    Some(winit::window::Fullscreen::Borderless(None))
+                                } else {
+                                    None
+                                };
+                                gpu.window.set_fullscreen(mode);
+                                gpu.surface_config.present_mode = if cfg.vsync {
+                                    wgpu::PresentMode::AutoVsync
+                                } else {
+                                    wgpu::PresentMode::AutoNoVsync
+                                };
+                                gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                            }
                         }
                         self.boot_phase = BootPhase::LoadScene {
                             scene_rel,
@@ -219,70 +371,22 @@ impl PlayerApp {
         }
     }
 
-    fn init_gpu(&mut self, event_loop: &ActiveEventLoop) {
-        let title = self.game_title();
-        #[allow(unused_mut)]
-        let mut attrs = Window::default_attributes().with_title(title);
-        #[cfg(not(target_os = "android"))]
-        {
-            let (win_w, win_h, fullscreen) = self
-                .world
-                .project_config
-                .as_ref()
-                .map(|c| (c.window_size[0].max(320), c.window_size[1].max(240), c.fullscreen))
-                .unwrap_or((1280, 720, false));
-            attrs = attrs
-                .with_inner_size(winit::dpi::LogicalSize::new(win_w as f64, win_h as f64))
-                .with_window_icon(build_window_icon());
-            if fullscreen {
-                attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
-            }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_gpu_init(
+        &mut self,
+        window: Arc<Window>,
+        surface: wgpu::Surface<'static>,
+        adapter: &wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) {
+        let mut size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            size.width = size.width.max(1280);
+            size.height = size.height.max(720);
         }
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(err) => {
-                self.world
-                    .log(LogLevel::Error, "player", format!("create_window failed: {err}"));
-                return;
-            }
-        };
-
-        let instance = wgpu::Instance::default();
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(s) => s,
-            Err(err) => {
-                self.world
-                    .log(LogLevel::Error, "player", format!("create_surface failed: {err}"));
-                return;
-            }
-        };
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .ok() else {
-            self.world
-                .log(LogLevel::Error, "player", "No compatible GPU adapter found");
-            return;
-        };
-
-        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("flopr_player_device"),
-            ..Default::default()
-        })) {
-            Ok(dq) => dq,
-            Err(err) => {
-                self.world
-                    .log(LogLevel::Error, "player", format!("request_device failed: {err}"));
-                return;
-            }
-        };
-
-        let size = window.inner_size();
         self.world.viewport_size = [size.width.max(1), size.height.max(1)];
-        let caps = surface.get_capabilities(&adapter);
+        let caps = surface.get_capabilities(adapter);
         let surface_format = caps
             .formats
             .iter()
@@ -324,6 +428,165 @@ impl PlayerApp {
         });
     }
 
+    fn init_gpu(&mut self, event_loop: &ActiveEventLoop) {
+        let title = self.game_title();
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes().with_title(title);
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        {
+            let (win_w, win_h, fullscreen) = self
+                .world
+                .project_config
+                .as_ref()
+                .map(|c| (c.window_size[0].max(320), c.window_size[1].max(240), c.fullscreen))
+                .unwrap_or((1280, 720, false));
+            attrs = attrs
+                .with_inner_size(winit::dpi::LogicalSize::new(win_w as f64, win_h as f64))
+                .with_window_icon(self.build_window_icon());
+            if fullscreen {
+                attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast;
+            use winit::platform::web::WindowAttributesExtWebSys;
+            if let Some(canvas) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id("flopr-canvas"))
+                .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+            {
+                attrs = attrs.with_canvas(Some(canvas));
+            }
+        }
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                self.world
+                    .log(LogLevel::Error, "player", format!("create_window failed: {err}"));
+                return;
+            }
+        };
+
+        let instance = wgpu::Instance::default();
+        let surface = match instance.create_surface(Arc::clone(&window)) {
+            Ok(s) => s,
+            Err(err) => {
+                self.world
+                    .log(LogLevel::Error, "player", format!("create_surface failed: {err}"));
+                return;
+            }
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+            .ok() else {
+                self.world
+                    .log(LogLevel::Error, "player", "No compatible GPU adapter found");
+                return;
+            };
+
+            let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("flopr_player_device"),
+                ..Default::default()
+            })) {
+                Ok(dq) => dq,
+                Err(err) => {
+                    self.world
+                        .log(LogLevel::Error, "player", format!("request_device failed: {err}"));
+                    return;
+                }
+            };
+            self.finish_gpu_init(window, surface, &adapter, device, queue);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let pending_slot = Rc::clone(&self.pending_gpu);
+            let proxy = self.proxy.clone();
+            let vsync = self.world.vsync;
+            wasm_bindgen_futures::spawn_local(async move {
+                let Ok(adapter) = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: Some(&surface),
+                        force_fallback_adapter: false,
+                        ..Default::default()
+                    })
+                    .await
+                else {
+                    return;
+                };
+                let required_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+                } else {
+                    adapter.limits()
+                };
+                let Ok((device, queue)) = adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("flopr_player_wasm_device"),
+                        required_limits,
+                        ..Default::default()
+                    })
+                    .await
+                else {
+                    return;
+                };
+                let size = window.inner_size();
+                let w = size.width.max(1280);
+                let h = size.height.max(720);
+                let caps = surface.get_capabilities(&adapter);
+                let surface_format = caps
+                    .formats
+                    .iter()
+                    .copied()
+                    .find(|f| f.is_srgb())
+                    .or_else(|| caps.formats.first().copied())
+                    .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
+                let alpha_mode = caps
+                    .alpha_modes
+                    .first()
+                    .copied()
+                    .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+                let surface_config = wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format: surface_format,
+                    width: w,
+                    height: h,
+                    present_mode: if vsync {
+                        wgpu::PresentMode::AutoVsync
+                    } else {
+                        wgpu::PresentMode::AutoNoVsync
+                    },
+                    alpha_mode,
+                    view_formats: vec![],
+                    desired_maximum_frame_latency: 2,
+                    color_space: wgpu::SurfaceColorSpace::Auto,
+                };
+                surface.configure(&device, &surface_config);
+                let renderer = SceneRenderer::new(&device, &queue, surface_format);
+                *pending_slot.borrow_mut() = Some(PlayerGpu {
+                    window: Arc::clone(&window),
+                    surface,
+                    device,
+                    queue,
+                    surface_config,
+                    renderer,
+                });
+                if let Some(p) = proxy {
+                    let _ = p.send_event(());
+                }
+                window.request_redraw();
+            });
+        }
+    }
+
     fn step_simulation(&mut self, fixed_dt: f32) {
         self.scripts.step_world(&mut self.world, fixed_dt);
 
@@ -339,8 +602,8 @@ impl PlayerApp {
     }
 
     fn render_frame(&mut self) {
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().clamp(0.0001, 0.1);
+        let now = PlayerClock::now();
+        let dt = now.elapsed_secs_since(self.last_frame).clamp(0.0001, 0.1);
         self.last_frame = now;
 
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -371,6 +634,7 @@ impl PlayerApp {
                     format!("Failed to load scene '{next_scene}': {err}"),
                 );
             } else {
+                self.world.queue_audio(flopr_core::AudioCommand::ResetSpatial3D);
                 self.scripts.retain_preserved_entities(&self.world);
                 self.scripts.reload_if_changed(&mut self.world);
                 gpu.renderer
@@ -411,19 +675,20 @@ impl PlayerApp {
                 .project_config
                 .as_ref()
                 .map(|c| c.fixed_dt)
+                .filter(|dt| dt.is_finite() && *dt > 0.0)
                 .unwrap_or(1.0 / 60.0);
             self.accum_dt += dt;
             let mut steps = 0;
             while self.accum_dt >= fixed_dt && steps < 4 {
                 self.step_simulation(fixed_dt);
+                self.accum_dt -= fixed_dt;
+                steps += 1;
                 if startup.scene_transition_overlay
                     && self.world.pending_scene_load.is_some()
                 {
                     self.pending_scene_transition = self.world.pending_scene_load.take();
                     break;
                 }
-                self.accum_dt -= fixed_dt;
-                steps += 1;
             }
         }
 
@@ -460,27 +725,14 @@ impl PlayerApp {
                     };
                     gpu.surface.configure(&gpu.device, &gpu.surface_config);
                 }
-                WindowCommand::SetCursorVisible(_vis) => {
+                WindowCommand::SetCursorVisible(vis) => {
                     #[cfg(not(target_os = "android"))]
-                    gpu.window.set_cursor_visible(_vis);
+                    gpu.window.set_cursor_visible(vis || !self.raw_mouse.focused);
                 }
-                WindowCommand::SetCursorLocked(_locked) => {
+                WindowCommand::SetCursorLocked(locked) => {
+                    self.raw_mouse.set_captured(&mut self.world.input, locked);
                     #[cfg(not(target_os = "android"))]
-                    {
-                        if _locked {
-                            if gpu
-                                .window
-                                .set_cursor_grab(winit::window::CursorGrabMode::Locked)
-                                .is_err()
-                            {
-                                let _ = gpu
-                                    .window
-                                    .set_cursor_grab(winit::window::CursorGrabMode::Confined);
-                            }
-                        } else {
-                            let _ = gpu.window.set_cursor_grab(winit::window::CursorGrabMode::None);
-                        }
-                    }
+                    apply_os_cursor_grab(&gpu.window, locked && self.raw_mouse.focused);
                 }
             }
         }
@@ -647,13 +899,35 @@ impl PlayerApp {
 
 impl ApplicationHandler for PlayerApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.last_frame = Instant::now();
+        #[cfg(target_os = "android")]
+        self.audio.set_output_suspended(false);
+        event_loop.listen_device_events(DeviceEvents::WhenFocused);
+        self.last_frame = PlayerClock::now();
         if self.gpu.is_none() {
             self.init_gpu(event_loop);
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        if self.gpu.is_none()
+            && let Some(gpu) = self.pending_gpu.borrow_mut().take()
+        {
+            self.world.viewport_size = [
+                gpu.surface_config.width.max(1),
+                gpu.surface_config.height.max(1),
+            ];
+            gpu.window.request_redraw();
+            self.gpu = Some(gpu);
+        }
+    }
+
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        self.audio.set_output_suspended(true);
+        self.raw_mouse.focused = false;
+        self.raw_mouse.absolute_raw = None;
+        self.world.input.set_window_focused(false);
         self.world.input.pressed_keys.clear();
         self.world.input.mouse_buttons.clear();
         self.world.input.clear_touches();
@@ -661,6 +935,18 @@ impl ApplicationHandler for PlayerApp {
         #[cfg(target_os = "android")]
         {
             self.gpu = None;
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            self.raw_mouse
+                .on_device_motion(&mut self.world.input, delta);
         }
     }
 
@@ -672,11 +958,27 @@ impl ApplicationHandler for PlayerApp {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Focused(false) => {
-                self.world.input.pressed_keys.clear();
-                self.world.input.mouse_buttons.clear();
-                self.world.input.clear_touches();
-                self.primary_touch_id = None;
+            WindowEvent::Focused(focused) => {
+                self.world.input.set_window_focused(focused);
+                self.raw_mouse.focused = focused;
+                self.raw_mouse.absolute_raw = None;
+                if !focused {
+                    self.world.input.pressed_keys.clear();
+                    self.world.input.mouse_buttons.clear();
+                    self.world.input.clear_touches();
+                    self.primary_touch_id = None;
+                    #[cfg(not(target_os = "android"))]
+                    if let Some(gpu) = &self.gpu {
+                        apply_os_cursor_grab(&gpu.window, false);
+                        gpu.window.set_cursor_visible(true);
+                    }
+                } else {
+                    #[cfg(not(target_os = "android"))]
+                    if let Some(gpu) = &self.gpu {
+                        apply_os_cursor_grab(&gpu.window, self.world.cursor_locked);
+                        gpu.window.set_cursor_visible(self.world.cursor_visible);
+                    }
+                }
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
@@ -731,10 +1033,11 @@ impl ApplicationHandler for PlayerApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let mp = [position.x as f32, position.y as f32];
-                self.world.input.mouse_pos = mp;
-                self.world.input.mouse_world =
-                    self.world
-                        .screen_to_world_2d(mp, self.world.viewport_size, None);
+                if self.raw_mouse.on_cursor_moved(&mut self.world.input, mp) {
+                    self.world.input.mouse_world =
+                        self.world
+                            .screen_to_world_2d(mp, self.world.viewport_size, None);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed && self.startup_config().skippable {
@@ -997,16 +1300,24 @@ fn gilrs_axis_name(axis: gilrs::Axis) -> Option<&'static str> {
     }
 }
 
-#[cfg(not(target_os = "android"))]
-fn build_window_icon() -> Option<winit::window::Icon> {
-    let img = image::load_from_memory(flopr_core::FLOPR_LOGO_256_PNG).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+pub(crate) fn open_source_into_world(
+    world: &mut EngineWorld,
+    source: &PlayerSource,
+) -> Result<String, String> {
+    match source {
+        PlayerSource::ProjectDir(p) => world.open_project_manifest_only(p),
+        PlayerSource::PackFile(p) => AssetPack::from_file(p).and_then(|pack| {
+            world.open_pack_manifest_only(Arc::new(pack), p.parent().map(PathBuf::from))
+        }),
+        PlayerSource::PackBytes(bytes) => {
+            AssetPack::from_bytes(bytes).and_then(|pack| world.open_pack_manifest_only(Arc::new(pack), None))
+        }
+    }
+    .map_err(|e| e.to_string())
 }
 
-#[cfg(not(target_os = "android"))]
-fn resolve_default_source() -> PlayerSource {
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+pub(crate) fn resolve_default_source() -> PlayerSource {
     if let Ok(cwd) = std::env::current_dir() {
         let fpk = cwd.join("game.fpk");
         if fpk.is_file() {
@@ -1030,9 +1341,9 @@ fn resolve_default_source() -> PlayerSource {
     PlayerSource::ProjectDir(PathBuf::from("projects/demo_2d_lantern"))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub fn run_desktop() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<_> = std::env::args_os().collect();
     let mut source: Option<PlayerSource> = None;
     let mut i = 1;
     while i < args.len() {
@@ -1069,5 +1380,65 @@ pub fn android_main(app: android_activity::AndroidApp) {
     if let Ok(event_loop) = EventLoop::builder().with_android_app(app).build() {
         event_loop.set_control_flow(ControlFlow::Poll);
         let _ = event_loop.run_app(&mut player);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn wasm_main() {
+    use winit::platform::web::EventLoopExtWebSys;
+
+    let pack_bytes = web_sys::window()
+        .and_then(|win| js_sys::Reflect::get(&win, &"FLOPR_PACK_BYTES".into()).ok())
+        .filter(|val| !val.is_undefined() && !val.is_null())
+        .map(|val| js_sys::Uint8Array::new(&val).to_vec())
+        .unwrap_or_default();
+
+    let mut player = PlayerApp::new(PlayerSource::PackBytes(pack_bytes));
+    if let Ok(event_loop) = EventLoop::new() {
+        event_loop.set_control_flow(ControlFlow::Poll);
+        player.proxy = Some(event_loop.create_proxy());
+        event_loop.spawn_app(player);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_mouse_unbounded_locked_delta_and_restore_work() {
+        let mut raw = RawMouseState::default();
+        let mut input = InputState::default();
+        assert!(raw.on_cursor_moved(&mut input, [300.0, 220.0]));
+        assert_eq!(input.mouse_pos, [300.0, 220.0]);
+
+        raw.on_device_motion(&mut input, (10.0, -5.0));
+        assert_eq!(input.mouse_delta, [0.0, 0.0]);
+
+        raw.set_captured(&mut input, true);
+        raw.on_device_motion(&mut input, (12943.0, 25934.0));
+        assert!(!raw.device_motion);
+        raw.on_device_motion(&mut input, (16143.0, 24334.0));
+        assert!(raw.device_motion);
+        assert_eq!(input.mouse_delta, [100.0, -50.0]);
+        assert_eq!(input.mouse_pos, [400.0, 170.0]);
+
+        // CursorMoved while device_motion is active does not overwrite or double-count.
+        assert!(!raw.on_cursor_moved(&mut input, [120.0, 90.0]));
+        assert_eq!(input.mouse_pos, [400.0, 170.0]);
+        assert_eq!(input.mouse_delta, [100.0, -50.0]);
+
+        input.begin_frame();
+        raw.on_device_motion(&mut input, (24.0, -12.0));
+        assert_eq!(input.mouse_delta, [24.0, -12.0]);
+        assert_eq!(input.mouse_pos, [424.0, 158.0]);
+
+        raw.focused = false;
+        raw.on_device_motion(&mut input, (50.0, 50.0));
+        assert_eq!(input.mouse_delta, [24.0, -12.0]);
+
+        raw.set_captured(&mut input, false);
+        assert_eq!(input.mouse_pos, [120.0, 90.0]);
     }
 }

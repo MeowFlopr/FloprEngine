@@ -3,9 +3,10 @@ use crate::icon::{Icon, describe_icon_button};
 use crate::{ACCENT, EditorApp, MUTED, TEXT, ViewportTab, editor_panel, heading};
 use egui::{Color32, RichText};
 use flopr_core::{
-    Camera, EntityData, Mesh3D, MeshKind, ParticleEmitter2D, Sprite2D, TileMap2D, UiAnchor,
-    UiElement, UiKind, UiTextAlign, ViewMode,
+    Camera, EngineWorld, EntityData, EntityMeta, Mesh3D, MeshKind, ParticleEmitter2D, Sprite2D,
+    TileMap2D, Transform, UiAnchor, UiElement, UiKind, UiTextAlign, ViewMode,
 };
+use std::collections::{HashMap, HashSet};
 
 enum DropAction {
     Reparent(Option<u64>),
@@ -20,8 +21,250 @@ pub(crate) enum HierarchySortMode {
     TypeGroup,
 }
 
+struct HierarchyRow {
+    id: u64,
+    parent: Option<u64>,
+    name: String,
+    name_key: String,
+    active: bool,
+    kind: HierarchyKind,
+    rank: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HierarchyKind {
+    Ui,
+    Tilemap,
+    Particles,
+    Camera,
+    Mesh,
+    Sprite,
+    Folder,
+    Entity,
+}
+
+impl HierarchyKind {
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Ui => "ui",
+            Self::Tilemap => "tilemap",
+            Self::Particles => "particles",
+            Self::Camera => "camera",
+            Self::Mesh => "mesh",
+            Self::Sprite => "sprite",
+            Self::Folder => "folder",
+            Self::Entity => "entity",
+        }
+    }
+}
+
+enum SearchTerm<'a> {
+    Id(u64),
+    Type(&'a str),
+    Tag(&'a str),
+    Active(bool),
+    Name(&'a str),
+}
+
+impl<'a> SearchTerm<'a> {
+    fn parse(filter: &'a str) -> Vec<Self> {
+        let terms: Vec<_> = filter
+            .split_whitespace()
+            .map(|word| {
+                if let Some(id) = word.strip_prefix('#').and_then(|v| v.parse::<u64>().ok()) {
+                    return Self::Id(id);
+                }
+                match word.split_once(':') {
+                    Some(("type", kind)) if !kind.is_empty() => Self::Type(kind),
+                    Some(("tag", tag)) if !tag.is_empty() => Self::Tag(tag),
+                    Some(("active", "true")) => Self::Active(true),
+                    Some(("active", "false")) => Self::Active(false),
+                    _ => Self::Name(word),
+                }
+            })
+            .collect();
+        if terms.len() > 1 && terms.iter().all(|term| matches!(term, Self::Name(_))) {
+            return vec![Self::Name(filter)];
+        }
+        terms
+    }
+
+    fn matches(&self, row: &HierarchyRow, world: &EngineWorld) -> bool {
+        match self {
+            Self::Id(id) => row.id == *id,
+            Self::Type(kind) => row.kind.keyword() == *kind,
+            Self::Active(active) => row.active == *active,
+            Self::Tag(tag) => world
+                .id_to_entity
+                .get(&row.id)
+                .and_then(|entity| world.ecs.get::<&EntityMeta>(*entity).ok())
+                .is_some_and(|meta| meta.tag.to_lowercase() == *tag),
+            Self::Name(name) => row.name_key.contains(*name),
+        }
+    }
+}
+
+struct HierarchySnapshot {
+    rows: HashMap<u64, HierarchyRow>,
+    children: HashMap<Option<u64>, Vec<u64>>,
+}
+
+impl HierarchySnapshot {
+    fn new(world: &EngineWorld) -> Self {
+        let mut snapshot = Self {
+            rows: HashMap::with_capacity(world.id_to_entity.len()),
+            children: HashMap::new(),
+        };
+        for (meta, _, camera, tilemap, sprite, particles, mesh, ui) in world
+            .ecs
+            .query::<(
+                &EntityMeta,
+                &Transform,
+                Option<&Camera>,
+                Option<&TileMap2D>,
+                Option<&Sprite2D>,
+                Option<&ParticleEmitter2D>,
+                Option<&Mesh3D>,
+                Option<&UiElement>,
+            )>()
+            .iter()
+        {
+            let parent = meta.parent.filter(|id| world.id_to_entity.contains_key(id));
+            snapshot.children.entry(parent).or_default().push(meta.id);
+            let tagged_group =
+                meta.tag.eq_ignore_ascii_case("group") || meta.tag.eq_ignore_ascii_case("folder");
+            let kind = if ui.is_some() {
+                HierarchyKind::Ui
+            } else if tilemap.is_some() {
+                HierarchyKind::Tilemap
+            } else if particles.is_some() {
+                HierarchyKind::Particles
+            } else if camera.is_some() {
+                HierarchyKind::Camera
+            } else if mesh.is_some() {
+                HierarchyKind::Mesh
+            } else if sprite.is_some() {
+                HierarchyKind::Sprite
+            } else if tagged_group {
+                HierarchyKind::Folder
+            } else {
+                HierarchyKind::Entity
+            };
+            let rank = if camera.is_some() {
+                1
+            } else if tilemap.is_some() {
+                2
+            } else if sprite.is_some() {
+                3
+            } else if particles.is_some() {
+                4
+            } else if mesh.is_some() {
+                5
+            } else if ui.is_some() {
+                6
+            } else if tagged_group {
+                0
+            } else {
+                7
+            };
+            snapshot.rows.insert(
+                meta.id,
+                HierarchyRow {
+                    id: meta.id,
+                    parent: meta.parent,
+                    name: meta.name.clone(),
+                    name_key: String::new(),
+                    active: meta.active,
+                    kind,
+                    rank,
+                },
+            );
+        }
+        for id in snapshot.children.keys().flatten() {
+            if let Some(row) = snapshot.rows.get_mut(id)
+                && row.kind == HierarchyKind::Entity
+            {
+                row.kind = HierarchyKind::Folder;
+                row.rank = 0;
+            }
+        }
+        snapshot
+    }
+
+    fn visible_order(
+        &mut self,
+        world: &EngineWorld,
+        filter: &str,
+        collapsed: &HashSet<u64>,
+        sort: HierarchySortMode,
+        folders_first: bool,
+    ) -> Vec<(u64, usize)> {
+        let terms = SearchTerm::parse(filter);
+        if sort != HierarchySortMode::CreationOrder
+            || terms.iter().any(|term| matches!(term, SearchTerm::Name(_)))
+        {
+            for row in self.rows.values_mut() {
+                if row.name_key.is_empty() && !row.name.is_empty() {
+                    row.name_key = row.name.to_lowercase();
+                }
+            }
+        }
+        let rows = &self.rows;
+        let sort_ids = |ids: &mut [u64]| {
+            ids.sort_unstable_by(|a, b| {
+                let a = &rows[a];
+                let b = &rows[b];
+                let folder_order = if folders_first {
+                    (b.kind == HierarchyKind::Folder).cmp(&(a.kind == HierarchyKind::Folder))
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                folder_order
+                    .then_with(|| match sort {
+                        HierarchySortMode::CreationOrder => std::cmp::Ordering::Equal,
+                        HierarchySortMode::NameAsc => a.name_key.cmp(&b.name_key),
+                        HierarchySortMode::NameDesc => b.name_key.cmp(&a.name_key),
+                        HierarchySortMode::TypeGroup => a
+                            .rank
+                            .cmp(&b.rank)
+                            .then_with(|| a.name_key.cmp(&b.name_key)),
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        };
+        if !filter.is_empty() {
+            let mut ids: Vec<_> = rows
+                .values()
+                .filter(|row| terms.iter().all(|term| term.matches(row, world)))
+                .map(|row| row.id)
+                .collect();
+            sort_ids(&mut ids);
+            return ids.into_iter().map(|id| (id, 0)).collect();
+        }
+
+        for siblings in self.children.values_mut() {
+            sort_ids(siblings);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        let mut pending = Vec::new();
+        if let Some(roots) = self.children.get(&None) {
+            pending.extend(roots.iter().rev().map(|&id| (id, 0)));
+        }
+        while let Some((id, depth)) = pending.pop() {
+            out.push((id, depth));
+            if !collapsed.contains(&id)
+                && let Some(children) = self.children.get(&Some(id))
+            {
+                pending.extend(children.iter().rev().map(|&child| (child, depth + 1)));
+            }
+        }
+        out
+    }
+}
+
 impl EditorApp {
     pub(crate) fn draw_hierarchy(&mut self, ui: &mut egui::Ui) {
+        let mut hierarchy = HierarchySnapshot::new(&self.runtime.world);
         let max_width = (ui.available_width() * 0.26).max(152.0);
         let panel = egui::Panel::left("hierarchy")
             .show_separator_line(false)
@@ -39,31 +282,18 @@ impl EditorApp {
                             |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
-                                    let parent_ids: Vec<u64> = self
-                                        .runtime
-                                        .world
-                                        .list_entities()
-                                        .into_iter()
-                                        .filter(|e| {
-                                            !self
-                                                .runtime
-                                                .world
-                                                .children_of(Some(e.id))
-                                                .is_empty()
-                                        })
-                                        .map(|e| e.id)
-                                        .collect();
-                                    let all_collapsed = !parent_ids.is_empty()
-                                        && parent_ids
-                                            .iter()
-                                            .all(|id| self.hierarchy_collapsed.contains(id));
+                                    let parent_ids = || hierarchy.children.keys().flatten().copied();
+                                    let has_groups = parent_ids().next().is_some();
+                                    let all_collapsed = has_groups
+                                        && parent_ids()
+                                            .all(|id| self.hierarchy_collapsed.contains(&id));
                                     let (collapse_icon, collapse_tip) = if all_collapsed {
                                         (Icon::ChevronDown, "Expand all groups")
                                     } else {
                                         (Icon::ChevronRight, "Collapse all groups")
                                     };
                                     let collapse_btn = ui.add_enabled(
-                                        !parent_ids.is_empty(),
+                                        has_groups,
                                         egui::Button::new(collapse_icon.tinted(MUTED))
                                             .min_size(egui::vec2(22.0, 22.0)),
                                     );
@@ -74,7 +304,7 @@ impl EditorApp {
                                             self.hierarchy_collapsed.clear();
                                         } else {
                                             self.hierarchy_collapsed
-                                                .extend(parent_ids.iter().copied());
+                                                .extend(parent_ids());
                                         }
                                     }
 
@@ -149,56 +379,80 @@ impl EditorApp {
                 }
 
                 ui.separator();
+                let mut submit_search = false;
                 ui.horizontal(|ui| {
                     Icon::Search.show(ui, MUTED);
-                    ui.add(
+                    let can_focus = !self.runtime.world.playing
+                        && self.viewport_tab != ViewportTab::Script
+                        && !self.has_modal_open()
+                        && !ui.ctx().text_edit_focused();
+                    let focus = can_focus
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                        });
+                    let has_query = !self.hierarchy_filter.is_empty();
+                    let width = (ui.available_width() - if has_query { 36.0 } else { 0.0 }).max(24.0);
+                    let response = ui.add(
                         egui::TextEdit::singleline(&mut self.hierarchy_filter)
+                            .id(egui::Id::unique("flopr_entity_search"))
                             .hint_text(tr("Filter entities…"))
-                            .desired_width(ui.available_width()),
-                    );
+                            .desired_width(width),
+                    ).on_hover_text(tr("Ctrl+F to search, Enter to select the first result, Esc to clear.\nCombine #42, tag:player, active:false, type:camera.\nTypes: camera, mesh, sprite, folder, ui, tilemap, particles, entity."));
+                    if focus {
+                        response.request_focus();
+                    }
+                    submit_search = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)))
+                        || (has_query
+                            && crate::icon::icon_button(ui, Icon::Close, "Clear search", true, false)
+                                .clicked())
+                    {
+                        self.hierarchy_filter.clear();
+                    }
                 });
                 ui.add_space(3.0);
 
-                let filter = self.hierarchy_filter.to_lowercase();
+                let filter = self.hierarchy_filter.trim().to_lowercase();
                 let playing = self.runtime.world.playing;
-                let mut visible_order = Vec::new();
+                let visible_order = hierarchy.visible_order(
+                    &self.runtime.world,
+                    &filter,
+                    &self.hierarchy_collapsed,
+                    self.hierarchy_sort,
+                    self.hierarchy_folders_first,
+                );
+                if !filter.is_empty() {
+                    ui.weak(format!("{} / {}", visible_order.len(), hierarchy.rows.len()));
+                    if submit_search && !playing && let Some(&(id, _)) = visible_order.first() {
+                        self.select_single(Some(id));
+                        self.select_viewport(ViewportTab::Scene);
+                    }
+                }
                 let scroll_resp = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        if filter.is_empty() {
-                            let mut roots = self.runtime.world.children_of(None);
-                            self.sort_hierarchy_ids(&mut roots);
-                            for root_id in roots {
-                                self.collect_visible_tree(root_id, 0, &mut visible_order);
-                            }
-                        } else {
-                            let mut matches: Vec<u64> = self
-                                .runtime
-                                .world
-                                .list_entities()
-                                .into_iter()
-                                .filter(|ent| ent.name.to_lowercase().contains(&filter))
-                                .map(|ent| ent.id)
-                                .collect();
-                            self.sort_hierarchy_ids(&mut matches);
-                            for id in matches {
-                                visible_order.push((id, 0));
-                            }
-                        }
                         if visible_order.is_empty() {
                             ui.weak(if filter.is_empty() {
-                                "No entities"
+                                tr("No entities")
                             } else {
-                                "No matching entities"
+                                tr("No matching entities")
                             });
                         } else {
                             let mut range_select: Option<(u64, u64)> = None;
                             let mut row_hit_hovered = false;
                             for &(id, depth) in &visible_order {
-                                if let Some(ent) = self.runtime.world.get_entity_data(id) {
-                                    let (anchor, row_drop, hovered_row) =
-                                        self.draw_hierarchy_row(ui, &ent, depth, playing);
+                                if self.runtime.world.id_to_entity.contains_key(&id)
+                                    && let Some(ent) = hierarchy.rows.get(&id)
+                                {
+                                    let (anchor, row_drop, hovered_row) = self.draw_hierarchy_row(
+                                        ui,
+                                        ent,
+                                        filter.is_empty() && hierarchy.children.contains_key(&Some(id)),
+                                        depth,
+                                        playing,
+                                    );
                                     if let Some(a) = anchor {
                                         range_select = Some((a, id));
                                     }
@@ -218,6 +472,8 @@ impl EditorApp {
                                         self.selected_ids.insert(eid);
                                     }
                                     self.selected_id = Some(target);
+                                } else {
+                                    self.select_single(Some(target));
                                 }
                             }
                             if self.hierarchy_drag_id.is_some() && !row_hit_hovered {
@@ -252,7 +508,7 @@ impl EditorApp {
 
                 if let Some(drag_id) = self.hierarchy_drag_id {
                     if let Some(pos) = pointer_pos
-                        && let Some(ent) = self.runtime.world.get_entity_data(drag_id)
+                        && let Some(ent) = hierarchy.rows.get(&drag_id)
                     {
                         egui::Area::new(ui.make_persistent_id("hierarchy_drag_tooltip"))
                             .order(egui::Order::Tooltip)
@@ -288,132 +544,32 @@ impl EditorApp {
             });
     }
 
-    fn is_hierarchy_folder(&self, ent: &EntityData) -> bool {
-        ent.ui.is_none()
-            && ent.tilemap.is_none()
-            && ent.particles.is_none()
-            && ent.camera.is_none()
-            && ent.mesh.is_none()
-            && ent.sprite.is_none()
-            && (!self.runtime.world.children_of(Some(ent.id)).is_empty()
-                || ent.tag.eq_ignore_ascii_case("group")
-                || ent.tag.eq_ignore_ascii_case("folder"))
-    }
-
-    fn hierarchy_kind_rank(&self, ent: &EntityData) -> u8 {
-        if self.is_hierarchy_folder(ent) {
-            0
-        } else if ent.camera.is_some() {
-            1
-        } else if ent.tilemap.is_some() {
-            2
-        } else if ent.sprite.is_some() {
-            3
-        } else if ent.particles.is_some() {
-            4
-        } else if ent.mesh.is_some() {
-            5
-        } else if ent.ui.is_some() {
-            6
-        } else {
-            7
-        }
-    }
-
-    fn sort_hierarchy_ids(&self, ids: &mut [u64]) {
-        if ids.len() <= 1 {
-            return;
-        }
-        let sort_mode = self.hierarchy_sort;
-        let folders_first = self.hierarchy_folders_first;
-        ids.sort_by(|a_id, b_id| {
-            let a = self.runtime.world.get_entity_data(*a_id);
-            let b = self.runtime.world.get_entity_data(*b_id);
-            match (a, b) {
-                (Some(a), Some(b)) => {
-                    if folders_first {
-                        let fa = self.is_hierarchy_folder(&a);
-                        let fb = self.is_hierarchy_folder(&b);
-                        if fa != fb {
-                            return fb.cmp(&fa);
-                        }
-                    }
-                    match sort_mode {
-                        HierarchySortMode::CreationOrder => a.id.cmp(&b.id),
-                        HierarchySortMode::NameAsc => a
-                            .name
-                            .to_lowercase()
-                            .cmp(&b.name.to_lowercase())
-                            .then_with(|| a.id.cmp(&b.id)),
-                        HierarchySortMode::NameDesc => b
-                            .name
-                            .to_lowercase()
-                            .cmp(&a.name.to_lowercase())
-                            .then_with(|| a.id.cmp(&b.id)),
-                        HierarchySortMode::TypeGroup => self
-                            .hierarchy_kind_rank(&a)
-                            .cmp(&self.hierarchy_kind_rank(&b))
-                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                            .then_with(|| a.id.cmp(&b.id)),
-                    }
-                }
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a_id.cmp(b_id),
-            }
-        });
-    }
-
-    fn collect_visible_tree(&self, id: u64, depth: usize, out: &mut Vec<(u64, usize)>) {
-        if self.runtime.world.get_entity_data(id).is_none() {
-            return;
-        }
-        out.push((id, depth));
-        if depth < 16 && !self.hierarchy_collapsed.contains(&id) {
-            let mut children = self.runtime.world.children_of(Some(id));
-            self.sort_hierarchy_ids(&mut children);
-            for child_id in children {
-                self.collect_visible_tree(child_id, depth + 1, out);
-            }
-        }
-    }
-
     fn draw_hierarchy_row(
         &mut self,
         ui: &mut egui::Ui,
-        ent: &EntityData,
+        ent: &HierarchyRow,
+        has_children: bool,
         depth: usize,
         playing: bool,
     ) -> (Option<u64>, Option<Option<u64>>, bool) {
         let mut range_anchor = None;
         let mut drop_target: Option<Option<u64>> = None;
-        let has_children = !self.runtime.world.children_of(Some(ent.id)).is_empty();
-        let (icon, kind, color) = if ent.ui.is_some() {
-            (Icon::Screen, "UI element", Color32::from_rgb(191, 171, 232))
-        } else if ent.tilemap.is_some() {
-            (Icon::Tile, "Tilemap", Color32::from_rgb(133, 175, 219))
-        } else if ent.particles.is_some() {
-            (
+        let (icon, kind, color) = match ent.kind {
+            HierarchyKind::Ui => (Icon::Screen, "UI element", Color32::from_rgb(191, 171, 232)),
+            HierarchyKind::Tilemap => (Icon::Tile, "Tilemap", Color32::from_rgb(133, 175, 219)),
+            HierarchyKind::Particles => (
                 Icon::Particles,
                 "Particle emitter",
                 Color32::from_rgb(209, 178, 130),
-            )
-        } else if ent.camera.is_some() {
-            (Icon::Camera, "Camera", Color32::from_rgb(153, 185, 227))
-        } else if ent.mesh.is_some() {
-            (Icon::Cube, "Mesh", Color32::from_rgb(140, 198, 170))
-        } else if ent.sprite.is_some() {
-            (Icon::Sprite, "Sprite", Color32::from_rgb(146, 196, 183))
-        } else if has_children
-            || ent.tag.eq_ignore_ascii_case("group")
-            || ent.tag.eq_ignore_ascii_case("folder")
-        {
-            (Icon::Folder, "Group", Color32::from_rgb(208, 180, 140))
-        } else {
-            (Icon::Entity, "Entity", MUTED)
+            ),
+            HierarchyKind::Camera => (Icon::Camera, "Camera", Color32::from_rgb(153, 185, 227)),
+            HierarchyKind::Mesh => (Icon::Cube, "Mesh", Color32::from_rgb(140, 198, 170)),
+            HierarchyKind::Sprite => (Icon::Sprite, "Sprite", Color32::from_rgb(146, 196, 183)),
+            HierarchyKind::Folder => (Icon::Folder, "Group", Color32::from_rgb(208, 180, 140)),
+            HierarchyKind::Entity => (Icon::Entity, "Entity", MUTED),
         };
         let selected = self.is_selected(ent.id);
-        let indent = (depth as f32) * 14.0;
+        let indent = (depth as f32 * 14.0).min((ui.available_width() - 112.0).max(0.0));
         let collapsed = self.hierarchy_collapsed.contains(&ent.id);
         let response = ui
             .horizontal(|ui| {
@@ -471,19 +627,18 @@ impl EditorApp {
 
         if let Some(drag_id) = self.hierarchy_drag_id
             && drag_id != ent.id
+            && ui.input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| response.rect.contains(p))
             && !self.runtime.world.would_create_cycle(drag_id, ent.id)
         {
-            let ptr = ui.input(|i| i.pointer.interact_pos());
-            if ptr.is_some_and(|p| response.rect.contains(p)) {
-                ui.painter().rect_stroke(
-                    response.rect,
-                    4.0,
-                    egui::Stroke::new(1.5, ACCENT),
-                    egui::StrokeKind::Inside,
-                );
-                if ui.input(|i| i.pointer.any_released()) {
-                    drop_target = Some(Some(ent.id));
-                }
+            ui.painter().rect_stroke(
+                response.rect,
+                4.0,
+                egui::Stroke::new(1.5, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            if ui.input(|i| i.pointer.any_released()) {
+                drop_target = Some(Some(ent.id));
             }
         }
 
@@ -607,8 +762,30 @@ impl EditorApp {
                         max: 100.0,
                         fill_color: [0.30, 0.85, 0.45, 1.0],
                         bg_color: [0.14, 0.16, 0.22, 0.90],
+                        trail_value: None,
+                        trail_color: [1.0, 0.90, 0.35, 0.85],
+                        segments: 0,
+                        slant_deg: 0.0,
                     },
                     layer: 1,
+                    visible: true,
+                    ..Default::default()
+                });
+            }
+            "UI Keycap" => {
+                ent.ui = Some(UiElement {
+                    anchor: UiAnchor::BottomCenter,
+                    offset: [0.0, -24.0],
+                    size: [44.0, 40.0],
+                    kind: UiKind::Keycap {
+                        key: String::from("E"),
+                        label: Some(String::from("Interact")),
+                        bg_color: [0.14, 0.16, 0.22, 0.92],
+                        border_color: [0.55, 0.62, 0.78, 0.95],
+                        text_color: [1.0, 1.0, 1.0, 1.0],
+                        font_size: 16.0,
+                    },
+                    layer: 2,
                     visible: true,
                     ..Default::default()
                 });
@@ -791,7 +968,27 @@ impl EditorApp {
                 });
             }
             other => {
-                if let Some(p3d) = crate::editor3d::templates3d::build_3d_entity_preset(other) {
+                if let Some(piece_id) = other.strip_prefix("Kit: ")
+                    && let Some(meta) = flopr_mesh::env_kit::find_env_kit_spec(piece_id)
+                {
+                    if let Some(root) = &self.runtime.world.project_root {
+                        let abs = root.join(meta.default_asset_rel);
+                        if !abs.is_file()
+                            && let Ok((bytes, _)) = flopr_mesh::env_kit::build_env_kit_glb(meta.id)
+                        {
+                            if let Some(parent) = abs.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(&abs, bytes);
+                        }
+                    }
+                    ent.name = meta.id.to_string();
+                    ent.mesh = Some(Mesh3D {
+                        kind: MeshKind::Asset,
+                        asset_path: Some(meta.default_asset_rel.to_string()),
+                        ..Default::default()
+                    });
+                } else if let Some(p3d) = crate::editor3d::templates3d::build_3d_entity_preset(other) {
                     ent = p3d;
                 }
             }
@@ -812,5 +1009,106 @@ impl EditorApp {
         self.select_single(Some(spawned_id));
         self.select_viewport(ViewportTab::Scene);
         self.hierarchy_filter.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hierarchy_snapshot_preserves_tree_order_and_filtering() {
+        let mut world = EngineWorld::new();
+        world.spawn_from_data(EntityData::new_empty(10, "alpha"));
+        world.spawn_from_data(EntityData::new_empty(20, "ALPHA"));
+        world.spawn_from_data(EntityData::new_empty(30, "z group"));
+        let mut child = EntityData::new_empty(40, "Alpha child");
+        child.parent = Some(30);
+        world.spawn_from_data(child);
+        let mut orphan = EntityData::new_empty(50, "orphan");
+        orphan.parent = Some(100);
+        world.spawn_from_data(orphan);
+
+        let mut hierarchy = HierarchySnapshot::new(&world);
+        let mut collapsed = HashSet::new();
+        assert_eq!(
+            hierarchy.visible_order(&world, "", &collapsed, HierarchySortMode::CreationOrder, true),
+            vec![(30, 0), (40, 1), (10, 0), (20, 0), (50, 0)]
+        );
+        collapsed.insert(30);
+        assert_eq!(
+            hierarchy.visible_order(&world, "", &collapsed, HierarchySortMode::NameDesc, false),
+            vec![(30, 0), (50, 0), (10, 0), (20, 0)]
+        );
+        assert_eq!(
+            hierarchy.visible_order(&world, "alpha", &collapsed, HierarchySortMode::NameAsc, true),
+            vec![(10, 0), (20, 0), (40, 0)]
+        );
+    }
+
+    #[test]
+    fn search_combines_kind_tag_state_and_id_without_affecting_plain_names() {
+        let mut world = EngineWorld::new();
+        let mut item = EntityData::new_empty(12, "Lamp Front");
+        item.tag = "Свет".to_owned();
+        item.active = false;
+        item.sprite = Some(Sprite2D::default());
+        world.spawn_from_data(item);
+        world.spawn_from_data(EntityData::new_empty(13, "Lamp Rear Front"));
+        let mut hierarchy = HierarchySnapshot::new(&world);
+        let mut search = |filter: &str| {
+            hierarchy.visible_order(
+                &world,
+                filter,
+                &HashSet::new(),
+                HierarchySortMode::CreationOrder,
+                false,
+            )
+        };
+        assert_eq!(search("lamp front"), vec![(12, 0)]);
+        assert_eq!(search("tag:свет type:sprite active:false lamp"), vec![(12, 0)]);
+        assert_eq!(search("#13"), vec![(13, 0)]);
+        assert_eq!(search("active:true lamp"), vec![(13, 0)]);
+        assert!(search("type:camera lamp").is_empty());
+        assert!(search("#1").is_empty());
+    }
+
+    #[test]
+    fn nested_hierarchy_keeps_rows_beyond_sixteen_levels() {
+        let mut world = EngineWorld::new();
+        for id in 1..=28 {
+            let mut item = EntityData::new_empty(id, "Node");
+            item.parent = (id > 1).then_some(id - 1);
+            world.spawn_from_data(item);
+        }
+        let mut hierarchy = HierarchySnapshot::new(&world);
+        let order = |collapsed: &HashSet<u64>, hierarchy: &mut HierarchySnapshot| {
+            hierarchy.visible_order(&world, "", collapsed, HierarchySortMode::CreationOrder, true)
+        };
+        let all = order(&HashSet::new(), &mut hierarchy);
+        assert_eq!(all.last(), Some(&(28, 27)));
+        assert_eq!(order(&HashSet::from([19]), &mut hierarchy).len(), 19);
+    }
+
+    #[test]
+    fn hierarchy_type_sort_keeps_icon_priority_separate_from_sort_priority() {
+        let mut world = EngineWorld::new();
+        let mut mesh = EntityData::new_empty(10, "alpha");
+        mesh.mesh = Some(Mesh3D::default());
+        world.spawn_from_data(mesh);
+        let mut camera_with_ui = EntityData::new_empty(20, "camera with overlay");
+        camera_with_ui.camera = Some(Camera::default());
+        camera_with_ui.ui = Some(UiElement::default());
+        world.spawn_from_data(camera_with_ui);
+        let mut folder = EntityData::new_empty(30, "empty folder");
+        folder.tag = "FOLDER".to_owned();
+        world.spawn_from_data(folder);
+
+        let mut hierarchy = HierarchySnapshot::new(&world);
+        assert!(hierarchy.rows[&20].kind == HierarchyKind::Ui);
+        assert_eq!(
+            hierarchy.visible_order(&world, "", &HashSet::new(), HierarchySortMode::TypeGroup, false),
+            vec![(30, 0), (20, 0), (10, 0)]
+        );
     }
 }

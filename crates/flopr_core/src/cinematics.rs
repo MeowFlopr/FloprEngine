@@ -240,7 +240,7 @@ fn active_cam_id(world: &EngineWorld) -> Option<u64> {
         .query::<(&crate::components::EntityMeta, &Camera)>()
         .iter()
     {
-        if !world.is_entity_active_in_hierarchy(meta.id) {
+        if cam.normalized_render_target().is_some() || !world.is_entity_active_in_hierarchy(meta.id) {
             continue;
         }
         if cam.active {
@@ -270,15 +270,25 @@ fn apply_cam3d_pose(world: &mut EngineWorld, pos: [f32; 3], target: [f32; 3], fo
     };
     world.set_camera_world_position(id, pos);
     if let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent) {
-        let cur_fov = match cam.mode {
-            CameraMode::Perspective3D { fov_deg: f, .. } => f,
-            _ => 55.0,
-        };
         cam.use_transform_rotation = false;
-        cam.mode = CameraMode::Perspective3D {
-            fov_deg: fov_deg.unwrap_or(cur_fov),
-            target,
-        };
+        match cam.mode {
+            CameraMode::Ortho3D { ortho_height, .. } => {
+                cam.mode = CameraMode::Ortho3D {
+                    ortho_height,
+                    target,
+                };
+            }
+            _ => {
+                let cur_fov = match cam.mode {
+                    CameraMode::Perspective3D { fov_deg: f, .. } => f,
+                    _ => 55.0,
+                };
+                cam.mode = CameraMode::Perspective3D {
+                    fov_deg: fov_deg.unwrap_or(cur_fov),
+                    target,
+                };
+            }
+        }
     }
 }
 
@@ -359,6 +369,18 @@ pub fn step_cutscene(world: &mut EngineWorld, dt: f32) {
                 match cam.mode {
                     CameraMode::Perspective3D { fov_deg, target } => {
                         world.cutscene.start_cam_fov = fov_deg;
+                        world.cutscene.start_cam_target = if cam.use_transform_rotation {
+                            let forward = crate::scene3d::transform_forward(&tr);
+                            std::array::from_fn(|i| tr.position[i] + forward[i])
+                        } else {
+                            target
+                        };
+                    }
+                    CameraMode::Ortho3D {
+                        ortho_height,
+                        target,
+                    } => {
+                        world.cutscene.start_cam_fov = ortho_height;
                         world.cutscene.start_cam_target = if cam.use_transform_rotation {
                             let forward = crate::scene3d::transform_forward(&tr);
                             std::array::from_fn(|i| tr.position[i] + forward[i])
@@ -530,6 +552,11 @@ mod tests {
             active: true,
             ..Default::default()
         });
+        let mut remote = EntityData::new_empty(0, "Remote");
+        remote.camera = cam.camera.clone();
+        remote.camera.as_mut().unwrap().render_target = Some("rt:remote".into());
+        remote.transform.position = [9.0, 0.0, 4.0];
+        let remote_id = world.spawn_from_data(remote);
         let cam_id = world.spawn_from_data(cam);
 
         world.cutscene.push(CutsceneAction::Letterbox {
@@ -554,6 +581,7 @@ mod tests {
         world.step_physics(0.8);
         assert!(world.pending_events.iter().any(|(n, _)| n == "cutscene_mid"));
 
+        assert_eq!(world.world_transform(remote_id).position, [9.0, 0.0, 4.0]);
         let ent = world.get_entity_data(cam_id).unwrap();
         assert!((ent.transform.position[0] - 4.0).abs() < 0.05);
         if let CameraMode::Perspective3D { fov_deg, target } = ent.camera.unwrap().mode {

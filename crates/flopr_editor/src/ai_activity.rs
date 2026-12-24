@@ -61,11 +61,33 @@ pub enum AiOfferAction {
         path: PathBuf,
         source: AiOfferSource,
     },
+    OpenInNewWindow {
+        path: PathBuf,
+    },
     AddToRecentOnly {
         path: PathBuf,
         name: String,
     },
     Dismiss,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiSessionSummary {
+    pub session_id: String,
+    pub project_root: PathBuf,
+    pub project_key: String,
+    pub project_name: String,
+    pub active_tool: Option<String>,
+    pub is_busy: bool,
+    pub total_actions: u64,
+    pub updated_at_ms: u64,
+    pub source: AiOfferSource,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiPanelOutcome {
+    pub reload_requested: bool,
+    pub open_in_new_window: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,6 +407,64 @@ impl AiActivityState {
             .into_iter()
             .filter(|s| s.pid != own_pid)
             .collect();
+    }
+
+    pub fn active_sessions(&self) -> Vec<AiSessionSummary> {
+        let now = now_epoch_ms();
+        let mut sessions = Vec::new();
+        for session in &self.external_sessions {
+            let recent =
+                session.active || now.saturating_sub(session.updated_at_ms) <= OFFER_RECENT_WINDOW_MS;
+            if !recent {
+                continue;
+            }
+            let Some(root_str) = session.project_root.as_deref() else {
+                continue;
+            };
+            let root = PathBuf::from(root_str);
+            let key = path_dedup_key(&root);
+            let project_name = resolve_project_name(&root, session.project_name.as_deref());
+            let active_tool = session
+                .busy_tool
+                .clone()
+                .or_else(|| session.recent_actions.last().map(|e| e.tool.clone()));
+            sessions.push(AiSessionSummary {
+                session_id: session.session_id.clone(),
+                project_root: root,
+                project_key: key,
+                project_name,
+                active_tool,
+                is_busy: session.busy_tool.is_some(),
+                total_actions: session.total_actions,
+                updated_at_ms: session.updated_at_ms,
+                source: AiOfferSource::ExternalSession,
+            });
+        }
+        if self.live.total_actions > 0
+            && now.saturating_sub(self.live.updated_at_ms) <= OFFER_RECENT_WINDOW_MS
+            && let Some(root) = self.live.project_root.as_ref()
+        {
+            let key = path_dedup_key(root);
+            let project_name = resolve_project_name(root, self.live.project_name.as_deref());
+            let active_tool = self.live.entries.last().map(|e| e.tool.clone());
+            sessions.push(AiSessionSummary {
+                session_id: self.live.session_id.clone(),
+                project_root: root.clone(),
+                project_key: key,
+                project_name,
+                active_tool,
+                is_busy: false,
+                total_actions: self.live.total_actions,
+                updated_at_ms: self.live.updated_at_ms,
+                source: AiOfferSource::LiveIpc,
+            });
+        }
+        sessions.sort_by(|a, b| {
+            b.is_busy
+                .cmp(&a.is_busy)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+        });
+        sessions
     }
 
     pub fn current_offer(
@@ -896,6 +976,23 @@ impl AiActivityState {
                                     source: offer.source,
                                 };
                             }
+                            let differs_from_open = open_project
+                                .is_some_and(|p| path_dedup_key(p) != offer.project_key);
+                            if editor_open && differs_from_open {
+                                if draw_tonal_button(
+                                    ui,
+                                    None,
+                                    "New Window",
+                                    Vec2::new(112.0, 34.0),
+                                )
+                                .on_hover_text("Open this project in a separate Flopr window")
+                                .clicked()
+                                {
+                                    action = AiOfferAction::OpenInNewWindow {
+                                        path: offer.project_root.clone(),
+                                    };
+                                }
+                            }
                             if draw_tonal_button(ui, None, "Dismiss", Vec2::new(96.0, 34.0))
                                 .clicked()
                             {
@@ -980,14 +1077,15 @@ impl AiActivityState {
         ui: &mut egui::Ui,
         open_project: Option<&Path>,
         ipc_addr: &str,
-    ) -> bool {
-        let mut reload_requested = false;
+    ) -> AiPanelOutcome {
+        let mut outcome = AiPanelOutcome::default();
         let now = now_epoch_ms();
-        let active_external_count = self
-            .external_sessions
+        let sessions = self.active_sessions();
+        let active_external_count = sessions
             .iter()
-            .filter(|s| s.active && now.saturating_sub(s.updated_at_ms) <= OFFER_RECENT_WINDOW_MS)
+            .filter(|s| s.source == AiOfferSource::ExternalSession)
             .count();
+        let open_key = open_project.map(path_dedup_key);
 
         let busy_info = self
             .active_busy_tool(open_project)
@@ -1033,7 +1131,7 @@ impl AiActivityState {
                         )
                         .clicked()
                     {
-                        reload_requested = true;
+                        outcome.reload_requested = true;
                     }
                 }
             },
@@ -1057,6 +1155,52 @@ impl AiActivityState {
                     .on_hover_text(format!("Editor MCP IPC: {ipc_addr}"));
             },
         );
+
+        if !sessions.is_empty() {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Sessions:").small().color(MUTED));
+                for sess in &sessions {
+                    let is_current = open_key.as_deref() == Some(sess.project_key.as_str());
+                    let age = format_relative_ms(now.saturating_sub(sess.updated_at_ms));
+                    let tool_part = sess
+                        .active_tool
+                        .as_deref()
+                        .map(|t| if sess.is_busy { format!(" {t}...") } else { format!(" {t}") })
+                        .unwrap_or_default();
+                    let label = format!("{}{tool_part} ({age})", sess.project_name);
+                    egui::Frame::new()
+                        .fill(if is_current { SELECTED } else { Color32::from_rgba_unmultiplied(40, 44, 52, 180) })
+                        .stroke(egui::Stroke::new(1.0, if sess.is_busy { ACCENT } else { Color32::from_gray(70) }))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).small().color(if sess.is_busy {
+                                    Color32::from_rgb(113, 214, 164)
+                                } else {
+                                    TEXT
+                                }))
+                                .on_hover_text(format!(
+                                    "{}\n{} · {} actions",
+                                    sess.project_root.to_string_lossy(),
+                                    sess.session_id,
+                                    sess.total_actions
+                                ));
+                                if !is_current
+                                    && sess.project_root.join("project.ron").is_file()
+                                    && ui
+                                        .small_button("Open in New Window")
+                                        .on_hover_text(sess.project_root.to_string_lossy().as_ref())
+                                        .clicked()
+                                {
+                                    outcome.open_in_new_window = Some(sess.project_root.clone());
+                                }
+                            });
+                        });
+                }
+            });
+        }
 
         ui.add_space(3.0);
         let items = self.display_entries(open_project);
@@ -1133,7 +1277,7 @@ impl AiActivityState {
                 }
             });
 
-        reload_requested
+        outcome
     }
 
     pub fn draw_viewport_activity_pill(
@@ -1433,6 +1577,68 @@ mod tests {
         assert!(second.is_empty());
 
         drop(writer);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn active_sessions_lists_concurrent_projects() {
+        let base = std::env::temp_dir().join(format!(
+            "flopr_editor_multi_sess_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let sessions_dir = base.join("sessions");
+        let proj_a = base.join("GameA");
+        let proj_b = base.join("GameB");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        let now = now_epoch_ms();
+        let mut state = AiActivityState::new_in_dir(sessions_dir);
+        state.external_sessions = vec![
+            McpSessionSnapshot {
+                session_id: String::from("sess_a"),
+                pid: 1001,
+                mode: McpSessionMode::Headless,
+                ipc_addr: None,
+                started_at_ms: now.saturating_sub(10_000),
+                updated_at_ms: now.saturating_sub(1_000),
+                active: true,
+                busy_tool: None,
+                project_root: Some(proj_a.display().to_string()),
+                project_name: Some(String::from("GameA")),
+                scene_name: Some(String::from("Main")),
+                project_created: false,
+                total_actions: 4,
+                recent_actions: Vec::new(),
+            },
+            McpSessionSnapshot {
+                session_id: String::from("sess_b"),
+                pid: 1002,
+                mode: McpSessionMode::Headless,
+                ipc_addr: None,
+                started_at_ms: now.saturating_sub(5_000),
+                updated_at_ms: now,
+                active: true,
+                busy_tool: Some(String::from("screenshot")),
+                project_root: Some(proj_b.display().to_string()),
+                project_name: Some(String::from("GameB")),
+                scene_name: Some(String::from("Main")),
+                project_created: false,
+                total_actions: 2,
+                recent_actions: Vec::new(),
+            },
+        ];
+
+        let active = state.active_sessions();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].project_name, "GameB");
+        assert!(active[0].is_busy);
+        assert_eq!(active[0].total_actions, 2);
+        assert_eq!(active[1].project_name, "GameA");
+        assert!(!active[1].is_busy);
+        assert_eq!(active[1].total_actions, 4);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

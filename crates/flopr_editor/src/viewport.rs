@@ -42,7 +42,8 @@ impl EditorApp {
                 flopr_core::CameraMode::Ortho2D { zoom } => {
                     ([tr.position[0], tr.position[1]], zoom.max(0.05))
                 }
-                flopr_core::CameraMode::Perspective3D { .. } => ([0.0, 0.0], 1.0),
+                flopr_core::CameraMode::Perspective3D { .. }
+                | flopr_core::CameraMode::Ortho3D { .. } => ([0.0, 0.0], 1.0),
             }
         } else {
             ([0.0, 0.0], 1.0)
@@ -90,7 +91,9 @@ impl EditorApp {
                         if self.viewport_tab == ViewportTab::Scene {
                             self.draw_view_menu(ui);
                         } else if self.viewport_tab == ViewportTab::Game {
-                            ui.weak(if self.runtime.world.playing {
+                            ui.weak(if self.cursor_capture.is_locked_active() {
+                                "Game camera · Shift+Esc to unlock cursor"
+                            } else if self.runtime.world.playing {
                                 "Game camera"
                             } else {
                                 "Camera preview"
@@ -143,13 +146,17 @@ impl EditorApp {
                 );
 
                 let pills_rect_id = egui::Id::unique("viewport_floating_pills_bounds");
-                let prev_pills: (egui::Rect, egui::Rect) = ui
+                let prev_pills: (egui::Rect, egui::Rect, egui::Rect) = ui
                     .ctx()
                     .data(|d| d.get_temp(pills_rect_id))
-                    .unwrap_or((egui::Rect::NOTHING, egui::Rect::NOTHING));
+                    .unwrap_or((egui::Rect::NOTHING, egui::Rect::NOTHING, egui::Rect::NOTHING));
                 let pointer_over_pill = ui
                     .input(|i| i.pointer.interact_pos())
-                    .is_some_and(|pt| prev_pills.0.contains(pt) || prev_pills.1.contains(pt));
+                    .is_some_and(|pt| {
+                        prev_pills.0.contains(pt)
+                            || prev_pills.1.contains(pt)
+                            || prev_pills.2.contains(pt)
+                    });
 
                 if !pointer_over_pill && !self.add_object.open {
                     match self.viewport_tab {
@@ -254,9 +261,9 @@ impl EditorApp {
         &mut self,
         ui: &mut egui::Ui,
         viewport_rect: egui::Rect,
-    ) -> (egui::Rect, egui::Rect) {
+    ) -> (egui::Rect, egui::Rect, egui::Rect) {
         if viewport_rect.width() < 240.0 || viewport_rect.height() < 80.0 {
-            return (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            return (egui::Rect::NOTHING, egui::Rect::NOTHING, egui::Rect::NOTHING);
         }
         let playing = self.runtime.world.playing;
         let is_2d = self.runtime.world.view_mode == ViewMode::Mode2D;
@@ -374,8 +381,59 @@ impl EditorApp {
                 .inner;
         }
 
+        let mut ctx_rect = egui::Rect::NOTHING;
+        let mut do_delete = false;
+        if !playing && self.selected_id.is_some() && viewport_rect.width() >= 420.0 {
+            let ctx_pos = viewport_rect.center_top() + egui::vec2(0.0, 10.0);
+            ctx_rect = egui::Area::new(egui::Id::unique("viewport_selection_ctx_pill"))
+                .fixed_pos(ctx_pos)
+                .pivot(egui::Align2::CENTER_TOP)
+                .order(egui::Order::Middle)
+                .show(ui.ctx(), |ui| {
+                    let frame_resp = show_floating_pill(ui, glass_source, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for (tool, icon, label) in [
+                                (SceneTool::Move, Icon::Move, "Move · W"),
+                                (SceneTool::Rotate, Icon::Rotate, "Rotate · E"),
+                                (SceneTool::Scale, Icon::Scale, "Scale · R"),
+                            ] {
+                                if icon_button(ui, icon, label, true, scene_tool == tool).clicked() {
+                                    scene_tool = tool;
+                                }
+                            }
+                            ui.separator();
+                            let snap_on = if is_2d {
+                                self.snap_enabled
+                            } else {
+                                self.editor_3d.snap_enabled
+                            };
+                            if ui
+                                .selectable_label(snap_on, tr("Snap"))
+                                .on_hover_text(tr("Snap to grid"))
+                                .clicked()
+                            {
+                                if is_2d {
+                                    self.snap_enabled = !self.snap_enabled;
+                                } else {
+                                    self.editor_3d.snap_enabled = !self.editor_3d.snap_enabled;
+                                }
+                            }
+                            if icon_button(ui, Icon::Trash, tr("Delete"), true, false).clicked() {
+                                do_delete = true;
+                            }
+                        });
+                    });
+                    frame_resp.response.rect
+                })
+                .inner;
+        }
+        if do_delete {
+            self.delete_selected();
+        }
+
         self.scene_tool = scene_tool;
-        (left_rect, right_rect)
+        (left_rect, right_rect, ctx_rect)
     }
 
     pub(crate) fn zoom_view(&mut self, factor: f32) {
@@ -389,6 +447,7 @@ impl EditorApp {
 
     fn handle_game_view(&mut self, ui: &egui::Ui, response: &egui::Response) {
         if response.clicked() {
+            self.cursor_capture.on_game_viewport_clicked();
             response.surrender_focus();
             ui.ctx().memory_mut(|m| {
                 if let Some(id) = m.focused() {
@@ -402,11 +461,17 @@ impl EditorApp {
             .filter(|pos| rect.contains(*pos))
         {
             let local = pos - rect.min;
-            self.runtime.world.input.mouse_pos = [
+            let vp_pos = [
                 local.x * self.viewport_size[0] as f32 / rect.width(),
                 local.y * self.viewport_size[1] as f32 / rect.height(),
             ];
-            self.runtime.world.input.mouse_world = self.viewport_world_position(rect, pos, false);
+            if self
+                .cursor_capture
+                .on_game_viewport_pointer(&mut self.runtime.world.input, vp_pos)
+            {
+                self.runtime.world.input.mouse_world =
+                    self.viewport_world_position(rect, pos, false);
+            }
         }
         let active = response.hovered() || response.dragged();
         for (name, button) in [

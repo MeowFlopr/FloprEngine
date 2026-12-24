@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_art"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "glam",
  "image",
@@ -1169,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_audio"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flopr_core",
  "flopr_music",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "flopr_physics3d",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_editor"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_installer"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flopr_art",
  "flopr_audio",
@@ -1265,12 +1265,13 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "sha2",
  "wgpu",
 ]
 
 [[package]]
 name = "flopr_mesh"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flopr_core",
  "glam",
@@ -1284,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_music"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flopr_sfx",
  "ron",
@@ -1295,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_physics3d"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "glam",
  "serde",
@@ -1303,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_pixel"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "image",
  "serde",
@@ -1313,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_player"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "android-activity",
  "flopr_audio",
@@ -1322,14 +1323,20 @@ dependencies = [
  "flopr_script",
  "gilrs",
  "image",
+ "js-sys",
  "pollster 1.0.3",
+ "ron",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
  "winit",
 ]
 
 [[package]]
 name = "flopr_render"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -1343,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_script"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flopr_core",
  "glam",
@@ -1354,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_sfx"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ron",
  "serde",
@@ -1364,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_timeline"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flopr_core",
  "glam",
@@ -1377,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "flopr_video"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flopr_core",
  "flopr_music",

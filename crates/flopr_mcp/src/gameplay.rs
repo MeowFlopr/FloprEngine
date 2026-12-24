@@ -523,6 +523,30 @@ pub(crate) fn apply_entity_patch_gameplay(
             if let Some(v) = tpv.get("camera_yaw_deg").and_then(|v| v.as_f64()) {
                 c.camera_yaw_deg = v as f32;
             }
+            if let Some(v) = tpv.get("mouse_look").and_then(|v| v.as_bool()) {
+                c.mouse_look = v;
+            }
+            if let Some(v) = tpv.get("mouse_sensitivity").and_then(|v| v.as_f64()) {
+                c.mouse_sensitivity = (v as f32).max(0.0);
+            }
+            if let Some(v) = tpv.get("camera_pitch_deg").and_then(|v| v.as_f64()) {
+                c.camera_pitch_deg = v as f32;
+            }
+            if let Some(v) = tpv.get("camera_pitch_min_deg").and_then(|v| v.as_f64()) {
+                c.camera_pitch_min_deg = v as f32;
+            }
+            if let Some(v) = tpv.get("camera_pitch_max_deg").and_then(|v| v.as_f64()) {
+                c.camera_pitch_max_deg = v as f32;
+            }
+            if let Some(v) = tpv.get("camera_collision").and_then(|v| v.as_bool()) {
+                c.camera_collision = v;
+            }
+            if let Some(v) = tpv.get("first_person_toggle_action").and_then(|v| v.as_str()) {
+                c.first_person_toggle_action = v.to_string();
+            }
+            if let Some(v) = tpv.get("first_person_eye_height").and_then(|v| v.as_f64()) {
+                c.first_person_eye_height = v as f32;
+            }
             if let Some(v) = tpv.get("orbit_left_key").and_then(|v| v.as_str()) {
                 c.orbit_left_key = v.to_string();
             }
@@ -653,11 +677,26 @@ pub(crate) fn apply_entity_patch_gameplay(
 }
 
 pub(crate) fn engine_api_gameplay_section() -> Value {
+    let third_person3d = json!({
+        "enabled": "bool", "move_speed": "f32", "sprint_speed": "f32", "acceleration": "f32",
+        "deceleration": "f32", "air_control": "f32", "jump_velocity": "f32", "gravity_scale": "f32",
+        "coyote_time": "f32", "jump_buffer_time": "f32", "turn_speed_deg": "f32",
+        "model_yaw_offset_deg": "f32", "camera_follow": "bool", "camera_distance": "f32",
+        "camera_height": "f32", "camera_look_height": "f32", "camera_smooth": "f32",
+        "camera_orbit_speed_deg": "f32", "camera_yaw_deg": "f32", "mouse_look": "bool",
+        "mouse_sensitivity": "f32", "camera_pitch_deg": "f32", "camera_pitch_min_deg": "f32",
+        "camera_pitch_max_deg": "f32", "camera_collision": "bool",
+        "first_person_toggle_action": "string", "first_person_eye_height": "f32",
+        "orbit_left_key": "string", "orbit_right_key": "string", "sprint_action": "string",
+        "jump_action": "string (default 'space')", "auto_animate": "bool",
+        "anim_crossfade": "f32", "idle_clip": "string", "walk_clip": "string",
+        "run_clip": "string", "jump_clip": "string", "pause_during_dialogue": "bool"
+    });
     json!({
         "spawn_entity_gameplay_fields": {
             "platformer2d": { "enabled": "bool", "move_speed": "f32", "ground_accel": "f32", "ground_decel": "f32", "air_accel": "f32", "air_decel": "f32", "jump_velocity": "f32", "jump_cut_multiplier": "f32", "coyote_time": "f32", "jump_buffer_time": "f32", "max_fall_speed": "f32", "max_air_jumps": "u8", "allow_drop_through": "bool", "auto_flip_x": "bool", "pause_during_dialogue": "bool", "idle_clip": "string", "run_clip": "string", "jump_clip": "string", "fall_clip": "string" },
             "topdown2d": { "enabled": "bool", "move_speed": "f32", "acceleration": "f32", "friction": "f32", "dash_enabled": "bool", "dash_speed": "f32", "dash_duration": "f32", "dash_cooldown": "f32", "dash_action": "string", "facing_mode": "none|flip_x|rotate_to_move", "rotation_offset_deg": "f32", "turn_speed_deg": "f32", "pause_during_dialogue": "bool", "idle_clip": "string", "move_clip": "string", "dash_clip": "string" },
-            "third_person3d": { "enabled": "bool", "move_speed": "f32", "sprint_speed": "f32", "acceleration": "f32", "deceleration": "f32", "air_control": "f32", "jump_velocity": "f32", "gravity_scale": "f32", "coyote_time": "f32", "jump_buffer_time": "f32", "turn_speed_deg": "f32", "model_yaw_offset_deg": "f32", "camera_follow": "bool", "camera_distance": "f32", "camera_height": "f32", "camera_look_height": "f32", "camera_smooth": "f32", "camera_orbit_speed_deg": "f32", "camera_yaw_deg": "f32", "orbit_left_key": "string", "orbit_right_key": "string", "sprint_action": "string", "jump_action": "string (default 'space')", "auto_animate": "bool", "anim_crossfade": "f32", "idle_clip": "string", "walk_clip": "string", "run_clip": "string", "jump_clip": "string", "pause_during_dialogue": "bool" },
+            "third_person3d": third_person3d,
             "interactable": { "enabled": "bool", "radius": "f32 (0=auto: 64 in 2D, 2.8 in 3D)", "prompt": "string", "action": "string (default 'action')", "actor_tag": "string (default 'player')", "one_shot": "bool", "cooldown": "f32", "event": "string", "event_data": "string", "auto_start_dialogue": "bool" },
             "dialogue": { "start_node": "string", "auto_advance_input": "bool", "nodes": "[{ id, speaker, text, portrait?, next?, conditions?: [{ type: 'global_equals|global_at_least|global_flag|quest_status|quest_step_completed', ... }], effects?: [{ type: 'set_global|add_global|start_quest|advance_quest|complete_quest|fail_quest|emit_event', ... }], choices?: [{ text, next?, conditions?, effects? }] }]" },
             "quest_tracker": { "quests": "[{ id, title, description?, status?: 'inactive|active|completed|failed', auto_complete?: bool, steps: [{ id, description, target, current?, optional?, completed? }] }]" }
@@ -677,7 +716,7 @@ mod tests {
     #[test]
     fn mcp_spawns_and_simulates_builtin_controllers_and_narrative() {
         let mut rt = EngineRuntime::new_headless();
-        let api_res = rt.execute_tool("get_engine_api", &json!({}), None);
+        let api_res = rt.execute_tool("get_engine_api", &json!({ "section": "all" }), None);
         assert!(api_res.ok);
         assert!(api_res.result.get("spawn_entity_gameplay_fields").is_some());
 

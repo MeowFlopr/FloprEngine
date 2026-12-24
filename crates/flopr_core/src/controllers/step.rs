@@ -478,6 +478,10 @@ pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32,
             ctrl.current_cam_yaw_deg = ctrl.camera_yaw_deg;
             ctrl.cam_yaw_initialized = true;
         }
+        if !ctrl.cam_pitch_initialized {
+            ctrl.current_cam_pitch_deg = ctrl.camera_pitch_deg;
+            ctrl.cam_pitch_initialized = true;
+        }
 
         let paused = is_gameplay_paused_for_controllers(world, ctrl.pause_during_dialogue);
         if !paused {
@@ -495,6 +499,21 @@ pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32,
             ctrl.current_cam_yaw_deg =
                 (ctrl.current_cam_yaw_deg + orbit_delta * ctrl.camera_orbit_speed_deg * dt)
                     .rem_euclid(360.0);
+            if ctrl.mouse_look {
+                let sens = ctrl.mouse_sensitivity.max(0.0);
+                ctrl.current_cam_yaw_deg =
+                    (ctrl.current_cam_yaw_deg - world.input.mouse_delta[0] * sens).rem_euclid(360.0);
+                let min_p = ctrl.camera_pitch_min_deg.min(ctrl.camera_pitch_max_deg);
+                let max_p = ctrl.camera_pitch_max_deg.max(ctrl.camera_pitch_min_deg);
+                ctrl.current_cam_pitch_deg = (ctrl.current_cam_pitch_deg
+                    + world.input.mouse_delta[1] * sens)
+                    .clamp(min_p, max_p);
+            }
+            if !ctrl.first_person_toggle_action.trim().is_empty()
+                && input_just_pressed(world, &ctrl.first_person_toggle_action)
+            {
+                ctrl.first_person = !ctrl.first_person;
+            }
         }
 
         let (forward, right) = if ctrl.camera_follow {
@@ -506,7 +525,8 @@ pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32,
             let cam_fwd = world
                 .active_camera()
                 .and_then(|(tr, cam)| match cam.mode {
-                    crate::components::CameraMode::Perspective3D { target, .. } => {
+                    crate::components::CameraMode::Perspective3D { target, .. }
+                    | crate::components::CameraMode::Ortho3D { target, .. } => {
                         let d = Vec3::new(
                             target[0] - tr.position[0],
                             0.0,
@@ -652,6 +672,11 @@ pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32,
         let cam_look_h = ctrl.camera_look_height;
         let cam_smooth = ctrl.camera_smooth;
         let cam_yaw = ctrl.current_cam_yaw_deg;
+        let cam_pitch = ctrl.current_cam_pitch_deg;
+        let cam_mouse_look = ctrl.mouse_look;
+        let cam_collision = ctrl.camera_collision;
+        let first_person = ctrl.first_person;
+        let eye_h = ctrl.first_person_eye_height;
 
         if let Ok(mut c_ref) = world.ecs.get::<&mut ThirdPersonController3D>(ent) {
             *c_ref = ctrl;
@@ -661,21 +686,64 @@ pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32,
             let wt = world.world_transform(id);
             let p = Vec3::from_array(wt.position);
             let yaw_rad = cam_yaw.to_radians();
-            let back = Vec3::new(yaw_rad.sin(), 0.0, yaw_rad.cos());
-            let desired_eye = p + back * cam_dist + Vec3::Y * cam_h;
-            let desired_target = p + Vec3::Y * cam_look_h;
+            let pitch_rad = cam_pitch.to_radians();
+            let (desired_eye, desired_target) = if first_person {
+                let eye = p + Vec3::Y * eye_h;
+                let fwd = Vec3::new(
+                    -yaw_rad.sin() * pitch_rad.cos(),
+                    -pitch_rad.sin(),
+                    -yaw_rad.cos() * pitch_rad.cos(),
+                )
+                .normalize_or_zero();
+                (eye, eye + fwd * 4.0)
+            } else {
+                let target = p + Vec3::Y * cam_look_h;
+                let desired_eye = if cam_mouse_look {
+                    let cp = pitch_rad.cos();
+                    let sp = pitch_rad.sin();
+                    let back = Vec3::new(yaw_rad.sin() * cp, sp, yaw_rad.cos() * cp)
+                        .normalize_or_zero();
+                    let mut dist = cam_dist;
+                    if cam_collision
+                        && let Some(hit) = world.raycast_3d_world(
+                            target.to_array(),
+                            back.to_array(),
+                            cam_dist + 0.15,
+                            u32::MAX,
+                            Some(id),
+                            false,
+                        )
+                    {
+                        dist = (hit.distance - 0.15).clamp(0.35, cam_dist);
+                    }
+                    target + back * dist
+                } else {
+                    let back = Vec3::new(yaw_rad.sin(), 0.0, yaw_rad.cos());
+                    let raw_eye = p + back * cam_dist + Vec3::Y * cam_h;
+                    let delta = raw_eye - target;
+                    let dlen = delta.length();
+                    if cam_collision && dlen > 1e-4 {
+                        let dir = delta / dlen;
+                        let clamped = world
+                            .raycast_3d_world(
+                                target.to_array(),
+                                dir.to_array(),
+                                dlen + 0.15,
+                                u32::MAX,
+                                Some(id),
+                                false,
+                            )
+                            .map(|h| (h.distance - 0.15).clamp(0.35, dlen))
+                            .unwrap_or(dlen);
+                        target + dir * clamped
+                    } else {
+                        raw_eye
+                    }
+                };
+                (desired_eye, target)
+            };
 
-            let cam_id = world
-                .ecs
-                .query::<(&EntityMeta, &crate::components::Camera)>()
-                .iter()
-                .find_map(|(m, c)| {
-                    (c.active
-                        && world.is_entity_active_in_hierarchy(m.id)
-                        && matches!(c.mode, crate::components::CameraMode::Perspective3D { .. }))
-                    .then_some(m.id)
-                });
-            if let Some(cid) = cam_id
+            if let Some(cid) = world.active_camera_3d_id()
                 && let Some(&cam_ent) = world.id_to_entity.get(&cid)
             {
                 let alpha = if cam_smooth <= 0.0 {
@@ -686,19 +754,37 @@ pub(crate) fn step_third_person_controllers_3d(world: &mut EngineWorld, dt: f32,
                 let pose = world.world_transform(cid);
                 let eye = Vec3::from_array(pose.position);
                 world.set_camera_world_position(cid, eye.lerp(desired_eye, alpha).to_array());
-                if let Ok(mut cam) = world.ecs.get::<&mut crate::components::Camera>(cam_ent)
-                    && let crate::components::CameraMode::Perspective3D { target, fov_deg } = cam.mode
-                {
-                    let cur_t = if cam.use_transform_rotation {
-                        eye + Vec3::from_array(crate::scene3d::transform_forward(&pose))
-                    } else {
-                        Vec3::from_array(target)
-                    };
-                    cam.mode = crate::components::CameraMode::Perspective3D {
-                        target: cur_t.lerp(desired_target, alpha).to_array(),
-                        fov_deg,
-                    };
-                    cam.use_transform_rotation = false;
+                if let Ok(mut cam) = world.ecs.get::<&mut crate::components::Camera>(cam_ent) {
+                    match cam.mode {
+                        crate::components::CameraMode::Perspective3D { target, fov_deg } => {
+                            let cur_t = if cam.use_transform_rotation {
+                                eye + Vec3::from_array(crate::scene3d::transform_forward(&pose))
+                            } else {
+                                Vec3::from_array(target)
+                            };
+                            cam.mode = crate::components::CameraMode::Perspective3D {
+                                target: cur_t.lerp(desired_target, alpha).to_array(),
+                                fov_deg,
+                            };
+                            cam.use_transform_rotation = false;
+                        }
+                        crate::components::CameraMode::Ortho3D {
+                            target,
+                            ortho_height,
+                        } => {
+                            let cur_t = if cam.use_transform_rotation {
+                                eye + Vec3::from_array(crate::scene3d::transform_forward(&pose))
+                            } else {
+                                Vec3::from_array(target)
+                            };
+                            cam.mode = crate::components::CameraMode::Ortho3D {
+                                target: cur_t.lerp(desired_target, alpha).to_array(),
+                                ortho_height,
+                            };
+                            cam.use_transform_rotation = false;
+                        }
+                        crate::components::CameraMode::Ortho2D { .. } => {}
+                    }
                 }
             }
         }
@@ -1048,5 +1134,68 @@ mod tests {
 
         let cam_pos = world.get_entity_data(cam_id).unwrap().transform.position;
         assert!(cam_pos[2] > d_jump.transform.position[2]);
+    }
+
+    #[test]
+    fn third_person_3d_legacy_ron_and_mouse_look_first_person_work() {
+        let legacy_ron = r#"(
+            move_speed: 4.5,
+            camera_follow: true,
+            camera_distance: 5.0,
+        )"#;
+        let parsed: ThirdPersonController3D = ron::from_str(legacy_ron).unwrap();
+        assert!((parsed.move_speed - 4.5).abs() < 1e-4);
+        assert!(!parsed.mouse_look);
+        assert!(parsed.camera_collision);
+        assert!((parsed.mouse_sensitivity - 0.18).abs() < 1e-4);
+
+        let mut world = EngineWorld::new();
+        world.view_mode = crate::components::ViewMode::Mode3D;
+
+        let mut cam = EntityData::new_empty(0, "Cam3D");
+        cam.camera = Some(Camera {
+            mode: CameraMode::Perspective3D {
+                fov_deg: 60.0,
+                target: [0.0, 1.0, 0.0],
+            },
+            active: true,
+            ..Default::default()
+        });
+        let mut feed = EntityData::new_empty(0, "Feed");
+        feed.transform.position = [9.0, 3.0, 7.0];
+        feed.camera = cam.camera.clone();
+        feed.camera.as_mut().unwrap().render_target = Some("rt:screen".into());
+        let feed_id = world.spawn_from_data(feed);
+        let cam_id = world.spawn_from_data(cam);
+
+        let mut player = EntityData::new_empty(0, "Player3D");
+        player.transform.position = [0.0, 1.0, 0.0];
+        player.third_person3d = Some(ThirdPersonController3D {
+            mouse_look: true,
+            mouse_sensitivity: 0.25,
+            camera_smooth: 0.0,
+            first_person_toggle_action: String::from("v"),
+            first_person_eye_height: 1.5,
+            ..Default::default()
+        });
+        let pid = world.spawn_from_data(player);
+
+        world.input.add_mouse_delta(100.0, 40.0);
+        world.step_physics(1.0 / 60.0);
+        world.input.begin_frame();
+        let c1 = world.get_entity_data(pid).unwrap().third_person3d.unwrap();
+        assert!((c1.current_cam_yaw_deg - 335.0).abs() < 0.1);
+        assert!((c1.current_cam_pitch_deg - 26.0).abs() < 0.1);
+
+        world.input.set_key_down("v", true);
+        world.step_physics(1.0 / 60.0);
+        world.input.begin_frame();
+        let c2 = world.get_entity_data(pid).unwrap().third_person3d.unwrap();
+        assert!(c2.first_person);
+        assert_eq!(world.active_camera_id(), Some(cam_id));
+        assert_eq!(world.world_transform(feed_id).position, [9.0, 3.0, 7.0]);
+        let cam_pos = world.get_entity_data(cam_id).unwrap().transform.position;
+        let player_pos = world.get_entity_data(pid).unwrap().transform.position;
+        assert!((cam_pos[1] - (player_pos[1] + 1.5)).abs() < 1e-4);
     }
 }

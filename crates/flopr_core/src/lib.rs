@@ -9,6 +9,7 @@ pub mod input;
 pub mod narrative;
 pub mod pack;
 pub mod physics;
+pub mod plugins;
 pub mod scene3d;
 pub mod shape2d;
 pub mod tilemap_tools;
@@ -2113,6 +2114,7 @@ mod tests {
             fixed_dt: 0.016666668,
         )"#;
         let legacy_cfg: ProjectConfig = ron::from_str(legacy_ron).unwrap();
+        assert_eq!(legacy_cfg.icon_path, None);
         assert_eq!(legacy_cfg.android.package_id, "com.flopr.game");
         assert_eq!(legacy_cfg.android.orientation, "landscape");
         assert!(legacy_cfg.startup.enabled);
@@ -2120,6 +2122,7 @@ mod tests {
         assert_eq!(legacy_cfg.startup.min_duration, 0.0);
 
         let mut custom_cfg = ProjectConfig::default();
+        custom_cfg.icon_path = Some(String::from("assets/textures/icon.png"));
         custom_cfg.android.package_id = String::from("com.studio.pixelquest");
         custom_cfg.android.orientation = String::from("portrait");
         custom_cfg.android.min_sdk = 28;
@@ -2129,6 +2132,7 @@ mod tests {
         custom_cfg.startup.min_duration = 0.5;
         let encoded = ron::to_string(&custom_cfg).unwrap();
         let decoded: ProjectConfig = ron::from_str(&encoded).unwrap();
+        assert_eq!(decoded.icon_path.as_deref(), Some("assets/textures/icon.png"));
         assert_eq!(decoded.android.package_id, "com.studio.pixelquest");
         assert_eq!(decoded.android.orientation, "portrait");
         assert_eq!(decoded.android.min_sdk, 28);
@@ -2139,6 +2143,34 @@ mod tests {
             Some("assets/logo.png")
         );
         assert_eq!(decoded.startup.min_duration, 0.5);
+    }
+
+    #[test]
+    fn startup_animation_style_ron_compat() {
+        let legacy_ron = r#"(
+            enabled: true,
+            logo_mode: EngineLogo,
+            show_progress_bar: true,
+            show_title: true,
+        )"#;
+        let decoded: StartupConfig = ron::from_str(legacy_ron).unwrap();
+        assert_eq!(
+            decoded.animation_style,
+            StartupAnimationStyle::MorphingEmblem
+        );
+
+        for style in [
+            StartupAnimationStyle::MorphingEmblem,
+            StartupAnimationStyle::MinimalSweep,
+            StartupAnimationStyle::CinematicFade,
+            StartupAnimationStyle::None,
+        ] {
+            let mut cfg = StartupConfig::default();
+            cfg.animation_style = style;
+            let ron_str = ron::to_string(&cfg).unwrap();
+            let roundtrip: StartupConfig = ron::from_str(&ron_str).unwrap();
+            assert_eq!(roundtrip.animation_style, style);
+        }
     }
 
     #[test]
@@ -2544,5 +2576,242 @@ mod tests {
         assert_eq!(stylized.tonemap, TonemapMode3D::Neutral);
         assert!(Environment3D::from_preset("sci-fi").is_some());
         assert!(Environment3D::from_preset("unknown").is_none());
+    }
+
+    #[test]
+    fn input_mouse_delta_window_focus_and_character_resize_work() {
+        let mut input = InputState::default();
+        assert!(input.window_focused);
+        input.add_mouse_delta(12.5, -4.0);
+        input.add_mouse_delta(2.5, 1.0);
+        input.add_mouse_delta(f32::NAN, f32::INFINITY);
+        assert_eq!(input.mouse_delta, [15.0, -3.0]);
+
+        input.set_window_focused(false);
+        assert!(!input.window_focused);
+        assert!(input.focus_just_lost);
+        assert!(!input.focus_just_gained);
+
+        input.begin_frame();
+        assert_eq!(input.mouse_delta, [0.0, 0.0]);
+        assert!(!input.focus_just_lost);
+        assert!(!input.window_focused);
+
+        input.set_window_focused(true);
+        assert!(input.window_focused);
+        assert!(input.focus_just_gained);
+
+        let mut world = EngineWorld::new();
+        let mut player = EntityData::new_empty(0, "Player");
+        player.transform.position = [0.0, 0.9, 0.0];
+        player.character3d = Some(CharacterController3D {
+            radius: 0.3,
+            half_height: 0.6,
+            ..Default::default()
+        });
+        let pid = world.spawn_from_data(player);
+
+        let mut ceiling = EntityData::new_empty(0, "LowCeiling");
+        ceiling.transform.position = [0.0, 1.65, 0.0];
+        ceiling.collider3d = Some(Collider3D {
+            shape: ColliderShape3D::Box {
+                half_extents: [2.0, 0.25, 2.0],
+            },
+            is_static: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(ceiling);
+
+        // Shrink capsule (bottom stays at y = 0.0).
+        assert!(world.set_character_size_3d(pid, Some(0.3), None));
+        let pos_crouch = world.get_entity_data(pid).unwrap().transform.position[1];
+        assert!((pos_crouch - 0.6).abs() < 1e-4, "pos_crouch={pos_crouch}");
+        // Standing back up to half_height=0.6 (top reaches y=1.8) hits ceiling at y=1.4.
+        assert!(!world.can_character_resize_3d(pid, 0.6, 0.3));
+        assert!(world.can_character_resize_3d(pid, 0.4, 0.3));
+    }
+
+    #[test]
+    fn ortho3d_ron_world_to_screen_and_billboard3d_compat_work() {
+        let cam = Camera {
+            mode: CameraMode::Ortho3D {
+                ortho_height: 8.0,
+                target: [1.0, 2.0, -3.0],
+            },
+            ..Default::default()
+        };
+        let encoded = ron::to_string(&cam).unwrap();
+        let decoded: Camera = ron::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cam);
+
+        let mut world = EngineWorld::new();
+        let mut cam_ent = EntityData::new_empty(0, "OrthoCam");
+        cam_ent.transform.position = [0.0, 0.0, 10.0];
+        cam_ent.camera = Some(Camera {
+            mode: CameraMode::Ortho3D {
+                ortho_height: 10.0,
+                target: [0.0, 0.0, 0.0],
+            },
+            active: true,
+            ..Default::default()
+        });
+        world.spawn_from_data(cam_ent);
+
+        let (p_near, vis_near) = world.world_to_screen_3d([2.0, 1.0, 5.0], [800, 600]);
+        let (p_far, vis_far) = world.world_to_screen_3d([2.0, 1.0, -25.0], [800, 600]);
+        assert!(vis_near && vis_far);
+        assert!((p_near[0] - p_far[0]).abs() < 1e-3, "near={p_near:?} far={p_far:?}");
+        assert!((p_near[1] - p_far[1]).abs() < 1e-3, "near={p_near:?} far={p_far:?}");
+        assert!(p_near[0] > 400.0 && p_near[1] < 300.0);
+
+        let legacy_bb_ron = r#"(
+            size: (2.0, 3.0),
+            color: (1.0, 0.9, 0.8, 1.0),
+            texture: Some("hero.png"),
+            pixel_art: true,
+            cylindrical: true,
+            unlit: true,
+        )"#;
+        let legacy_bb: Billboard3D = ron::from_str(legacy_bb_ron).unwrap();
+        assert_eq!(legacy_bb.resolved_facing(), BillboardFacing3D::Cylindrical);
+        assert_eq!(legacy_bb.pivot, [0.5, 0.5]);
+        assert_eq!(legacy_bb.sheet_grid, [1, 1]);
+        assert!((legacy_bb.alpha_cutoff - 0.5).abs() < 1e-5);
+        assert!(!legacy_bb.cast_shadows);
+        assert!(legacy_bb.receive_shadows);
+
+        let mut actor = EntityData::new_empty(0, "BillboardActor");
+        actor.billboard3d = Some(Billboard3D {
+            sheet_grid: [4, 1],
+            frame: 0,
+            ..Default::default()
+        });
+        actor.animation = Some(SpriteAnimation {
+            start_frame: 0,
+            end_frame: 3,
+            fps: 10.0,
+            looping: true,
+            playing: true,
+            ..Default::default()
+        });
+        let aid = world.spawn_from_data(actor);
+        world.step_physics(0.11);
+        let updated = world.get_entity_data(aid).unwrap();
+        assert_eq!(updated.billboard3d.unwrap().frame, 1);
+    }
+
+    #[test]
+    fn block2b_material_shader_and_camera_render_target_ron_compat() {
+        let legacy_mat: Material3D = ron::from_str("(base_color: (1.0, 0.5, 0.25, 1.0))").unwrap();
+        assert!(legacy_mat.shader.is_none());
+        assert_eq!(legacy_mat.shader_params, [0.0; 4]);
+
+        let legacy_cam: Camera =
+            ron::from_str("(mode: Perspective3D(fov_deg: 60.0, target: (0.0, 0.0, 0.0)), active: true, clear_color: (0.0, 0.0, 0.0, 1.0))").unwrap();
+        assert!(legacy_cam.render_target.is_none());
+        assert_eq!(legacy_cam.render_target_size, [256, 256]);
+        assert!(legacy_cam.normalized_render_target().is_none());
+
+        let mut rt_cam_a = Camera {
+            render_target: Some(String::from("cam_main")),
+            ..Default::default()
+        };
+        assert_eq!(rt_cam_a.normalized_render_target().as_deref(), Some("rt:cam_main"));
+        rt_cam_a.render_target = Some(String::from("  rt:security "));
+        assert_eq!(rt_cam_a.normalized_render_target().as_deref(), Some("rt:security"));
+
+        let mut world = EngineWorld::new();
+        let mut rtt1 = EntityData::new_empty(0, "SecCam1");
+        rtt1.camera = Some(Camera {
+            mode: CameraMode::Perspective3D {
+                fov_deg: 55.0,
+                target: [0.0, 0.0, 0.0],
+            },
+            active: true,
+            render_target: Some(String::from("sec1")),
+            ..Default::default()
+        });
+        let id1 = world.spawn_from_data(rtt1);
+
+        let mut main = EntityData::new_empty(0, "MainCam");
+        main.transform.position = [0.0, 2.0, 5.0];
+        main.camera = Some(Camera {
+            mode: CameraMode::Perspective3D {
+                fov_deg: 55.0,
+                target: [0.0, 0.0, 0.0],
+            },
+            active: true,
+            ..Default::default()
+        });
+        let _main_id = world.spawn_from_data(main);
+
+        let mut rtt2 = EntityData::new_empty(0, "SecCam2");
+        rtt2.camera = Some(Camera {
+            mode: CameraMode::Ortho3D {
+                ortho_height: 4.0,
+                target: [0.0, 0.0, 0.0],
+            },
+            active: true,
+            render_target: Some(String::from("rt:sec2")),
+            render_target_size: [128, 128],
+            ..Default::default()
+        });
+        let id2 = world.spawn_from_data(rtt2);
+
+        let (_tr, active_main) = world.active_camera().unwrap();
+        assert!(active_main.normalized_render_target().is_none());
+
+        let rtts = world.active_render_target_cameras();
+        assert_eq!(rtts.len(), 2);
+        assert_eq!(rtts[0].0, id1);
+        assert_eq!(rtts[0].3, "rt:sec1");
+        assert_eq!(rtts[1].0, id2);
+        assert_eq!(rtts[1].3, "rt:sec2");
+    }
+
+    #[test]
+    fn proc_mesh_registry_versions_normalizes_and_clears_on_scene_load() {
+        let mut world = EngineWorld::new();
+        let data = MeshData3D {
+            vertices: vec![
+                MeshVertex3D {
+                    position: [-1.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                MeshVertex3D {
+                    position: [1.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                MeshVertex3D {
+                    position: [0.0, 1.0, 0.0],
+                    normal: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+            ],
+            indices: vec![0, 1, 2, 0, 1, 99, 2],
+            ..Default::default()
+        };
+        let path = world.register_proc_mesh_3d("proc:tri", data);
+        assert_eq!(path, "proc:tri");
+        let v1 = world.proc_mesh_version_for("tri").unwrap();
+        let stored = world.get_proc_mesh_3d("proc:tri").unwrap();
+        assert_eq!(stored.indices, vec![0, 1, 2]);
+        assert!(stored.vertices.iter().all(|v| v.normal[2] > 0.99));
+
+        assert_eq!(build_primitive_mesh_key("box"), Some("cube"));
+        assert_eq!(build_primitive_mesh_key("QUAD"), Some("plane"));
+        assert_eq!(build_primitive_mesh_key("cone"), Some("cone"));
+        assert_eq!(build_primitive_mesh_key("unknown"), None);
+
+        let updated = build_primitive(MeshKind::Cube);
+        world.register_proc_mesh_3d("tri", updated);
+        let v2 = world.proc_mesh_version_for("tri").unwrap();
+        assert!(v2 > v1);
+
+        world.load_scene_data(&SceneData::default());
+        assert!(world.get_proc_mesh_3d("tri").is_none());
+        assert!(world.proc_mesh_version_for("tri").is_none());
     }
 }

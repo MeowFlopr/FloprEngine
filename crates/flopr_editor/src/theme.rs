@@ -24,8 +24,18 @@ pub struct ThemePalette {
     pub playful_motion: bool,
     pub shell: Color32,
     pub panel: Color32,
+    pub content_surface: Color32,
     pub header: Color32,
     pub elevated: Color32,
+    pub surface_lowest: Color32,
+    pub surface_low: Color32,
+    pub surface: Color32,
+    pub surface_high: Color32,
+    pub surface_highest: Color32,
+    pub primary_container: Color32,
+    pub on_primary_container: Color32,
+    pub secondary_container: Color32,
+    pub tertiary_container: Color32,
     pub border: Color32,
     pub glass_rim: Color32,
     pub glass_pill: Color32,
@@ -44,10 +54,20 @@ impl ThemePalette {
         Self {
             style: UiThemeStyle::Material3Expressive,
             playful_motion: true,
-            shell: Color32::from_rgb(17, 19, 22),
-            panel: Color32::from_rgb(26, 29, 34),
-            header: Color32::from_rgb(34, 38, 45),
-            elevated: Color32::from_rgb(44, 49, 58),
+            shell: Color32::from_rgb(16, 17, 21),
+            panel: Color32::from_rgb(24, 27, 32),
+            content_surface: Color32::from_rgb(24, 27, 32),
+            header: Color32::from_rgb(33, 37, 44),
+            elevated: Color32::from_rgb(43, 48, 57),
+            surface_lowest: Color32::from_rgb(12, 13, 17),
+            surface_low: Color32::from_rgb(20, 22, 27),
+            surface: Color32::from_rgb(24, 27, 32),
+            surface_high: Color32::from_rgb(33, 37, 44),
+            surface_highest: Color32::from_rgb(43, 48, 57),
+            primary_container: Color32::from_rgb(24, 62, 61),
+            on_primary_container: Color32::from_rgb(176, 240, 234),
+            secondary_container: Color32::from_rgb(38, 48, 54),
+            tertiary_container: Color32::from_rgb(46, 42, 64),
             border: Color32::from_rgb(48, 54, 62),
             glass_rim: Color32::from_rgba_premultiplied(36, 40, 46, 80),
             glass_pill: Color32::from_rgb(36, 41, 48),
@@ -56,7 +76,7 @@ impl ThemePalette {
             accent: Color32::from_rgb(78, 205, 196),
             primary: Color32::from_rgb(78, 205, 196),
             on_primary: Color32::from_rgb(10, 32, 31),
-            selected: Color32::from_rgb(30, 56, 58),
+            selected: Color32::from_rgb(24, 62, 61),
             success: Color32::from_rgb(98, 204, 146),
             danger: Color32::from_rgb(232, 98, 114),
         }
@@ -83,68 +103,85 @@ impl ThemePalette {
 
         match style {
             UiThemeStyle::Material3Expressive => {
-                let shell = lerp_color(Color32::from_rgb(16, 17, 21), accent, 0.035);
-                let panel = lerp_color(Color32::from_rgb(25, 27, 32), accent, 0.045);
-                let header = lerp_color(Color32::from_rgb(33, 36, 43), accent, 0.065);
-                let elevated = lerp_color(Color32::from_rgb(43, 47, 56), accent, 0.09);
-                let border = lerp_color(Color32::from_rgb(46, 50, 59), accent, 0.08);
-                let selected = lerp_color(Color32::from_rgb(25, 28, 34), accent, 0.22);
-                let muted = lerp_color(Color32::from_rgb(146, 152, 166), accent, 0.06);
-                let glass_rim =
-                    Color32::from_rgba_unmultiplied(border.r(), border.g(), border.b(), 90);
+                let surface_lowest = lerp_color(Color32::from_rgb(11, 13, 17), accent, 0.025);
+                let surface_low = lerp_color(Color32::from_rgb(19, 21, 26), accent, 0.038);
+                let surface = lerp_color(Color32::from_rgb(24, 27, 33), accent, 0.048);
+                let surface_high = lerp_color(Color32::from_rgb(33, 37, 45), accent, 0.065);
+                let surface_highest = lerp_color(Color32::from_rgb(43, 48, 58), accent, 0.088);
+                let primary_container = lerp_color(surface_low, accent, 0.24);
+                let on_primary_container = lerp_color(accent, Color32::WHITE, 0.58);
+                let secondary_container = lerp_color(surface_high, Color32::from_rgb(120, 150, 180), 0.14);
+                let tertiary_container = lerp_color(surface_high, Color32::from_rgb(168, 130, 232), 0.18);
+                let border = lerp_color(Color32::from_rgb(48, 52, 62), accent, 0.08);
+                let muted = lerp_color(Color32::from_rgb(148, 154, 168), accent, 0.06);
+                let glass_rim = with_alpha(border, 95);
                 Self {
                     style,
                     playful_motion,
-                    shell,
-                    panel,
-                    header,
-                    elevated,
+                    shell: surface_lowest,
+                    panel: surface,
+                    content_surface: surface,
+                    header: surface_high,
+                    elevated: surface_highest,
+                    surface_lowest,
+                    surface_low,
+                    surface,
+                    surface_high,
+                    surface_highest,
+                    primary_container,
+                    on_primary_container,
+                    secondary_container,
+                    tertiary_container,
                     border,
                     glass_rim,
-                    glass_pill: header,
+                    glass_pill: surface_high,
                     text: Color32::from_rgb(237, 239, 244),
                     muted,
                     accent,
                     primary: accent,
                     on_primary,
-                    selected,
+                    selected: primary_container,
                     success: Color32::from_rgb(98, 204, 146),
                     danger: Color32::from_rgb(235, 102, 118),
                 }
             }
             UiThemeStyle::LiquidGlass => {
-                let shell = lerp_color(Color32::from_rgb(10, 14, 21), accent, 0.045);
-                let panel_rgb = lerp_color(Color32::from_rgb(20, 26, 36), accent, 0.055);
-                let header_rgb = lerp_color(Color32::from_rgb(30, 39, 53), accent, 0.08);
-                let elevated_rgb = lerp_color(Color32::from_rgb(40, 52, 70), accent, 0.10);
-                let panel = with_alpha(panel_rgb, 152);
-                let header = with_alpha(header_rgb, 166);
-                let elevated = with_alpha(elevated_rgb, 204);
-                let border = with_alpha(
-                    lerp_color(Color32::from_rgb(185, 208, 238), accent, 0.20),
-                    68,
-                );
+                // HIG: content layers stay opaque high-contrast surfaces; only floating navigation uses glass.
+                let shell = lerp_color(Color32::from_rgb(10, 13, 19), accent, 0.03);
+                let content_surface = lerp_color(Color32::from_rgb(20, 24, 32), accent, 0.025);
+                let header = lerp_color(Color32::from_rgb(29, 34, 44), accent, 0.04);
+                let elevated = lerp_color(Color32::from_rgb(40, 47, 60), accent, 0.055);
+                let border = lerp_color(Color32::from_rgb(56, 65, 82), accent, 0.08);
                 let glass_rim = with_alpha(
                     lerp_color(Color32::from_rgb(240, 248, 255), accent, 0.22),
-                    72,
+                    88,
                 );
                 let glass_pill =
-                    with_alpha(lerp_color(Color32::from_rgb(28, 38, 54), accent, 0.12), 186);
-                let selected =
-                    with_alpha(lerp_color(Color32::from_rgb(28, 42, 60), accent, 0.30), 210);
+                    with_alpha(lerp_color(Color32::from_rgb(26, 34, 48), accent, 0.10), 184);
+                let selected = lerp_color(content_surface, accent, 0.24);
                 let primary = lerp_color(accent, Color32::WHITE, 0.08);
                 Self {
                     style,
                     playful_motion,
                     shell,
-                    panel,
+                    panel: content_surface,
+                    content_surface,
                     header,
                     elevated,
+                    surface_lowest: shell,
+                    surface_low: lerp_color(shell, content_surface, 0.5),
+                    surface: content_surface,
+                    surface_high: header,
+                    surface_highest: elevated,
+                    primary_container: selected,
+                    on_primary_container: lerp_color(accent, Color32::WHITE, 0.60),
+                    secondary_container: header,
+                    tertiary_container: elevated,
                     border,
                     glass_rim,
                     glass_pill,
                     text: Color32::from_rgb(244, 247, 252),
-                    muted: Color32::from_rgb(168, 180, 200),
+                    muted: Color32::from_rgb(164, 175, 194),
                     accent,
                     primary,
                     on_primary,
@@ -153,11 +190,62 @@ impl ThemePalette {
                     danger: Color32::from_rgb(242, 108, 126),
                 }
             }
+            UiThemeStyle::ProStudio => {
+                // Neutral precision dark elevation ladder (#090A0C -> #101215 -> #16181D -> #1D2027).
+                let l0 = Color32::from_rgb(9, 10, 12);
+                let l1 = Color32::from_rgb(16, 18, 21);
+                let l2 = Color32::from_rgb(22, 24, 29);
+                let l3 = Color32::from_rgb(29, 32, 39);
+                let border = Color32::from_rgb(42, 46, 56);
+                let muted = Color32::from_rgb(142, 149, 162);
+                let restrained_accent = lerp_color(accent, Color32::from_rgb(104, 156, 224), 0.35);
+                let pro_on_primary = if contrast_ratio(dark_ink, restrained_accent)
+                    >= contrast_ratio(Color32::WHITE, restrained_accent)
+                {
+                    dark_ink
+                } else {
+                    Color32::WHITE
+                };
+                let selected = lerp_color(l2, restrained_accent, 0.20);
+                Self {
+                    style,
+                    playful_motion,
+                    shell: l0,
+                    panel: l1,
+                    content_surface: l1,
+                    header: l2,
+                    elevated: l3,
+                    surface_lowest: l0,
+                    surface_low: l1,
+                    surface: l1,
+                    surface_high: l2,
+                    surface_highest: l3,
+                    primary_container: selected,
+                    on_primary_container: lerp_color(restrained_accent, Color32::WHITE, 0.55),
+                    secondary_container: l2,
+                    tertiary_container: l3,
+                    border,
+                    glass_rim: border,
+                    glass_pill: l2,
+                    text: Color32::from_rgb(232, 235, 240),
+                    muted,
+                    accent: restrained_accent,
+                    primary: restrained_accent,
+                    on_primary: pro_on_primary,
+                    selected,
+                    success: Color32::from_rgb(86, 194, 138),
+                    danger: Color32::from_rgb(226, 98, 108),
+                }
+            }
         }
     }
 
     pub fn is_glass(self) -> bool {
         self.style == UiThemeStyle::LiquidGlass
+    }
+
+    pub fn is_pro_studio(self) -> bool {
+        self.style == UiThemeStyle::ProStudio
     }
 }
 
@@ -279,6 +367,76 @@ impl SpringConfig {
         stiffness: 350.0,
         damping: 22.0,
     };
+
+    pub const SPATIAL: Self = Self {
+        stiffness: 420.0,
+        damping: 26.0,
+    };
+
+    pub const EFFECTS: Self = Self {
+        stiffness: 380.0,
+        damping: 39.0,
+    };
+}
+
+pub(crate) fn morph_corner_radius(t: f32, pill_r: f32, square_r: f32) -> u8 {
+    let clamped = t.clamp(0.0, 1.0);
+    (pill_r + (square_r - pill_r) * clamped)
+        .round()
+        .clamp(2.0, 28.0) as u8
+}
+
+#[allow(dead_code)]
+pub(crate) fn concentric_radius(outer_r: f32, padding: f32) -> f32 {
+    (outer_r - padding).max(4.0)
+}
+
+pub(crate) fn containment_group(
+    ui: &mut Ui,
+    _id_salt: &str,
+    rows: &mut [Box<dyn FnOnce(&mut Ui) + '_>],
+) {
+    let p = palette();
+    let count = rows.len();
+    if count == 0 {
+        return;
+    }
+    let outer = if p.is_pro_studio() { 8u8 } else { 14u8 };
+    let inner = if p.is_pro_studio() { 2u8 } else { 4u8 };
+    let row_fill = if p.is_pro_studio() {
+        p.surface_high
+    } else {
+        p.surface_low
+    };
+    let stroke_col = if p.is_pro_studio() {
+        p.border
+    } else {
+        with_alpha(p.border, 70)
+    };
+    let old_spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for (idx, draw_row) in rows.iter_mut().enumerate() {
+        let top_r = if idx == 0 { outer } else { inner };
+        let bot_r = if idx + 1 == count { outer } else { inner };
+        let corners = CornerRadius {
+            nw: top_r,
+            ne: top_r,
+            sw: bot_r,
+            se: bot_r,
+        };
+        let frame = egui::Frame::new()
+            .fill(row_fill)
+            .stroke(Stroke::new(1.0, stroke_col))
+            .corner_radius(corners)
+            .inner_margin(egui::Margin::symmetric(12, 8));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // SAFETY: each closure is invoked once by replacing it with a no-op via mem::replace.
+            let f = std::mem::replace(draw_row, Box::new(|_| {}));
+            f(ui);
+        });
+    }
+    ui.spacing_mut().item_spacing.y = old_spacing;
 }
 
 #[derive(Clone, Copy)]
@@ -408,23 +566,25 @@ pub(crate) fn paint_glass_sheen(painter: &egui::Painter, rect: Rect, radius: u8)
 
 pub(crate) fn dock_panel_frame() -> egui::Frame {
     let p = palette();
-    if p.is_glass() {
+    if p.is_pro_studio() {
         egui::Frame::new()
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(16)
-            .outer_margin(5)
+            .fill(p.content_surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(6)
+            .outer_margin(3)
+            .inner_margin(9)
+    } else if p.is_glass() {
+        // HIG: content-layer panels stay crisp opaque surfaces, never blurred glass behind text.
+        egui::Frame::new()
+            .fill(p.content_surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(14)
+            .outer_margin(4)
             .inner_margin(10)
-            .shadow(Shadow {
-                offset: [0, 8],
-                blur: 22,
-                spread: 0,
-                color: Color32::from_black_alpha(105),
-            })
     } else {
         egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, with_alpha(p.border, 110)))
+            .fill(p.content_surface)
+            .stroke(Stroke::new(1.0, with_alpha(p.border, 105)))
             .corner_radius(14)
             .outer_margin(4)
             .inner_margin(10)
@@ -437,16 +597,7 @@ pub(crate) fn show_dock_panel<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    panel.frame(frame).show(ui, |ui| {
-        crate::glass::frosted_contents(
-            ui,
-            frame,
-            true,
-            crate::glass::GlassVariant::DockPanel,
-            None,
-            add_contents,
-        )
-    })
+    panel.frame(frame).show(ui, add_contents)
 }
 
 pub(crate) fn show_floating_pill<R>(
@@ -467,10 +618,22 @@ pub(crate) fn show_floating_pill<R>(
                 spread: 0,
                 color: Color32::from_black_alpha(120),
             })
-    } else {
+    } else if p.is_pro_studio() {
         egui::Frame::new()
             .fill(p.header)
-            .stroke(Stroke::new(1.0, with_alpha(p.border, 140)))
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .shadow(Shadow {
+                offset: [0, 4],
+                blur: 10,
+                spread: 0,
+                color: Color32::from_black_alpha(90),
+            })
+    } else {
+        egui::Frame::new()
+            .fill(p.surface_high)
+            .stroke(Stroke::new(1.0, with_alpha(p.border, 130)))
             .corner_radius(18)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .shadow(Shadow {
@@ -490,7 +653,7 @@ pub(crate) fn show_floating_pill<R>(
             add_contents,
         )
     });
-    if !p.is_glass() && source.is_some() {
+    if !p.is_glass() && !p.is_pro_studio() && source.is_some() {
         paint_glass_sheen(ui.painter(), result.response.rect, 18);
     }
     result
@@ -498,31 +661,27 @@ pub(crate) fn show_floating_pill<R>(
 
 pub(crate) fn modal_card_frame() -> egui::Frame {
     let p = palette();
-    if p.is_glass() {
-        egui::Frame::new()
-            .fill(with_alpha(p.panel, 232))
-            .stroke(Stroke::new(1.2, p.glass_rim))
-            .corner_radius(22)
-            .inner_margin(16)
-            .shadow(Shadow {
-                offset: [0, 14],
-                blur: 32,
-                spread: 0,
-                color: Color32::from_black_alpha(150),
-            })
-    } else {
-        egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, with_alpha(p.accent, 90)))
-            .corner_radius(20)
-            .inner_margin(16)
-            .shadow(Shadow {
-                offset: [0, 12],
-                blur: 28,
-                spread: 0,
-                color: Color32::from_black_alpha(135),
-            })
-    }
+    let radius = if p.is_pro_studio() { 10 } else { 20 };
+    egui::Frame::new()
+        .fill(p.content_surface)
+        .stroke(Stroke::new(
+            1.0,
+            if p.is_glass() {
+                p.border
+            } else if p.is_pro_studio() {
+                p.border
+            } else {
+                with_alpha(p.accent, 90)
+            },
+        ))
+        .corner_radius(radius)
+        .inner_margin(16)
+        .shadow(Shadow {
+            offset: [0, 12],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(145),
+        })
 }
 
 pub(crate) fn configure_editor_style(ctx: &egui::Context) {
@@ -607,32 +766,42 @@ pub(crate) fn sync_editor_style(ctx: &egui::Context, settings: &EditorSettings) 
         .text_styles
         .insert(egui::TextStyle::Button, egui::FontId::proportional(13.5));
 
-    let widget_radius = if p.is_glass() { 11 } else { 10 };
-    let window_radius = if p.is_glass() { 18 } else { 14 };
+    let widget_radius = if p.is_pro_studio() {
+        5
+    } else if p.is_glass() {
+        11
+    } else {
+        10
+    };
+    let window_radius = if p.is_pro_studio() {
+        8
+    } else if p.is_glass() {
+        16
+    } else {
+        14
+    };
 
     let visuals = &mut style.visuals;
     visuals.panel_fill = p.shell;
-    visuals.window_fill = if p.is_glass() {
-        with_alpha(p.panel, 224)
-    } else {
-        p.panel
-    };
+    visuals.window_fill = p.content_surface;
     visuals.window_corner_radius = CornerRadius::same(window_radius);
-    visuals.window_stroke = Stroke::new(1.0, if p.is_glass() { p.glass_rim } else { p.border });
+    visuals.window_stroke = Stroke::new(1.0, p.border);
     visuals.window_shadow = Shadow {
         offset: [0, 10],
         blur: 24,
         spread: 0,
         color: Color32::from_black_alpha(if p.is_glass() { 130 } else { 95 }),
     };
-    visuals.menu_corner_radius = CornerRadius::same(if p.is_glass() { 16 } else { 12 });
+    visuals.menu_corner_radius = CornerRadius::same(if p.is_pro_studio() {
+        6
+    } else if p.is_glass() {
+        14
+    } else {
+        12
+    });
     visuals.faint_bg_color = p.header;
     visuals.extreme_bg_color = p.shell;
-    visuals.text_edit_bg_color = Some(if p.is_glass() {
-        with_alpha(p.shell, 200)
-    } else {
-        p.shell
-    });
+    visuals.text_edit_bg_color = Some(p.shell);
     visuals.code_bg_color = p.shell;
     visuals.override_text_color = Some(p.text);
     visuals.weak_text_color = Some(p.muted);
@@ -641,8 +810,8 @@ pub(crate) fn sync_editor_style(ctx: &egui::Context, settings: &EditorSettings) 
     visuals.collapsing_header_frame = true;
     visuals.indent_has_left_vline = false;
 
-    let subtle_border = if p.is_glass() {
-        p.glass_rim
+    let subtle_border = if p.is_pro_studio() {
+        p.border
     } else {
         with_alpha(p.border, 210)
     };
@@ -705,6 +874,19 @@ pub(crate) fn draw_tonal_button(
     min_size: Vec2,
 ) -> Response {
     crate::theme_widgets::draw_tonal_button(ui, icon, label, min_size)
+}
+
+#[allow(dead_code)]
+pub(crate) fn draw_split_button(
+    ui: &mut Ui,
+    id_salt: &str,
+    icon: Option<Icon>,
+    label: &str,
+    menu_open: &mut bool,
+    min_size: Vec2,
+    menu_contents: impl FnOnce(&mut Ui),
+) -> (Response, bool) {
+    crate::theme_widgets::draw_split_button(ui, id_salt, icon, label, menu_open, min_size, menu_contents)
 }
 
 pub(crate) use crate::theme_widgets::{

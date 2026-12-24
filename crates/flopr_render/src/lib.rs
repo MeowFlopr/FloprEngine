@@ -12,7 +12,9 @@ mod shape2d;
 mod texture;
 mod tilemap_mesh;
 mod types;
+mod ui_loading;
 mod ui_pass;
+mod ui_widgets;
 
 pub use types::{
     EditorCameraOverride, LoadingOverlayState, OffscreenTarget, RenderError, RenderOptions,
@@ -43,12 +45,20 @@ use std::num::NonZeroU64;
 use texture::TextureCache;
 use tilemap_mesh::TileMapChunkCache;
 use types::{CameraUniform, DrawBatch, GpuMeshBuffers, GpuTtfFont, UiBatchTex, Vertex};
-use ui_pass::{build_loading_overlay_geometry, build_ui_geometry};
+use ui_loading::build_loading_overlay_geometry;
+use ui_pass::build_ui_geometry;
 use wgpu::util::DeviceExt;
 
 pub struct VideoCaptureTarget {
     target: OffscreenTarget,
     staging: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+}
+
+pub struct PendingRgbaCapture {
+    rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     width: u32,
     height: u32,
     padded_bytes_per_row: u32,
@@ -210,14 +220,27 @@ impl SceneRenderer {
     }
 
     pub fn new_headless() -> Result<(wgpu::Device, wgpu::Queue, Self), RenderError> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .map_err(|_| RenderError::NoAdapter)?;
+        #[cfg(windows)]
+        let backend_order = [wgpu::Backends::DX12, wgpu::Backends::PRIMARY];
+        #[cfg(not(windows))]
+        let backend_order = [wgpu::Backends::PRIMARY];
+
+        let mut adapter = None;
+        for backends in backend_order {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            if let Ok(found) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            })) {
+                adapter = Some(found);
+                break;
+            }
+        }
+        let adapter = adapter.ok_or(RenderError::NoAdapter)?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("flopr_headless_device"),
@@ -246,6 +269,16 @@ impl SceneRenderer {
 
     pub fn last_3d_batch_stats(&self) -> (u32, u32) {
         self.renderer_3d.last_3d_batch_stats()
+    }
+
+    pub fn gltf_material_slots(&self, asset_path: &str) -> Option<Vec<(usize, String)>> {
+        self.renderer_3d.meshes.get_asset(asset_path).map(|a| {
+            a.materials
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (i, m.name.clone()))
+                .collect()
+        })
     }
 
     pub fn clear_all_caches(&mut self) {
@@ -355,6 +388,11 @@ impl SceneRenderer {
         let project_root = world.project_root.as_deref();
         let pack = world.asset_pack.as_deref();
         let depth_view = self.depth_view.as_ref().unwrap();
+
+        if !world.active_render_target_cameras().is_empty() {
+            self.renderer_3d
+                .render_render_targets(device, queue, world, &mut self.textures);
+        }
 
         // INVARIANT: 2D and 3D render spaces are strictly isolated; `Mode3D` bypasses all 2D passes.
         if is_3d {
@@ -755,19 +793,16 @@ impl SceneRenderer {
         }
     }
 
-    pub fn render_to_rgba_into(
+    fn submit_capture_readback(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         world: &EngineWorld,
         capture: &VideoCaptureTarget,
         options: RenderOptions,
-        out_rgba: &mut Vec<u8>,
-    ) -> Result<(), RenderError> {
+    ) -> PendingRgbaCapture {
         let w = capture.width;
         let h = capture.height;
-        let unpadded_bytes_per_row = w * 4;
-
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("flopr_capture_encoder"),
         });
@@ -803,27 +838,98 @@ impl SceneRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
-        rx.recv()
-            .map_err(|_| RenderError::BufferMap)?
-            .map_err(|_| RenderError::BufferMap)?;
+        PendingRgbaCapture {
+            rx,
+            width: w,
+            height: h,
+            padded_bytes_per_row: capture.padded_bytes_per_row,
+        }
+    }
 
+    fn read_mapped_capture_rgba(
+        capture: &VideoCaptureTarget,
+        width: u32,
+        height: u32,
+        padded_bytes_per_row: u32,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(), RenderError> {
+        let unpadded_bytes_per_row = width * 4;
+        let slice = capture.staging.slice(..);
         let data = slice
             .get_mapped_range()
             .map_err(|_| RenderError::BufferMap)?;
         out_rgba.clear();
-        out_rgba.reserve((unpadded_bytes_per_row * h) as usize);
-        for row in 0..h as usize {
-            let start = row * capture.padded_bytes_per_row as usize;
+        out_rgba.reserve((unpadded_bytes_per_row * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_bytes_per_row as usize;
             let end = start + unpadded_bytes_per_row as usize;
             out_rgba.extend_from_slice(&data[start..end]);
         }
         drop(data);
         capture.staging.unmap();
         Ok(())
+    }
+
+    pub fn start_rgba_capture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &EngineWorld,
+        capture: &VideoCaptureTarget,
+        options: RenderOptions,
+    ) -> PendingRgbaCapture {
+        self.submit_capture_readback(device, queue, world, capture, options)
+    }
+
+    pub fn poll_rgba_capture(
+        &self,
+        device: &wgpu::Device,
+        capture: &VideoCaptureTarget,
+        pending: &PendingRgbaCapture,
+        out_rgba: &mut Vec<u8>,
+    ) -> Option<Result<(), RenderError>> {
+        let _ = device.poll(wgpu::PollType::Poll);
+        match pending.rx.try_recv() {
+            Ok(Ok(())) => Some(Self::read_mapped_capture_rgba(
+                capture,
+                pending.width,
+                pending.height,
+                pending.padded_bytes_per_row,
+                out_rgba,
+            )),
+            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err(RenderError::BufferMap))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    pub fn render_to_rgba_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &EngineWorld,
+        capture: &VideoCaptureTarget,
+        options: RenderOptions,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(), RenderError> {
+        let pending = self.submit_capture_readback(device, queue, world, capture, options);
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        pending
+            .rx
+            .recv()
+            .map_err(|_| RenderError::BufferMap)?
+            .map_err(|_| RenderError::BufferMap)?;
+        Self::read_mapped_capture_rgba(
+            capture,
+            pending.width,
+            pending.height,
+            pending.padded_bytes_per_row,
+            out_rgba,
+        )
     }
 
     pub fn render_to_png(
@@ -848,7 +954,7 @@ impl SceneRenderer {
         Ok(png_bytes)
     }
 
-    pub fn warmup_world_textures(
+    pub fn warmup_world_2d_and_ui(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -892,6 +998,21 @@ impl SceneRenderer {
                     sprite.uv_scale != [1.0, 1.0],
                 );
             }
+            if let Some(shader_path) = sprite
+                .shader
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.shaders.ensure_loaded(
+                    device,
+                    &self.pipeline_layout,
+                    self.target_format,
+                    world,
+                    shader_path,
+                    sprite.blend_mode,
+                );
+            }
         }
         for tilemap in world.ecs.query::<&TileMap2D>().iter() {
             if let Some(path) = tilemap
@@ -933,11 +1054,6 @@ impl SceneRenderer {
                     texture: Some(tex),
                     pixel_art,
                     ..
-                }
-                | UiKind::Button {
-                    texture: Some(tex),
-                    pixel_art,
-                    ..
                 } => {
                     let path = tex.trim();
                     if !path.is_empty() {
@@ -952,9 +1068,54 @@ impl SceneRenderer {
                         );
                     }
                 }
+                UiKind::Button {
+                    texture,
+                    pixel_art,
+                    font,
+                    ..
+                } => {
+                    if let Some(tex) = texture {
+                        let path = tex.trim();
+                        if !path.is_empty() {
+                            self.textures.ensure_loaded_ex(
+                                device,
+                                queue,
+                                project_root,
+                                pack,
+                                Some(path),
+                                *pixel_art,
+                                false,
+                            );
+                        }
+                    }
+                    let _ = ui_pass::resolve_ttf_font(world, &mut self.ttf_fonts, font.as_deref());
+                }
+                UiKind::Label { font, .. } => {
+                    let _ = ui_pass::resolve_ttf_font(world, &mut self.ttf_fonts, font.as_deref());
+                }
                 _ => {}
             }
         }
+    }
+
+    pub fn warmup_world_3d(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &EngineWorld,
+    ) {
+        self.renderer_3d
+            .warmup_world(device, queue, world, &mut self.textures);
+    }
+
+    pub fn warmup_world_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &EngineWorld,
+    ) {
+        self.warmup_world_2d_and_ui(device, queue, world);
+        self.warmup_world_3d(device, queue, world);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1372,6 +1533,18 @@ fn compute_camera(
                 let proj = perspective(fov_deg.to_radians(), aspect, 0.1, 500.0);
                 (proj * view, cam.clear_color, true, [0.0, 0.0], None, full_vp)
             }
+            CameraMode::Ortho3D {
+                ortho_height,
+                target,
+            } => {
+                let eye = Vec3::from_array(tr.position);
+                let tgt = Vec3::from_array(target);
+                let view = look_at_mat4(eye, tgt, Vec3::Y);
+                let half_h = (ortho_height * 0.5).max(0.1);
+                let half_w = half_h * aspect;
+                let proj = orthographic(-half_w, half_w, -half_h, half_h, cam.near.max(0.02), cam.far.max(cam.near.max(0.02) + 1.0));
+                (proj * view, cam.clear_color, true, [0.0, 0.0], None, full_vp)
+            }
         };
     }
 
@@ -1561,14 +1734,32 @@ fn build_scene_geometry(
         )>()
         .iter()
     {
+        let col = col.filter(|_| options.show_colliders && !is_3d);
+        let particles = particles.filter(|em| !em.particles.is_empty());
+        if sprite.is_none()
+            && shape2d.is_none()
+            && tilemap.is_none()
+            && particles.is_none()
+            && mesh.is_none()
+            && col.is_none()
+        {
+            continue;
+        }
         if !world.is_entity_active_in_hierarchy(meta.id) {
             continue;
         }
         let Some(&entity) = world.id_to_entity.get(&meta.id) else {
             continue;
         };
-        let model = world.world_matrix(meta.id);
-        let wt = world.world_transform(meta.id);
+        // Keep the original root scale signs and the full (possibly sheared)
+        // child matrix without walking the same parent chain twice.
+        let (model, wt) = if meta.parent.is_some_and(|id| world.id_to_entity.contains_key(&id)) {
+            let model = world.world_matrix(meta.id);
+            (model, flopr_core::Transform::from_matrix(model))
+        } else {
+            let wt = world.world_transform(meta.id);
+            (wt.matrix(), wt)
+        };
         if let Some(m) = mesh {
             meshes.push((meta.id, model, m.clone()));
         }
@@ -1604,9 +1795,7 @@ fn build_scene_geometry(
                 model,
             });
         }
-        if let Some(em) = particles
-            && !em.particles.is_empty()
-        {
+        if let Some(em) = particles {
             items_2d.push(DrawItem2D::Particles {
                 id: meta.id,
                 entity,
@@ -1767,8 +1956,8 @@ fn build_scene_geometry(
                     let th = tilemap.tile_size[1];
                     let cx = (min_c as f32 + max_c as f32 + 1.0) * 0.5 * tw;
                     let cy = (min_r as f32 + max_r as f32 + 1.0) * 0.5 * th;
-                    let w_span = (max_c - min_c + 1) as f32 * tw;
-                    let h_span = (max_r - min_r + 1) as f32 * th;
+                    let w_span = (max_c.abs_diff(min_c) as f32 + 1.0) * tw;
+                    let h_span = (max_r.abs_diff(min_r) as f32 + 1.0) * th;
                     let sel_m = *model * Mat4::from_translation(Vec3::new(cx, cy, 0.0));
                     selected_sprites.push((sel_m, [w_span, h_span], [0.5, 0.5]));
                 }
@@ -1930,6 +2119,52 @@ mod tests {
     use image::{ImageBuffer, Rgba};
 
     #[test]
+    fn parented_sprite_and_extreme_tile_selection_offscreen() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut world = EngineWorld::new();
+        let mut parent = EntityData::new_empty(0, "Pivot");
+        parent.transform.position = [20.0, 0.0, 0.0];
+        parent.transform.scale = [-2.0, 1.0, 1.0];
+        let parent_id = world.spawn_from_data(parent);
+
+        let mut child = EntityData::new_empty(0, "Child");
+        child.parent = Some(parent_id);
+        child.transform.position = [4.0, 0.0, 0.0];
+        child.sprite = Some(Sprite2D {
+            size: [4.0; 2],
+            color: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        world.spawn_from_data(child);
+
+        let mut map = EntityData::new_empty(0, "Sparse map");
+        let mut tiles = TileMap2D::default();
+        tiles.tiles.insert((i32::MIN, i32::MIN), 0);
+        tiles.tiles.insert((i32::MAX, i32::MAX), 1);
+        map.tilemap = Some(tiles);
+        let map_id = world.spawn_from_data(map);
+        let png = renderer
+            .render_to_png(
+                &device,
+                &queue,
+                &world,
+                64,
+                64,
+                RenderOptions {
+                    selected_entity_id: Some(map_id),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        let child_pixel = image.get_pixel(44, 32).0;
+        assert!(child_pixel[0] > 200 && child_pixel[1] < 40, "{child_pixel:?}");
+        assert!(image.get_pixel(36, 32).0[0] < 100);
+    }
+
+    #[test]
     fn renders_textured_spritesheet_offscreen() {
         let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
             return;
@@ -2026,6 +2261,10 @@ mod tests {
                 max: 100.0,
                 fill_color: [0.3, 0.9, 0.4, 1.0],
                 bg_color: [0.2, 0.2, 0.25, 0.9],
+                trail_value: None,
+                trail_color: [0.95, 0.90, 0.78, 0.85],
+                segments: 0,
+                slant_deg: 0.0,
             },
             layer: 0,
             visible: true,
@@ -2792,6 +3031,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             focus_color: None,
             ui_scale: 1.0,
             transition_ms: 0,
+            ..Default::default()
         });
         world.spawn_from_data(panel);
 
@@ -2846,6 +3086,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             focus_color: None,
             ui_scale: 1.0,
             transition_ms: 0,
+            ..Default::default()
         });
         let btn_id = world.spawn_from_data(btn);
         world.focused_ui_id = Some(btn_id);
@@ -2951,6 +3192,50 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         assert!(corner[0] < 35 && corner[1] < 35 && corner[2] < 45);
         let center = decoded.get_pixel(320, 158).0;
         assert!(center[0] > corner[0] || center[1] > corner[1] || center[2] > corner[2]);
+    }
+
+    #[test]
+    fn loading_overlay_all_animation_styles_render_headless() {
+        let Ok((device, queue, mut renderer)) = SceneRenderer::new_headless() else {
+            return;
+        };
+        let world = EngineWorld::new();
+        for style in [
+            flopr_core::StartupAnimationStyle::MorphingEmblem,
+            flopr_core::StartupAnimationStyle::MinimalSweep,
+            flopr_core::StartupAnimationStyle::CinematicFade,
+            flopr_core::StartupAnimationStyle::None,
+        ] {
+            for logo_mode in [
+                flopr_core::StartupLogoMode::EngineLogo,
+                flopr_core::StartupLogoMode::None,
+            ] {
+                let mut cfg = flopr_core::StartupConfig::default();
+                cfg.animation_style = style;
+                cfg.logo_mode = logo_mode;
+                cfg.subtitle = Some(String::from("Initializing"));
+                let state = LoadingOverlayState {
+                    config: &cfg,
+                    title: "Flopr",
+                    stage_label: "Loading...",
+                    progress: 0.42,
+                    elapsed: 0.75,
+                    overlay_alpha: 1.0,
+                    clear_background: true,
+                };
+                let png = renderer
+                    .render_loading_overlay_to_png(&device, &queue, &world, 640, 360, &state)
+                    .unwrap();
+                let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+                assert_eq!(decoded.dimensions(), (640, 360));
+                let first = decoded.get_pixel(0, 0).0;
+                let has_variation = decoded.pixels().any(|p| p.0 != first);
+                assert!(
+                    has_variation,
+                    "expected non-blank frame for {style:?} / {logo_mode:?}"
+                );
+            }
+        }
     }
 
     #[test]

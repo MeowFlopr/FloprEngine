@@ -163,8 +163,10 @@ pub fn group(path: &Path) -> Option<Group> {
     }
     let path_text = path.to_str()?.replace('\\', "/");
     match path_text.as_str() {
-        "Flopr.exe" | "LICENSE" => Some(Group::Core),
-        "flopr_player.exe" => Some(Group::Player),
+        "Flopr.exe" | "flopr-build.json" | "LICENSE" => Some(Group::Core),
+        "flopr_player.exe" | "libflopr_player.so" | "flopr_player.js" | "flopr_player_bg.wasm" => {
+            Some(Group::Player)
+        }
         "flopr_mcp.exe" | "flopr_setup.exe" => Some(Group::Mcp),
         p if (path.starts_with("skills/flopr-engine")
             || path.starts_with("skills/flopr-engine-dev"))
@@ -202,6 +204,7 @@ fn collect_files(root: &Path, directory: &Path, result: &mut Vec<PathBuf>) -> io
 pub fn pack(stub: &Path, root: &Path, output: &Path) -> io::Result<()> {
     let mut paths = [
         "Flopr.exe",
+        "flopr-build.json",
         "LICENSE",
         "flopr_player.exe",
         "flopr_mcp.exe",
@@ -209,6 +212,11 @@ pub fn pack(stub: &Path, root: &Path, output: &Path) -> io::Result<()> {
     ]
     .map(PathBuf::from)
     .to_vec();
+    for optional in ["libflopr_player.so", "flopr_player.js", "flopr_player_bg.wasm"] {
+        if root.join(optional).is_file() {
+            paths.push(PathBuf::from(optional));
+        }
+    }
     collect_files(root, Path::new("projects"), &mut paths)?;
     for skill in ["skills/flopr-engine", "skills/flopr-engine-dev"] {
         collect_files(root, Path::new(skill), &mut paths)?;
@@ -396,6 +404,7 @@ mod tests {
         let stub = root.join("stub.exe");
         fs::write(&stub, b"MZ-STUB-BYTES").unwrap();
         fs::write(dist.join("Flopr.exe"), b"CORE-EDITOR-DATA-123456").unwrap();
+        fs::write(dist.join("flopr-build.json"), b"{}").unwrap();
         fs::write(dist.join("LICENSE"), b"MIT License").unwrap();
         fs::write(dist.join("flopr_player.exe"), b"PLAYER-BIN").unwrap();
         fs::write(dist.join("flopr_mcp.exe"), b"MCP-BIN").unwrap();
@@ -409,7 +418,7 @@ mod tests {
 
         let mut bundle = Bundle::open(&packaged).unwrap();
         let sizes = bundle.group_sizes();
-        assert_eq!(sizes.core, 23 + 11);
+        assert_eq!(sizes.core, 23 + 11 + 2);
         assert_eq!(sizes.player, 10);
         assert_eq!(sizes.demo, 15 + 15);
         assert_eq!(sizes.mcp, 7 + 9 + 7);

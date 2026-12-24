@@ -2,6 +2,7 @@
 
 mod api;
 mod api3d;
+mod api3d_proc;
 mod api_cinematics;
 mod api_gameplay;
 mod convert;
@@ -14,8 +15,8 @@ pub use api::rhai_api_reference;
 use api::register_api;
 use convert::script_value_to_dynamic;
 use flopr_core::{
-    AnimationPlayer, Camera, CameraMode, EngineWorld, EntityMeta, ExtraScripts, LogLevel, Mesh3D,
-    Script, ScriptValue, Sprite2D, SpriteAnimation, Transform, Velocity,
+    AnimationPlayer, Billboard3D, Camera, CameraMode, EngineWorld, EntityMeta, ExtraScripts,
+    LogLevel, Mesh3D, Script, ScriptValue, Sprite2D, SpriteAnimation, Transform, Velocity,
 };
 use module_resolver::{ModuleSourceContext, ProjectModuleResolver};
 use rhai::{AST, Dynamic, Engine, Map, Scope};
@@ -25,7 +26,24 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+use std::time::{Duration, SystemTime};
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+struct Instant;
+
+#[cfg(target_arch = "wasm32")]
+impl Instant {
+    fn now() -> Self {
+        Self
+    }
+
+    fn duration_since(&self, _earlier: Self) -> Duration {
+        Duration::ZERO
+    }
+}
 
 struct CachedScript {
     ast: AST,
@@ -66,6 +84,7 @@ impl ScriptHost {
 
         register_api(&mut engine, Arc::clone(&shared), Arc::clone(&entity_states));
         api3d::register_api_3d(&mut engine, Arc::clone(&shared));
+        api3d_proc::register_api_3d_proc(&mut engine, Arc::clone(&shared));
         api_cinematics::register_api_cinematics(&mut engine, Arc::clone(&shared));
         api_gameplay::register_api_gameplay(&mut engine, Arc::clone(&shared));
 
@@ -129,6 +148,7 @@ impl ScriptHost {
         if let Some(next_scene) = world.pending_scene_load.take() {
             match world.load_scene(&next_scene) {
                 Ok(()) => {
+                    world.queue_audio(flopr_core::AudioCommand::ResetSpatial3D);
                     self.retain_preserved_entities(world);
                     self.reload_if_changed(world);
                 }
@@ -173,6 +193,7 @@ impl ScriptHost {
         if let Some(next_scene) = world.step_scene_transition(dt) {
             match world.load_scene(&next_scene) {
                 Ok(()) => {
+                    world.queue_audio(flopr_core::AudioCommand::ResetSpatial3D);
                     self.retain_preserved_entities(world);
                     self.reload_if_changed(world);
                 }
@@ -201,8 +222,7 @@ impl ScriptHost {
 
     fn sync_module_context(&self, world: &EngineWorld) {
         let mut ctx = self.module_ctx.lock().unwrap();
-        ctx.project_root = world.project_root.clone();
-        ctx.asset_pack = world.asset_pack.clone();
+        ctx.set_sources(&world.project_root, &world.asset_pack);
     }
 
     fn resolve_script_key(world: &EngineWorld, rel: &str) -> PathBuf {
@@ -796,7 +816,7 @@ impl ScriptHost {
             .active_camera()
             .and_then(|(_, c)| match c.mode {
                 CameraMode::Ortho2D { zoom } => Some(zoom),
-                CameraMode::Perspective3D { .. } => None,
+                CameraMode::Perspective3D { .. } | CameraMode::Ortho3D { .. } => None,
             })
             .unwrap_or(1.0);
 
@@ -893,8 +913,11 @@ impl ScriptHost {
         frame.viewport_size = world.viewport_size;
         frame.fullscreen = world.fullscreen;
         frame.vsync = world.vsync;
+        frame.cursor_locked = world.cursor_locked;
+        frame.cursor_visible = world.cursor_visible;
         frame.user_data_dir = world.user_data_dir.clone();
         frame.spawn_queue.clear();
+        frame.proc_mesh_queue.clear();
         frame.spawn_prefabs.clear();
         frame.despawn_ids.clear();
         frame.despawn_names.clear();
@@ -938,29 +961,19 @@ impl ScriptHost {
         if let Some((intensity, duration)) = out.camera_shake {
             world.trigger_camera_shake(intensity, duration);
         }
-        if out.camera_pos_dirty || out.camera_zoom_dirty {
-            let cam_ent = world
-                .ecs
-                .query::<(&EntityMeta, &Camera)>()
-                .iter()
-                .find_map(|(m, c)| {
-                    (c.active && world.is_entity_active_in_hierarchy(m.id)).then_some(m.id)
-                })
-                .and_then(|cid| world.id_to_entity.get(&cid).copied());
-            if let Some(ent) = cam_ent {
-                if out.camera_pos_dirty {
-                    if let Ok(mut tr) = world.ecs.get::<&mut Transform>(ent) {
-                        tr.position[0] = out.camera_pos[0];
-                        tr.position[1] = out.camera_pos[1];
-                    }
-                }
-                if out.camera_zoom_dirty {
-                    if let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent) {
-                        if let CameraMode::Ortho2D { ref mut zoom } = cam.mode {
-                            *zoom = out.camera_zoom.max(0.05);
-                        }
-                    }
-                }
+        if (out.camera_pos_dirty || out.camera_zoom_dirty)
+            && let Some(cid) = world.active_camera_id()
+            && let Some(&ent) = world.id_to_entity.get(&cid)
+        {
+            if out.camera_pos_dirty {
+                let z = world.world_transform(cid).position[2];
+                world.set_camera_world_position(cid, [out.camera_pos[0], out.camera_pos[1], z]);
+            }
+            if out.camera_zoom_dirty
+                && let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent)
+                && let CameraMode::Ortho2D { ref mut zoom } = cam.mode
+            {
+                *zoom = out.camera_zoom.max(0.05);
             }
         }
 
@@ -1014,6 +1027,7 @@ impl ScriptHost {
             || !out.tile_mutations.is_empty()
             || !out.tile_id_mutations.is_empty()
             || !out.spawn_queue.is_empty()
+            || !out.proc_mesh_queue.is_empty()
             || !out.spawn_prefabs.is_empty()
             || (allow_despawn && (!out.despawn_ids.is_empty() || !out.despawn_names.is_empty()));
 
@@ -1076,6 +1090,20 @@ impl ScriptHost {
                         sp.uv_scale = out.uv_scale;
                     }
                 }
+                if let Ok(mut bb) = world.ecs.get::<&mut Billboard3D>(ent) {
+                    if out.color_dirty {
+                        bb.color = out.color;
+                    }
+                    if out.flip_x_dirty {
+                        bb.flip_x = out.flip_x;
+                    }
+                    if out.flip_y_dirty {
+                        bb.flip_y = out.flip_y;
+                    }
+                    if out.frame_dirty {
+                        bb.frame = out.sprite_frame;
+                    }
+                }
             }
             if out.color_dirty {
                 if let Ok(mut m) = world.ecs.get::<&mut Mesh3D>(ent) {
@@ -1102,6 +1130,9 @@ impl ScriptHost {
                 if let Some(sf) = switched_start {
                     if let Ok(mut sp) = world.ecs.get::<&mut Sprite2D>(ent) {
                         sp.frame = sf;
+                    }
+                    if let Ok(mut bb) = world.ecs.get::<&mut Billboard3D>(ent) {
+                        bb.frame = sf;
                     }
                 }
             } else if out.anim_dirty {
@@ -1140,6 +1171,9 @@ impl ScriptHost {
                     if let Ok(mut sp) = world.ecs.get::<&mut Sprite2D>(ent) {
                         sp.frame = sf;
                     }
+                    if let Ok(mut bb) = world.ecs.get::<&mut Billboard3D>(ent) {
+                        bb.frame = sf;
+                    }
                 }
             }
             if out.anim_player_stop_request {
@@ -1160,6 +1194,10 @@ impl ScriptHost {
             {
                 ap.speed = spd;
             }
+        }
+
+        for (mesh_key, mesh_data) in out.proc_mesh_queue {
+            world.register_proc_mesh_3d(mesh_key, mesh_data);
         }
 
         for spawn_data in out.spawn_queue {
@@ -1343,6 +1381,18 @@ impl ScriptHost {
                 UiMutation::SetProgress(name, val, max_v) => {
                     world.set_ui_progress_by_name(&name, val, max_v);
                 }
+                UiMutation::SetProgressTrail(name, val, max_v, trail_v) => {
+                    world.set_ui_progress_trail_by_name(&name, val, max_v, trail_v);
+                }
+                UiMutation::PunchScale(name, scale, duration) => {
+                    world.ui_punch_scale_by_name(&name, scale, duration);
+                }
+                UiMutation::Shake(name, amp_px, duration) => {
+                    world.ui_shake_by_name(&name, amp_px, duration);
+                }
+                UiMutation::Flash(name, color, duration) => {
+                    world.ui_flash_by_name(&name, color, duration);
+                }
                 UiMutation::SetVisible(name, vis) => {
                     world.set_ui_visible_by_name(&name, vis);
                 }
@@ -1366,6 +1416,18 @@ impl ScriptHost {
                 }
                 UiMutation::SetProgressById(id, val, max_v) => {
                     world.set_ui_progress_by_id(id, val, max_v);
+                }
+                UiMutation::SetProgressTrailById(id, val, max_v, trail_v) => {
+                    world.set_ui_progress_trail_by_id(id, val, max_v, trail_v);
+                }
+                UiMutation::PunchScaleById(id, scale, duration) => {
+                    world.ui_punch_scale_by_id(id, scale, duration);
+                }
+                UiMutation::ShakeById(id, amp_px, duration) => {
+                    world.ui_shake_by_id(id, amp_px, duration);
+                }
+                UiMutation::FlashById(id, color, duration) => {
+                    world.ui_flash_by_id(id, color, duration);
                 }
                 UiMutation::SetVisibleById(id, vis) => {
                     world.set_ui_visible_by_id(id, vis);
@@ -1693,6 +1755,10 @@ fn on_trigger(other) {
                 max: 100.0,
                 fill_color: [0.2, 0.9, 0.3, 1.0],
                 bg_color: [0.1, 0.1, 0.1, 1.0],
+                trail_value: None,
+                trail_color: [0.95, 0.90, 0.78, 0.85],
+                segments: 0,
+                slant_deg: 0.0,
             },
             layer: 0,
             visible: true,
@@ -2383,10 +2449,12 @@ fn on_update(dt) {
         assert_eq!(world.globals.get("p_count"), Some(&ScriptValue::Int(1)));
         assert!(world.find_id_by_name("Crate").is_some());
         assert!(world.find_id_by_name("Mgr").is_some());
+        assert!(matches!(world.take_audio_commands().as_slice(), [flopr_core::AudioCommand::ResetSpatial3D]));
 
         host.step_world(&mut world, 1.0 / 60.0);
         assert_eq!(world.globals.get("runs"), Some(&ScriptValue::Int(2)));
         assert!(world.find_id_by_name("OverlayBanner").is_some());
+        assert!(world.take_audio_commands().is_empty());
         assert!(world.find_id_by_name("Crate").is_some());
 
         let _ = fs::remove_dir_all(&dir);
@@ -3234,6 +3302,7 @@ fn on_update(dt) {
 
         host.step_world(&mut world, 0.12);
         assert!(world.find_id_by_name("NextMarker").is_some());
+        assert!(matches!(world.take_audio_commands().as_slice(), [flopr_core::AudioCommand::ResetSpatial3D]));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3378,6 +3447,142 @@ fn on_start() {
             other => panic!("unexpected angle_lerp_deg result: {other:?}"),
         };
         assert!((al - 360.0).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_delta_window_focus_and_cursor_state_work_in_rhai() {
+        let dir = std::env::temp_dir().join("flopr_script_mouse_focus_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(
+            dir.join("scripts/probe.rhai"),
+            r#"
+fn on_start() {
+    set_cursor_locked(true);
+    set_cursor_visible(false);
+    set_global("locked_same", is_cursor_locked());
+    set_global("vis_same", is_cursor_visible());
+}
+fn on_update(dt) {
+    set_global("dx", mouse_delta_x());
+    set_global("dy", mouse_delta_y());
+    set_global("focused", is_window_focused());
+    set_global("lost", is_focus_just_lost());
+    set_global("gained", is_focus_just_gained());
+}
+"#,
+        )
+        .unwrap();
+
+        let mut world = EngineWorld::new();
+        world.project_root = Some(dir.clone());
+        let mut ent = EntityData::new_empty(1, "Probe");
+        ent.script = Some(Script {
+            path: String::from("scripts/probe.rhai"),
+            params: Default::default(),
+        });
+        world.spawn_from_data(ent);
+
+        let mut host = ScriptHost::new();
+        world.input.add_mouse_delta(18.0, -7.5);
+        world.input.set_window_focused(false);
+        host.step_world(&mut world, 1.0 / 60.0);
+
+        assert_eq!(world.globals.get("locked_same"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(world.globals.get("vis_same"), Some(&ScriptValue::Bool(false)));
+        assert_eq!(world.globals.get("dx"), Some(&ScriptValue::Float(18.0)));
+        assert_eq!(world.globals.get("dy"), Some(&ScriptValue::Float(-7.5)));
+        assert_eq!(world.globals.get("focused"), Some(&ScriptValue::Bool(false)));
+        assert_eq!(world.globals.get("lost"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(world.globals.get("gained"), Some(&ScriptValue::Bool(false)));
+        assert!(world.cursor_locked);
+        assert!(!world.cursor_visible);
+
+        world.input.set_window_focused(true);
+        host.step_world(&mut world, 1.0 / 60.0);
+        assert_eq!(world.globals.get("dx"), Some(&ScriptValue::Float(0.0)));
+        assert_eq!(world.globals.get("focused"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(world.globals.get("lost"), Some(&ScriptValue::Bool(false)));
+        assert_eq!(world.globals.get("gained"), Some(&ScriptValue::Bool(true)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_micro_interactions_and_progress_trail_from_rhai() {
+        let dir = std::env::temp_dir().join(format!("flopr_ui_fx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(
+            dir.join("scripts/ui_fx.rhai"),
+            r#"
+fn on_update(dt) {
+    ui_punch_scale("HpBar", 1.3, 0.25);
+    ui_shake("HpBar", 4.0, 0.25);
+    ui_flash("HpBar", [1.0, 0.25, 0.2, 0.9], 0.25);
+    set_ui_progress_trail("HpBar", 35.0, 100.0, 0.72);
+    ui_flash("Badge", 0.95, 0.85, 0.2, 1.0, 0.2);
+}
+"#,
+        )
+        .unwrap();
+
+        let mut world = EngineWorld::new();
+        world.playing = true;
+        world.project_root = Some(dir.clone());
+
+        let mut bar = EntityData::new_empty(0, "HpBar");
+        bar.ui = Some(UiElement {
+            kind: UiKind::ProgressBar {
+                value: 100.0,
+                max: 100.0,
+                fill_color: [0.85, 0.2, 0.2, 1.0],
+                bg_color: [0.1, 0.1, 0.12, 0.9],
+                trail_value: None,
+                trail_color: [0.95, 0.9, 0.78, 0.85],
+                segments: 5,
+                slant_deg: 12.0,
+            },
+            ..Default::default()
+        });
+        let bar_id = world.spawn_from_data(bar);
+
+        let mut badge = EntityData::new_empty(0, "Badge");
+        badge.ui = Some(UiElement::default());
+        let badge_id = world.spawn_from_data(badge);
+
+        let mut driver = EntityData::new_empty(0, "Driver");
+        driver.script = Some(Script {
+            path: String::from("scripts/ui_fx.rhai"),
+            params: Default::default(),
+        });
+        world.spawn_from_data(driver);
+
+        let mut host = ScriptHost::new();
+        host.step_world(&mut world, 1.0 / 60.0);
+
+        let motion = world.ui_motion(bar_id).expect("HpBar should have active ui_motion FX");
+        assert!(motion.scale_multiplier() > 1.2);
+        assert!(motion.flash_tint().is_some());
+        assert!(world.ui_motion(badge_id).and_then(|m| m.flash_tint()).is_some());
+
+        let bar_ent = *world.id_to_entity.get(&bar_id).unwrap();
+        let ui = world.ecs.get::<&UiElement>(bar_ent).unwrap();
+        match ui.kind {
+            UiKind::ProgressBar {
+                value,
+                max,
+                trail_value,
+                ..
+            } => {
+                assert!((value - 35.0).abs() < 1e-3);
+                assert!((max - 100.0).abs() < 1e-3);
+                assert!((trail_value.unwrap() - 0.72).abs() < 1e-3);
+            }
+            _ => panic!("expected ProgressBar"),
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

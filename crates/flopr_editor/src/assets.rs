@@ -499,14 +499,16 @@ impl EditorApp {
                             }
                         }
                         "ron" if rel.starts_with("prefabs/") => {
-                            if ui.button(&name).on_hover_text(format!("Spawn {rel}")).clicked() {
-                                self.push_undo();
-                                let pos = [self.cam_2d_center[0], self.cam_2d_center[1], 0.0];
-                                if let Ok(id) =
-                                    self.runtime.world.spawn_prefab(&rel, Some(pos), None)
-                                {
-                                    self.select_single(Some(id));
-                                }
+                            if ui
+                                .add_enabled(
+                                    !self.runtime.world.playing && !self.timeline.preview_active,
+                                    egui::Button::new(&name),
+                                )
+                                .on_hover_text(format!("Spawn {rel}"))
+                                .clicked()
+                                && let Err(error) = self.insert_editor_prefab(&rel)
+                            {
+                                self.runtime.world.log(LogLevel::Error, "assets", error);
                             }
                         }
                         "wav" | "ogg" => {

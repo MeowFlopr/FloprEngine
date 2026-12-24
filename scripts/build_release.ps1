@@ -5,18 +5,20 @@ param(
 $ErrorActionPreference = "Stop"
 
 $wsRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$remapFlags = "--remap-path-prefix=$wsRoot=/flopr"
+$origRustFlags = $env:RUSTFLAGS
+$crossRemapFlags = "--remap-path-prefix=$wsRoot=/flopr"
+if ($env:USERPROFILE) {
+    $crossRemapFlags = "$crossRemapFlags --remap-path-prefix=$($env:USERPROFILE)=/user"
+}
+$remapFlags = $crossRemapFlags
 $rustHost = ((rustc -vV | Select-String '^host: ').Line -replace '^host: ')
 $releaseTarget = $env:CARGO_BUILD_TARGET
 if (-not $releaseTarget) { $releaseTarget = $rustHost }
 if ($releaseTarget -like '*-windows-msvc') {
     $remapFlags += ' -C target-feature=+crt-static'
 }
-if ($env:USERPROFILE) {
-    $remapFlags = "$remapFlags --remap-path-prefix=$($env:USERPROFILE)=/user"
-}
-if ($env:RUSTFLAGS) {
-    $env:RUSTFLAGS = "$($env:RUSTFLAGS) $remapFlags"
+if ($origRustFlags) {
+    $env:RUSTFLAGS = "$origRustFlags $remapFlags"
 } else {
     $env:RUSTFLAGS = $remapFlags
 }
@@ -78,6 +80,69 @@ if ($env:CARGO_BUILD_TARGET) {
 Copy-Executable (Join-Path $releaseDir "flopr_editor.exe") (Join-Path $distDir "Flopr.exe")
 Copy-Executable (Join-Path $releaseDir "flopr_player.exe") (Join-Path $distDir "flopr_player.exe")
 Copy-Executable (Join-Path $releaseDir "flopr_mcp.exe") (Join-Path $distDir "flopr_mcp.exe")
+
+$releaseHashes = [ordered]@{}
+$distHashes = [ordered]@{}
+foreach ($name in @("flopr_editor.exe", "flopr_player.exe", "flopr_mcp.exe")) {
+    $distName = if ($name -eq "flopr_editor.exe") { "Flopr.exe" } else { $name }
+    $hash = (Get-FileHash -LiteralPath (Join-Path $releaseDir $name) -Algorithm SHA256).Hash
+    if ($hash -ne (Get-FileHash -LiteralPath (Join-Path $distDir $distName) -Algorithm SHA256).Hash) {
+        throw "Release copy mismatch for $distName"
+    }
+    $releaseHashes[$name] = $hash.ToLowerInvariant()
+    $distHashes[$distName] = $hash.ToLowerInvariant()
+}
+$releaseHashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $releaseDir "flopr-build.json") -Encoding ascii
+$distHashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $distDir "flopr-build.json") -Encoding ascii
+
+# Optional prebuilt Android player library (for APK export outside source repo)
+if ($origRustFlags) {
+    $env:RUSTFLAGS = "$origRustFlags $crossRemapFlags"
+} else {
+    $env:RUSTFLAGS = $crossRemapFlags
+}
+$installedTargets = rustup target list --installed 2>$null
+if (($installedTargets -contains 'aarch64-linux-android') -and (Get-Command cargo-ndk -ErrorAction SilentlyContinue)) {
+    $ndkDir = $env:ANDROID_NDK_HOME
+    if ([string]::IsNullOrWhiteSpace($ndkDir) -and $env:LOCALAPPDATA -and (Test-Path "$env:LOCALAPPDATA\Android\Sdk\ndk")) {
+        $latestNdk = Get-ChildItem "$env:LOCALAPPDATA\Android\Sdk\ndk" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+        if ($latestNdk) { $ndkDir = $latestNdk.FullName }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ndkDir) -and (Test-Path $ndkDir)) {
+        $prevNdk = $env:ANDROID_NDK_HOME
+        $env:ANDROID_NDK_HOME = $ndkDir
+        try {
+            $jniStage = Join-Path $metadata.target_directory 'android-jni-stage'
+            cargo ndk --manifest-path $manifest -t arm64-v8a -P 26 -o $jniStage build -p flopr_player --lib --release
+            $soSrc = Join-Path $jniStage 'arm64-v8a\libflopr_player.so'
+            if (-not (Test-Path $soSrc)) {
+                $soSrc = Join-Path $metadata.target_directory 'aarch64-linux-android\release\libflopr_player.so'
+            }
+            if (($LASTEXITCODE -eq 0) -and (Test-Path $soSrc)) {
+                Copy-Executable $soSrc (Join-Path $distDir 'libflopr_player.so')
+                Write-Host '[OK] Bundled Android libflopr_player.so'
+            }
+        } finally {
+            $env:ANDROID_NDK_HOME = $prevNdk
+        }
+    }
+}
+
+# Optional prebuilt WebAssembly player runtime (for playable Web export)
+if (($installedTargets -contains 'wasm32-unknown-unknown') -and (Get-Command wasm-bindgen -ErrorAction SilentlyContinue)) {
+    cargo build --manifest-path $manifest --locked -p flopr_player --lib --target wasm32-unknown-unknown --release
+    $wasmBin = Join-Path $metadata.target_directory 'wasm32-unknown-unknown\release\flopr_player.wasm'
+    if (($LASTEXITCODE -eq 0) -and (Test-Path $wasmBin)) {
+        $wasmStage = Join-Path $metadata.target_directory 'wasm-pkg'
+        New-Item -ItemType Directory -Force -Path $wasmStage | Out-Null
+        wasm-bindgen $wasmBin --out-dir $wasmStage --target web
+        if ($LASTEXITCODE -eq 0) {
+            Copy-Item -Force (Join-Path $wasmStage 'flopr_player.js') (Join-Path $distDir 'flopr_player.js')
+            Copy-Item -Force (Join-Path $wasmStage 'flopr_player_bg.wasm') (Join-Path $distDir 'flopr_player_bg.wasm')
+            Write-Host '[OK] Bundled Web WASM flopr_player.js + flopr_player_bg.wasm'
+        }
+    }
+}
 
 $projectsSrc = Join-Path $PSScriptRoot "..\projects"
 $projectsDst = Join-Path $distDir "projects"

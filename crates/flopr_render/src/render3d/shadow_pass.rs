@@ -1,3 +1,4 @@
+use crate::render3d::culling::Frustum3D;
 use crate::render3d::types::{
     SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, ShadowCamUniformGpu, ShadowUniformGpu, Vertex3DGpu,
 };
@@ -11,11 +12,120 @@ use glam::{
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 
+#[derive(Clone)]
 pub(crate) struct ShadowDrawRef<'a> {
     pub vertex_buffer: &'a wgpu::Buffer,
     pub index_buffer: &'a wgpu::Buffer,
     pub index_count: u32,
     pub instance_range: std::ops::Range<u32>,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+}
+
+#[derive(Clone)]
+pub(crate) struct MaskedShadowDrawRef<'a> {
+    pub vertex_buffer: &'a wgpu::Buffer,
+    pub index_buffer: &'a wgpu::Buffer,
+    pub index_count: u32,
+    pub instance_range: std::ops::Range<u32>,
+    pub mat_bg: &'a wgpu::BindGroup,
+    pub double_sided: bool,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+}
+
+pub(crate) fn create_depth_shadow_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    has_fragment: bool,
+    cull_mode: Option<wgpu::Face>,
+    slope_scale: f32,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(Vertex3DGpu::layout())],
+        },
+        fragment: has_fragment.then(|| wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub(crate) fn draw_shadow_pass_items<'a>(
+    rpass: &mut wgpu::RenderPass<'a>,
+    cam_bg: &'a wgpu::BindGroup,
+    object_bg: &'a wgpu::BindGroup,
+    pipeline_opaque: &'a wgpu::RenderPipeline,
+    pipeline_opaque_ds: &'a wgpu::RenderPipeline,
+    pipeline_masked: &'a wgpu::RenderPipeline,
+    pipeline_masked_ds: &'a wgpu::RenderPipeline,
+    draws: &[(ShadowDrawRef<'a>, bool)],
+    masked_draws: &[MaskedShadowDrawRef<'a>],
+) {
+    if draws.is_empty() && masked_draws.is_empty() {
+        return;
+    }
+    rpass.set_bind_group(0, cam_bg, &[]);
+    rpass.set_bind_group(1, object_bg, &[]);
+    let mut last_ds: Option<bool> = None;
+    for (d, double_sided) in draws {
+        if last_ds != Some(*double_sided) {
+            rpass.set_pipeline(if *double_sided {
+                pipeline_opaque_ds
+            } else {
+                pipeline_opaque
+            });
+            last_ds = Some(*double_sided);
+        }
+        rpass.set_vertex_buffer(0, d.vertex_buffer.slice(..));
+        rpass.set_index_buffer(d.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.draw_indexed(0..d.index_count, 0, d.instance_range.clone());
+    }
+    let mut last_masked_ds: Option<bool> = None;
+    for d in masked_draws {
+        if last_masked_ds != Some(d.double_sided) {
+            rpass.set_pipeline(if d.double_sided {
+                pipeline_masked_ds
+            } else {
+                pipeline_masked
+            });
+            last_masked_ds = Some(d.double_sided);
+        }
+        rpass.set_bind_group(2, d.mat_bg, &[]);
+        rpass.set_vertex_buffer(0, d.vertex_buffer.slice(..));
+        rpass.set_index_buffer(d.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.draw_indexed(0..d.index_count, 0, d.instance_range.clone());
+    }
 }
 
 pub(crate) struct ShadowPass {
@@ -27,10 +137,16 @@ pub(crate) struct ShadowPass {
     cascade_cam_bgs: [wgpu::BindGroup; SHADOW_CASCADE_COUNT],
     pipeline: wgpu::RenderPipeline,
     pipeline_double_sided: wgpu::RenderPipeline,
+    pipeline_masked: wgpu::RenderPipeline,
+    pipeline_masked_double_sided: wgpu::RenderPipeline,
 }
 
 impl ShadowPass {
-    pub fn new(device: &wgpu::Device, object_bgl: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        object_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("flopr_csm_shadow_map"),
             size: wgpu::Extent3d {
@@ -112,48 +228,57 @@ impl ShadowPass {
             label: Some("flopr_shadow_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders3d/shadow.wgsl").into()),
         });
+        let masked_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("flopr_shadow_masked_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders3d/shadow_masked.wgsl").into()),
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("flopr_shadow_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(object_bgl)],
             immediate_size: 0,
         });
+        let masked_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flopr_shadow_masked_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(object_bgl), Some(material_bgl)],
+            immediate_size: 0,
+        });
 
-        let mk_pipe = |cull: Option<wgpu::Face>, lbl: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(lbl),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(Vertex3DGpu::layout())],
-                },
-                fragment: None,
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: cull,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 1.8,
-                        clamp: 0.0,
-                    },
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let pipeline = mk_pipe(Some(wgpu::Face::Front), "flopr_shadow_pipeline");
-        let pipeline_double_sided = mk_pipe(None, "flopr_shadow_ds_pipeline");
+        let pipeline = create_depth_shadow_pipeline(
+            device,
+            &layout,
+            &shader,
+            false,
+            Some(wgpu::Face::Back),
+            1.8,
+            "flopr_shadow_pipeline",
+        );
+        let pipeline_double_sided = create_depth_shadow_pipeline(
+            device,
+            &layout,
+            &shader,
+            false,
+            None,
+            1.8,
+            "flopr_shadow_ds_pipeline",
+        );
+        let pipeline_masked = create_depth_shadow_pipeline(
+            device,
+            &masked_layout,
+            &masked_shader,
+            true,
+            Some(wgpu::Face::Back),
+            1.8,
+            "flopr_shadow_masked_pipeline",
+        );
+        let pipeline_masked_double_sided = create_depth_shadow_pipeline(
+            device,
+            &masked_layout,
+            &masked_shader,
+            true,
+            None,
+            1.8,
+            "flopr_shadow_masked_ds_pipeline",
+        );
 
         Self {
             _shadow_texture: shadow_texture,
@@ -164,6 +289,8 @@ impl ShadowPass {
             cascade_cam_bgs,
             pipeline,
             pipeline_double_sided,
+            pipeline_masked,
+            pipeline_masked_double_sided,
         }
     }
 
@@ -172,6 +299,7 @@ impl ShadowPass {
         &self,
         cam_view: Mat4,
         fov_rad: f32,
+        ortho_height: Option<f32>,
         aspect: f32,
         near: f32,
         shadow_distance: f32,
@@ -199,7 +327,13 @@ impl ShadowPass {
 
         let mut light_vp = [[[0.0; 4]; 4]; SHADOW_CASCADE_COUNT];
         for (i, &(c_near, c_far)) in ranges.iter().enumerate() {
-            let proj = perspective(fov_rad, aspect, c_near.max(0.05), c_far.max(c_near + 1.0));
+            let proj = if let Some(oh) = ortho_height {
+                let half_h = (oh * 0.5).max(0.1);
+                let half_w = half_h * aspect;
+                orthographic(-half_w, half_w, -half_h, half_h, c_near.max(0.05), c_far.max(c_near + 1.0))
+            } else {
+                perspective(fov_rad, aspect, c_near.max(0.05), c_far.max(c_near + 1.0))
+            };
             let inv_vp = (proj * cam_view).inverse();
             let mut center = Vec3::ZERO;
             let mut corners = [Vec3::ZERO; 8];
@@ -257,8 +391,34 @@ impl ShadowPass {
         object_bg: &wgpu::BindGroup,
         shadow_uniform: &ShadowUniformGpu,
         draws: &[(ShadowDrawRef<'_>, bool)],
+        masked_draws: &[MaskedShadowDrawRef<'_>],
     ) {
+        let mut culled_draws: Vec<(ShadowDrawRef<'_>, bool)> = Vec::with_capacity(draws.len());
+        let mut culled_masked: Vec<MaskedShadowDrawRef<'_>> =
+            Vec::with_capacity(masked_draws.len());
         for i in 0..SHADOW_CASCADE_COUNT {
+            let light_vp = Mat4::from_cols_array_2d(&shadow_uniform.light_vp[i]);
+            let frustum = Frustum3D::from_view_proj(light_vp);
+            culled_draws.clear();
+            for (d, ds) in draws {
+                if frustum.intersects_aabb(
+                    Mat4::IDENTITY,
+                    d.bounds_min.to_array(),
+                    d.bounds_max.to_array(),
+                ) {
+                    culled_draws.push((d.clone(), *ds));
+                }
+            }
+            culled_masked.clear();
+            for d in masked_draws {
+                if frustum.intersects_aabb(
+                    Mat4::IDENTITY,
+                    d.bounds_min.to_array(),
+                    d.bounds_max.to_array(),
+                ) {
+                    culled_masked.push(d.clone());
+                }
+            }
             let cam_u = ShadowCamUniformGpu {
                 light_vp: shadow_uniform.light_vp[i],
             };
@@ -278,25 +438,31 @@ impl ShadowPass {
                 ..Default::default()
             });
 
-            if draws.is_empty() {
-                continue;
-            }
-            rpass.set_bind_group(0, &self.cascade_cam_bgs[i], &[]);
-            rpass.set_bind_group(1, object_bg, &[]);
-            let mut last_ds: Option<bool> = None;
-            for (d, double_sided) in draws {
-                if last_ds != Some(*double_sided) {
-                    rpass.set_pipeline(if *double_sided {
-                        &self.pipeline_double_sided
-                    } else {
-                        &self.pipeline
-                    });
-                    last_ds = Some(*double_sided);
-                }
-                rpass.set_vertex_buffer(0, d.vertex_buffer.slice(..));
-                rpass.set_index_buffer(d.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..d.index_count, 0, d.instance_range.clone());
-            }
+            draw_shadow_pass_items(
+                &mut rpass,
+                &self.cascade_cam_bgs[i],
+                object_bg,
+                &self.pipeline,
+                &self.pipeline_double_sided,
+                &self.pipeline_masked,
+                &self.pipeline_masked_double_sided,
+                &culled_draws,
+                &culled_masked,
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cascade_ortho_frustum_culls_distant_mesh_from_near_cascade() {
+        let light_view = look_at_mat4(Vec3::new(10.0, 20.0, 10.0), Vec3::ZERO, Vec3::Y);
+        let light_proj = orthographic(-12.0, 12.0, -12.0, 12.0, 0.5, 120.0);
+        let frustum = Frustum3D::from_view_proj(light_proj * light_view);
+        assert!(frustum.intersects_aabb(Mat4::IDENTITY, [-1.0, 0.0, -1.0], [1.0, 2.0, 1.0]));
+        assert!(!frustum.intersects_aabb(Mat4::IDENTITY, [80.0, 0.0, 80.0], [82.0, 2.0, 82.0]));
     }
 }

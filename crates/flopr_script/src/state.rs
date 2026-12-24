@@ -2,13 +2,38 @@
 
 use crate::snapshot::SceneSnapshot;
 use flopr_core::{
-    AssetPack, AudioCommand, DialogueUiBinding, EasingKind, EntityData, InputState, LogLevel,
-    QuestDef, ScriptValue, SpriteAnimClip, TweenProperty, WindowCommand,
+    AlphaMode3D, AssetPack, AudioCommand, DialogueUiBinding, EasingKind, EntityData, InputState,
+    LogLevel, MaterialPattern3D, MeshData3D, QuestDef, ScriptValue, SpriteAnimClip, TweenProperty,
+    WindowCommand,
 };
 use rhai::Map;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+#[derive(Default)]
+pub(crate) struct MaterialPatch3D {
+    pub color: Option<[f32; 4]>,
+    pub metallic: Option<f32>,
+    pub roughness: Option<f32>,
+    pub emissive: Option<[f32; 3]>,
+    pub emissive_strength: Option<f32>,
+    pub pattern: Option<MaterialPattern3D>,
+    pub pattern_scale: Option<f32>,
+    pub pattern_strength: Option<f32>,
+    pub shader: Option<Option<String>>,
+    pub shader_params: Option<[f32; 4]>,
+    pub wetness: Option<f32>,
+    pub double_sided: Option<bool>,
+    pub unlit: Option<bool>,
+    pub alpha_mode: Option<AlphaMode3D>,
+    pub clearcoat: Option<f32>,
+    pub clearcoat_roughness: Option<f32>,
+    pub subsurface: Option<f32>,
+    pub sheen: Option<f32>,
+    pub uv_scale: Option<[f32; 2]>,
+    pub uv_offset: Option<[f32; 2]>,
+}
 
 pub(crate) enum EntityMutation {
     SetPos(u64, [f32; 2]),
@@ -41,6 +66,9 @@ pub(crate) enum EntityMutation {
     SetPos3D(u64, [f32; 3]),
     SetRot3D(u64, [f32; 3]),
     SetScale3D(u64, [f32; 3]),
+    LookAt3D(u64, [f32; 3]),
+    SetDirection3D(u64, [f32; 3]),
+    SetCharacterSize3D(u64, Option<f32>, Option<f32>),
     SetVel3D(u64, [f32; 3]),
     ApplyImpulse3D(u64, [f32; 3]),
     MoveCharacter3D(u64, [f32; 3], f32),
@@ -59,6 +87,8 @@ pub(crate) enum EntityMutation {
     SetMaterialColor3D(u64, [f32; 4]),
     SetMaterialPbr3D(u64, f32, f32),
     SetMaterialSurface3D(u64, f32, f32, f32, f32),
+    SetMaterial3D(u64, Box<MaterialPatch3D>),
+    SetShaderParams3D(u64, [f32; 4]),
     SetLight3DIntensity(u64, f32),
     SetLight3DColor(u64, [f32; 3]),
     SetEnv3DDof {
@@ -77,6 +107,14 @@ pub(crate) enum EntityMutation {
         saturation: f32,
         contrast: f32,
     },
+    SetEnv3DFog {
+        enabled: bool,
+        density: f32,
+        start: f32,
+        end: f32,
+    },
+    SetEnv3DFogDensity(f32),
+    SetEnv3DFogColor([f32; 3]),
 }
 
 pub(crate) enum CinematicMutation {
@@ -89,7 +127,12 @@ pub(crate) enum CinematicMutation {
     SetCamera3DFov {
         fov_deg: f32,
     },
+    SetCameraFeedActive {
+        id: u64,
+        active: bool,
+    },
     SetCamera3DPose {
+        feed_id: Option<u64>,
         pos: [f32; 3],
         target: [f32; 3],
         fov_deg: Option<f32>,
@@ -145,6 +188,10 @@ pub(crate) enum GameplayMutation {
 pub(crate) enum UiMutation {
     SetText(String, String),
     SetProgress(String, f32, f32),
+    SetProgressTrail(String, f32, f32, f32),
+    PunchScale(String, f32, f32),
+    Shake(String, f32, f32),
+    Flash(String, [f32; 4], f32),
     SetVisible(String, bool),
     SetGroupVisible(String, bool),
     SetVisibleChars(String, Option<u32>),
@@ -156,6 +203,10 @@ pub(crate) enum UiMutation {
     SetFocused(Option<String>),
     SetTextById(u64, String),
     SetProgressById(u64, f32, f32),
+    SetProgressTrailById(u64, f32, f32, f32),
+    PunchScaleById(u64, f32, f32),
+    ShakeById(u64, f32, f32),
+    FlashById(u64, [f32; 4], f32),
     SetVisibleById(u64, bool),
     SetGroupVisibleById(u64, bool),
     SetVisibleCharsById(u64, Option<u32>),
@@ -296,6 +347,7 @@ pub(crate) struct SharedScriptFrame {
     pub window_queue: Vec<WindowCommand>,
     pub action_binding_mutations: Vec<(String, Vec<String>)>,
     pub spawn_queue: Vec<EntityData>,
+    pub proc_mesh_queue: Vec<(String, MeshData3D)>,
     pub spawn_prefabs: Vec<SpawnPrefabReq>,
     pub despawn_ids: Vec<u64>,
     pub despawn_names: Vec<String>,
@@ -313,6 +365,8 @@ pub(crate) struct SharedScriptFrame {
     pub viewport_size: [u32; 2],
     pub fullscreen: bool,
     pub vsync: bool,
+    pub cursor_locked: bool,
+    pub cursor_visible: bool,
 }
 
 pub(crate) struct ScriptFrameOutput {
@@ -374,6 +428,7 @@ pub(crate) struct ScriptFrameOutput {
     pub window_queue: Vec<WindowCommand>,
     pub action_binding_mutations: Vec<(String, Vec<String>)>,
     pub spawn_queue: Vec<EntityData>,
+    pub proc_mesh_queue: Vec<(String, MeshData3D)>,
     pub spawn_prefabs: Vec<SpawnPrefabReq>,
     pub despawn_ids: Vec<u64>,
     pub despawn_names: Vec<String>,
@@ -449,6 +504,7 @@ impl SharedScriptFrame {
             window_queue: std::mem::take(&mut self.window_queue),
             action_binding_mutations: std::mem::take(&mut self.action_binding_mutations),
             spawn_queue: std::mem::take(&mut self.spawn_queue),
+            proc_mesh_queue: std::mem::take(&mut self.proc_mesh_queue),
             spawn_prefabs: std::mem::take(&mut self.spawn_prefabs),
             despawn_ids: std::mem::take(&mut self.despawn_ids),
             despawn_names: std::mem::take(&mut self.despawn_names),

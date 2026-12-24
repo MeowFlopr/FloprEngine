@@ -8,7 +8,7 @@ pub use audio_mix::{
     collect_audio_clips, compute_audio_envelopes, decode_wav_bytes, mix_sequence_audio,
     resample_linear,
 };
-pub use encode::ffmpeg_available;
+pub use encode::{ffmpeg_available, hidden_command};
 pub use render_loop::{export_sequence_video, export_sequence_video_with_renderer};
 
 use serde::{Deserialize, Serialize};

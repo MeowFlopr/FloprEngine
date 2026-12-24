@@ -3,9 +3,9 @@
 use super::ModelScriptState;
 use super::bindings::{dyn_f32, dyn_f32_or_list, dyn_u32, dyn_v3, dyn_v3_list, eval_err};
 use super::extra_ops::{
-    bend_mesh, branch_loft_rhai, crease_normals_mesh, solidify_mesh, subdivide_mesh, sweep_profile,
-    taper_mesh, uv_box_mesh, uv_cylindrical_mesh, uv_front_tile_mesh, uv_planar_mesh, uv_rect_mesh,
-    weld_mesh,
+    bend_mesh, branch_loft_rhai, crease_normals_mesh, solidify_mesh, stroke_text_3d,
+    subdivide_mesh, sweep_profile, taper_mesh, uv_box_mesh, uv_cylindrical_mesh,
+    uv_front_tile_mesh, uv_planar_mesh, uv_rect_mesh, weld_mesh,
 };
 use super::mesh_ops::ScriptMesh;
 use crate::branch_loft::BranchNodeSpec;
@@ -313,6 +313,30 @@ pub(super) fn register_extra(engine: &mut Engine, state: Rc<RefCell<ModelScriptS
                 dyn_f32(&atlas_w, "atlas_w")?,
                 dyn_f32(&atlas_h, "atlas_h")?,
             ))
+        },
+    );
+    engine.register_fn(
+        "join_all",
+        |meshes: Array| -> Result<ScriptMesh, Box<EvalAltResult>> {
+            let mut list = Vec::with_capacity(meshes.len());
+            for (idx, item) in meshes.into_iter().enumerate() {
+                let m = item
+                    .try_cast::<ScriptMesh>()
+                    .ok_or_else(|| eval_err(format!("join_all[{idx}] must be a ScriptMesh")))?;
+                list.push(m);
+            }
+            Ok(ScriptMesh::join_all(&list))
+        },
+    );
+    engine.register_fn(
+        "stroke_text_3d",
+        |text: &str, height: Dynamic, tube_radius: Dynamic| -> Result<ScriptMesh, Box<EvalAltResult>> {
+            stroke_text_3d(
+                text,
+                dyn_f32(&height, "height")?,
+                dyn_f32(&tube_radius, "tube_radius")?,
+            )
+            .map_err(eval_err)
         },
     );
 }

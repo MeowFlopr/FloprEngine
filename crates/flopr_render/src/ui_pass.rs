@@ -1,10 +1,8 @@
 use crate::batch2d::{compute_nine_slice_splits, push_quad_uv};
 use crate::font::{self, TtfFontAtlas};
 use crate::texture::TextureCache;
-use crate::types::{GpuTtfFont, LoadingOverlayState, UiBatch, UiBatchTex, Vertex};
-use flopr_core::{
-    EngineWorld, EntityMeta, StartupLogoMode, UiElement, UiKind, UiTextAlign, parse_rich_text,
-};
+use crate::types::{GpuTtfFont, UiBatch, UiBatchTex, Vertex};
+use flopr_core::{EngineWorld, EntityMeta, UiElement, UiKind, UiTextAlign};
 use glam::Vec3;
 use std::collections::HashMap;
 
@@ -49,8 +47,14 @@ pub(crate) fn build_ui_geometry(
     let clip_rects = world.resolve_ui_clip_rects(&resolved);
     let mut elements: Vec<(i32, u64, UiElement)> = Vec::new();
     for (meta, ui) in world.ecs.query::<(&EntityMeta, &UiElement)>().iter() {
-        let exiting = world.ui_motion(meta.id).is_some_and(|m| m.opacity() > 0.0 && m.last_rect.is_some());
-        if resolved.contains_key(&meta.id) || (exiting && world.is_entity_active_in_hierarchy(meta.id)) {
+        let world_anchored = ui.world_anchor_3d.is_some() || ui.world_anchor_entity.is_some();
+        let exiting = !world_anchored
+            && world
+                .ui_motion(meta.id)
+                .is_some_and(|m| m.opacity() > 0.0 && m.last_rect.is_some());
+        if resolved.contains_key(&meta.id)
+            || (exiting && world.is_entity_active_in_hierarchy(meta.id))
+        {
             elements.push((ui.layer, meta.id, ui.clone()));
         }
     }
@@ -554,33 +558,60 @@ pub(crate) fn build_ui_geometry(
                 max,
                 fill_color,
                 bg_color,
+                trail_value,
+                trail_color,
+                segments,
+                slant_deg,
             } => {
-                let start = indices.len() as u32;
-                let pad = 2.0 * ui_scale;
-                push_ui_rect(&mut vertices, &mut indices, x, y, w, h, z, *bg_color);
-                let frac = if *max > 0.0 {
-                    (*value / *max).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                if frac > 0.0 {
-                    push_ui_rect(
-                        &mut vertices,
-                        &mut indices,
-                        x + pad,
-                        y + pad,
-                        ((w - pad * 2.0) * frac).max(0.0),
-                        (h - pad * 2.0).max(0.0),
-                        z + 0.02,
-                        *fill_color,
-                    );
-                }
-                push_ui_batch(
+                crate::ui_widgets::push_progress_bar_widget(
+                    &mut vertices,
+                    &mut indices,
                     &mut batches,
-                    start,
-                    indices.len() as u32 - start,
-                    UiBatchTex::White,
                     clip_rect,
+                    x,
+                    y,
+                    w,
+                    h,
+                    z,
+                    ui_scale,
+                    *value,
+                    *max,
+                    *fill_color,
+                    *bg_color,
+                    *trail_value,
+                    *trail_color,
+                    *segments,
+                    *slant_deg,
+                );
+            }
+            UiKind::Keycap {
+                key,
+                label,
+                bg_color,
+                border_color,
+                text_color,
+                font_size,
+            } => {
+                crate::ui_widgets::push_keycap_widget(
+                    world,
+                    ttf_fonts,
+                    &mut vertices,
+                    &mut indices,
+                    &mut batches,
+                    clip_rect,
+                    ui,
+                    x,
+                    y,
+                    w,
+                    h,
+                    z,
+                    ui_scale,
+                    key,
+                    label.as_deref(),
+                    *bg_color,
+                    *border_color,
+                    *text_color,
+                    *font_size,
                 );
             }
             UiKind::Button {
@@ -743,357 +774,38 @@ pub(crate) fn build_ui_geometry(
                 outline_color,
                 outline_width,
             } => {
-                if !text.is_empty() && *visible_chars != Some(0) {
-                    let scaled_font = *font_size * ui_scale;
-                    let sx = shadow_offset[0] * ui_scale;
-                    let sy = shadow_offset[1] * ui_scale;
-                    let ow = (*outline_width * ui_scale).clamp(0.0, 8.0);
-                    let outline_dirs: [(f32, f32); 8] = [
-                        (1.0, 0.0),
-                        (-1.0, 0.0),
-                        (0.0, 1.0),
-                        (0.0, -1.0),
-                        (0.707, 0.707),
-                        (-0.707, 0.707),
-                        (0.707, -0.707),
-                        (-0.707, -0.707),
-                    ];
-                    if text.contains("[color=") {
-                        let spans = parse_rich_text(text, *color);
-                        if let Some(sc) = shadow_color
-                            && sc[3] > 0.004
-                        {
-                            let shadow_spans: Vec<flopr_core::RichTextSpan> = spans
-                                .iter()
-                                .map(|sp| flopr_core::RichTextSpan {
-                                    text: sp.text.clone(),
-                                    color: *sc,
-                                })
-                                .collect();
-                            if let Some((font_key, atlas)) =
-                                resolve_ttf_font(world, ttf_fonts, font.as_deref())
-                            {
-                                let start = indices.len() as u32;
-                                push_ttf_rich_spans(
-                                    &mut vertices,
-                                    &mut indices,
-                                    atlas,
-                                    x + sx,
-                                    y + sy,
-                                    z - 0.005,
-                                    w,
-                                    &shadow_spans,
-                                    scaled_font,
-                                    *align,
-                                    *wrap,
-                                    *visible_chars,
-                                );
-                                push_ui_batch(
-                                    &mut batches,
-                                    start,
-                                    indices.len() as u32 - start,
-                                    UiBatchTex::TtfFont(font_key),
-                                    clip_rect,
-                                );
-                            } else {
-                                let start = indices.len() as u32;
-                                push_bitmap_rich_spans(
-                                    &mut vertices,
-                                    &mut indices,
-                                    x + sx,
-                                    y + sy,
-                                    z - 0.005,
-                                    w,
-                                    &shadow_spans,
-                                    scaled_font,
-                                    *align,
-                                    *wrap,
-                                    *visible_chars,
-                                );
-                                push_ui_batch(
-                                    &mut batches,
-                                    start,
-                                    indices.len() as u32 - start,
-                                    UiBatchTex::Font,
-                                    clip_rect,
-                                );
-                            }
-                        }
-                        if let Some(oc) = outline_color
-                            && oc[3] > 0.004
-                            && ow > 0.05
-                        {
-                            let outline_spans: Vec<flopr_core::RichTextSpan> = spans
-                                .iter()
-                                .map(|sp| flopr_core::RichTextSpan {
-                                    text: sp.text.clone(),
-                                    color: *oc,
-                                })
-                                .collect();
-                            if let Some((font_key, atlas)) =
-                                resolve_ttf_font(world, ttf_fonts, font.as_deref())
-                            {
-                                let start = indices.len() as u32;
-                                for (dx, dy) in outline_dirs {
-                                    push_ttf_rich_spans(
-                                        &mut vertices,
-                                        &mut indices,
-                                        atlas,
-                                        x + dx * ow,
-                                        y + dy * ow,
-                                        z - 0.003,
-                                        w,
-                                        &outline_spans,
-                                        scaled_font,
-                                        *align,
-                                        *wrap,
-                                        *visible_chars,
-                                    );
-                                }
-                                push_ui_batch(
-                                    &mut batches,
-                                    start,
-                                    indices.len() as u32 - start,
-                                    UiBatchTex::TtfFont(font_key),
-                                    clip_rect,
-                                );
-                            } else {
-                                let start = indices.len() as u32;
-                                for (dx, dy) in outline_dirs {
-                                    push_bitmap_rich_spans(
-                                        &mut vertices,
-                                        &mut indices,
-                                        x + dx * ow,
-                                        y + dy * ow,
-                                        z - 0.003,
-                                        w,
-                                        &outline_spans,
-                                        scaled_font,
-                                        *align,
-                                        *wrap,
-                                        *visible_chars,
-                                    );
-                                }
-                                push_ui_batch(
-                                    &mut batches,
-                                    start,
-                                    indices.len() as u32 - start,
-                                    UiBatchTex::Font,
-                                    clip_rect,
-                                );
-                            }
-                        }
-                        if let Some((font_key, atlas)) =
-                            resolve_ttf_font(world, ttf_fonts, font.as_deref())
-                        {
-                            let start = indices.len() as u32;
-                            push_ttf_rich_spans(
-                                &mut vertices,
-                                &mut indices,
-                                atlas,
-                                x,
-                                y,
-                                z,
-                                w,
-                                &spans,
-                                scaled_font,
-                                *align,
-                                *wrap,
-                                *visible_chars,
-                            );
-                            push_ui_batch(
-                                &mut batches,
-                                start,
-                                indices.len() as u32 - start,
-                                UiBatchTex::TtfFont(font_key),
-                                clip_rect,
-                            );
-                        } else {
-                            let start = indices.len() as u32;
-                            push_bitmap_rich_spans(
-                                &mut vertices,
-                                &mut indices,
-                                x,
-                                y,
-                                z,
-                                w,
-                                &spans,
-                                scaled_font,
-                                *align,
-                                *wrap,
-                                *visible_chars,
-                            );
-                            push_ui_batch(
-                                &mut batches,
-                                start,
-                                indices.len() as u32 - start,
-                                UiBatchTex::Font,
-                                clip_rect,
-                            );
-                        }
-                    } else if let Some((font_key, atlas)) =
-                        resolve_ttf_font(world, ttf_fonts, font.as_deref())
-                    {
-                        if let Some(sc) = shadow_color
-                            && sc[3] > 0.004
-                        {
-                            let sh_start = indices.len() as u32;
-                            push_ttf_text_aligned(
-                                &mut vertices,
-                                &mut indices,
-                                atlas,
-                                x + sx,
-                                y + sy,
-                                z - 0.005,
-                                w,
-                                text,
-                                scaled_font,
-                                *sc,
-                                *align,
-                                *wrap,
-                                *visible_chars,
-                            );
-                            push_ui_batch(
-                                &mut batches,
-                                sh_start,
-                                indices.len() as u32 - sh_start,
-                                UiBatchTex::TtfFont(font_key.clone()),
-                                clip_rect,
-                            );
-                        }
-                        if let Some(oc) = outline_color
-                            && oc[3] > 0.004
-                            && ow > 0.05
-                        {
-                            let ol_start = indices.len() as u32;
-                            for (dx, dy) in outline_dirs {
-                                push_ttf_text_aligned(
-                                    &mut vertices,
-                                    &mut indices,
-                                    atlas,
-                                    x + dx * ow,
-                                    y + dy * ow,
-                                    z - 0.003,
-                                    w,
-                                    text,
-                                    scaled_font,
-                                    *oc,
-                                    *align,
-                                    *wrap,
-                                    *visible_chars,
-                                );
-                            }
-                            push_ui_batch(
-                                &mut batches,
-                                ol_start,
-                                indices.len() as u32 - ol_start,
-                                UiBatchTex::TtfFont(font_key.clone()),
-                                clip_rect,
-                            );
-                        }
-                        let start = indices.len() as u32;
-                        push_ttf_text_aligned(
-                            &mut vertices,
-                            &mut indices,
-                            atlas,
-                            x,
-                            y,
-                            z,
-                            w,
-                            text,
-                            scaled_font,
-                            *color,
-                            *align,
-                            *wrap,
-                            *visible_chars,
-                        );
-                        push_ui_batch(
-                            &mut batches,
-                            start,
-                            indices.len() as u32 - start,
-                            UiBatchTex::TtfFont(font_key),
-                            clip_rect,
-                        );
-                    } else {
-                        if let Some(sc) = shadow_color
-                            && sc[3] > 0.004
-                        {
-                            let sh_start = indices.len() as u32;
-                            push_ui_text_aligned(
-                                &mut vertices,
-                                &mut indices,
-                                x + sx,
-                                y + sy,
-                                z - 0.005,
-                                w,
-                                text,
-                                scaled_font,
-                                *sc,
-                                *align,
-                                *wrap,
-                                *visible_chars,
-                            );
-                            push_ui_batch(
-                                &mut batches,
-                                sh_start,
-                                indices.len() as u32 - sh_start,
-                                UiBatchTex::Font,
-                                clip_rect,
-                            );
-                        }
-                        if let Some(oc) = outline_color
-                            && oc[3] > 0.004
-                            && ow > 0.05
-                        {
-                            let ol_start = indices.len() as u32;
-                            for (dx, dy) in outline_dirs {
-                                push_ui_text_aligned(
-                                    &mut vertices,
-                                    &mut indices,
-                                    x + dx * ow,
-                                    y + dy * ow,
-                                    z - 0.003,
-                                    w,
-                                    text,
-                                    scaled_font,
-                                    *oc,
-                                    *align,
-                                    *wrap,
-                                    *visible_chars,
-                                );
-                            }
-                            push_ui_batch(
-                                &mut batches,
-                                ol_start,
-                                indices.len() as u32 - ol_start,
-                                UiBatchTex::Font,
-                                clip_rect,
-                            );
-                        }
-                        let start = indices.len() as u32;
-                        push_ui_text_aligned(
-                            &mut vertices,
-                            &mut indices,
-                            x,
-                            y,
-                            z,
-                            w,
-                            text,
-                            scaled_font,
-                            *color,
-                            *align,
-                            *wrap,
-                            *visible_chars,
-                        );
-                        push_ui_batch(
-                            &mut batches,
-                            start,
-                            indices.len() as u32 - start,
-                            UiBatchTex::Font,
-                            clip_rect,
-                        );
-                    }
-                }
+                let eff_shadow = ui
+                    .text_shadow
+                    .map(|s| (s.color, s.offset))
+                    .or_else(|| shadow_color.map(|c| (c, *shadow_offset)));
+                let eff_outline = ui
+                    .text_outline
+                    .map(|o| (o.color, o.width))
+                    .or_else(|| outline_color.map(|c| (c, *outline_width)));
+                crate::ui_widgets::push_styled_label(
+                    world,
+                    ttf_fonts,
+                    &mut vertices,
+                    &mut indices,
+                    &mut batches,
+                    clip_rect,
+                    x,
+                    y,
+                    z,
+                    w,
+                    ui_scale,
+                    text,
+                    *font_size * ui_scale,
+                    *color,
+                    font.as_deref(),
+                    *align,
+                    *wrap,
+                    *visible_chars,
+                    eff_shadow,
+                    eff_outline,
+                    ui.letter_spacing,
+                    ui.tabular_nums,
+                );
             }
             UiKind::Image {
                 texture,
@@ -1181,17 +893,16 @@ pub(crate) fn build_ui_geometry(
             );
         }
         if let Some(m) = motion {
-            let opacity = m.opacity();
-            let press = if matches!(ui.kind, UiKind::Button { .. }) { m.press() } else { 0.0 };
-            if opacity < 1.0 || press > 0.0 {
-                let center = [x + w * 0.5, y + h * 0.5];
-                for vertex in &mut vertices[vertex_start..] {
-                    vertex.color[3] *= opacity;
-                    for (coord, pivot) in vertex.position[..2].iter_mut().zip(center) {
-                        *coord += (pivot - *coord) * 0.035 * press;
-                    }
-                }
-            }
+            crate::ui_widgets::apply_ui_motion_fx(
+                &mut vertices[vertex_start..],
+                ui,
+                m,
+                x,
+                y,
+                w,
+                h,
+                ui_scale,
+            );
         }
     }
 
@@ -1306,7 +1017,7 @@ fn lerp_lin_rgba(top: [f32; 4], bot: [f32; 4], t: f32) -> [f32; 4] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_ui_rounded_rect(
+pub(crate) fn push_ui_rounded_rect(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
     x: f32,
@@ -1460,152 +1171,6 @@ fn push_ui_chamfered_rect(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_ttf_rich_spans(
-    vertices: &mut Vec<Vertex>,
-    indices: &mut Vec<u32>,
-    atlas: &mut TtfFontAtlas,
-    x: f32,
-    y: f32,
-    z: f32,
-    max_width: f32,
-    spans: &[flopr_core::RichTextSpan],
-    font_size: f32,
-    align: UiTextAlign,
-    wrap: bool,
-    visible_chars: Option<u32>,
-) {
-    let glyphs = atlas.layout_rich_spans_aligned(
-        spans,
-        font_size,
-        x,
-        y,
-        max_width,
-        align,
-        wrap,
-        visible_chars,
-    );
-    for (g, color) in glyphs {
-        let p = [
-            Vec3::new(g.x, g.y, z),
-            Vec3::new(g.x + g.w, g.y, z),
-            Vec3::new(g.x + g.w, g.y + g.h, z),
-            Vec3::new(g.x, g.y + g.h, z),
-        ];
-        let uvs = [
-            [g.uv[0], g.uv[1]],
-            [g.uv[2], g.uv[1]],
-            [g.uv[2], g.uv[3]],
-            [g.uv[0], g.uv[3]],
-        ];
-        push_quad_uv(vertices, indices, p, uvs, Vec3::Z, color, 0.0);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_bitmap_rich_spans(
-    vertices: &mut Vec<Vertex>,
-    indices: &mut Vec<u32>,
-    x: f32,
-    y: f32,
-    z: f32,
-    max_width: f32,
-    spans: &[flopr_core::RichTextSpan],
-    font_size: f32,
-    align: UiTextAlign,
-    wrap: bool,
-    visible_chars: Option<u32>,
-) {
-    let scale = (font_size / 8.0).max(0.5);
-    let adv = 8.0 * scale;
-    let line_h = 10.0 * scale;
-    let max_cols = if wrap && max_width > 0.0 {
-        ((max_width / adv).floor() as usize).max(1)
-    } else {
-        usize::MAX
-    };
-
-    let mut paragraphs: Vec<Vec<(char, [f32; 4])>> = vec![Vec::new()];
-    for span in spans {
-        for ch in span.text.chars() {
-            if ch == '\n' {
-                paragraphs.push(Vec::new());
-            } else if let Some(last) = paragraphs.last_mut() {
-                last.push((ch, span.color));
-            }
-        }
-    }
-
-    let mut lines: Vec<Vec<(char, [f32; 4])>> = Vec::new();
-    for para in paragraphs {
-        if !wrap || max_width <= 0.0 {
-            lines.push(para);
-            continue;
-        }
-        let mut cur_line: Vec<(char, [f32; 4])> = Vec::new();
-        for (word_idx, word) in para.split(|&(ch, _)| ch == ' ').enumerate() {
-            let word_chars = word.len();
-            let need_space = word_idx > 0 && !cur_line.is_empty();
-            let extra = word_chars + usize::from(need_space);
-            if !cur_line.is_empty() && cur_line.len() + extra > max_cols {
-                lines.push(cur_line);
-                cur_line = Vec::new();
-            }
-            if word_chars > max_cols && cur_line.is_empty() {
-                for &(ch, col) in word {
-                    if cur_line.len() >= max_cols {
-                        lines.push(cur_line);
-                        cur_line = Vec::new();
-                    }
-                    cur_line.push((ch, col));
-                }
-            } else {
-                if !cur_line.is_empty() {
-                    cur_line.push((' ', [1.0; 4]));
-                }
-                cur_line.extend_from_slice(word);
-            }
-        }
-        lines.push(cur_line);
-    }
-
-    let mut remaining = visible_chars.map(|n| n as usize);
-    let mut cy = y;
-    for line in lines {
-        if remaining == Some(0) {
-            break;
-        }
-        let line_w = line.len() as f32 * adv;
-        let start_x = match align {
-            UiTextAlign::Left => x,
-            UiTextAlign::Center => x + (max_width - line_w) * 0.5,
-            UiTextAlign::Right => x + (max_width - line_w),
-        };
-        let mut cx = start_x;
-        for (ch, col) in line {
-            if let Some(ref mut rem) = remaining {
-                if *rem == 0 {
-                    break;
-                }
-                *rem -= 1;
-            }
-            if ch != ' ' {
-                let [u0, v0, u1, v1] = font::glyph_uv(ch);
-                let p = [
-                    Vec3::new(cx, cy, z),
-                    Vec3::new(cx + adv, cy, z),
-                    Vec3::new(cx + adv, cy + adv, z),
-                    Vec3::new(cx, cy + adv, z),
-                ];
-                let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
-                push_quad_uv(vertices, indices, p, uvs, Vec3::Z, col, 0.0);
-            }
-            cx += adv;
-        }
-        cy += line_h;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn push_ttf_text(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
@@ -1635,7 +1200,7 @@ fn push_ttf_text(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_ttf_text_aligned(
+pub(crate) fn push_ttf_text_aligned(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
     atlas: &mut TtfFontAtlas,
@@ -1669,7 +1234,7 @@ fn push_ttf_text_aligned(
     }
 }
 
-fn push_ui_batch(
+pub(crate) fn push_ui_batch(
     batches: &mut Vec<UiBatch>,
     index_start: u32,
     index_count: u32,
@@ -1752,7 +1317,7 @@ fn push_ui_nine_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_ui_rect(
+pub(crate) fn push_ui_rect(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
     x: f32,
@@ -1800,7 +1365,7 @@ fn push_ui_text(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_ui_text_aligned(
+pub(crate) fn push_ui_text_aligned(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
     x: f32,
@@ -1897,303 +1462,4 @@ fn push_ui_text_aligned(
         }
         cy += line_h;
     }
-}
-
-pub(crate) fn build_loading_overlay_geometry(
-    world: &EngineWorld,
-    viewport_w: f32,
-    viewport_h: f32,
-    ttf_fonts: &mut HashMap<String, GpuTtfFont>,
-    state: &LoadingOverlayState<'_>,
-) -> (Vec<Vertex>, Vec<u32>, Vec<UiBatch>) {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut batches = Vec::new();
-
-    let alpha = state.overlay_alpha.clamp(0.0, 1.0);
-    if alpha <= 0.002 {
-        return (vertices, indices, batches);
-    }
-    let cfg = state.config;
-    let vw = viewport_w.max(1.0);
-    let vh = viewport_h.max(1.0);
-    let cx = vw * 0.5;
-    let cy = vh * 0.5;
-
-    if !state.clear_background {
-        let start = indices.len() as u32;
-        let mut bg = cfg.background_color;
-        bg[3] = (bg[3] * alpha).clamp(0.0, 1.0);
-        push_ui_rect(&mut vertices, &mut indices, 0.0, 0.0, vw, vh, -60.0, bg);
-        push_ui_batch(
-            &mut batches,
-            start,
-            indices.len() as u32 - start,
-            UiBatchTex::White,
-            None,
-        );
-    }
-
-    let min_dim = vw.min(vh);
-    let base_logo = (min_dim * 0.22).clamp(72.0, 168.0);
-    let t_in = (state.elapsed / 0.28).clamp(0.0, 1.0);
-    let ease_in = 1.0 - (1.0 - t_in).powi(3);
-    let scale = 0.86 + 0.14 * ease_in;
-    let logo_size = base_logo * scale;
-    let float_y = (state.elapsed * 2.6).sin() * 2.5;
-    let has_logo = match cfg.logo_mode {
-        StartupLogoMode::EngineLogo => true,
-        StartupLogoMode::CustomImage => cfg
-            .custom_logo_path
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty()),
-        StartupLogoMode::None => false,
-    };
-
-    let content_offset_y = if has_logo { -48.0 } else { -12.0 };
-    let logo_cx = cx;
-    let logo_cy = cy + content_offset_y + float_y;
-
-    let pulse = 0.5 + 0.5 * (state.elapsed * 2.5).sin();
-    let accent = cfg.accent_color;
-
-    if has_logo {
-        let halo_start = indices.len() as u32;
-        for step in 0..7 {
-            let frac = step as f32 / 6.0;
-            let r = logo_size * (0.48 + 0.42 * frac + 0.04 * pulse);
-            let a = (1.0 - frac * 0.72) * 0.028 * alpha * ease_in;
-            push_ui_rounded_rect(
-                &mut vertices,
-                &mut indices,
-                logo_cx - r,
-                logo_cy - r,
-                r * 2.0,
-                r * 2.0,
-                -56.0 + frac,
-                r,
-                [accent[0], accent[1], accent[2], a],
-            );
-        }
-        push_ui_batch(
-            &mut batches,
-            halo_start,
-            indices.len() as u32 - halo_start,
-            UiBatchTex::White,
-            None,
-        );
-
-        let logo_tex = match cfg.logo_mode {
-            StartupLogoMode::EngineLogo => UiBatchTex::BrandLogo,
-            StartupLogoMode::CustomImage => UiBatchTex::Image(
-                cfg.custom_logo_path.clone().unwrap_or_default(),
-                false,
-            ),
-            StartupLogoMode::None => UiBatchTex::White,
-        };
-        let logo_start = indices.len() as u32;
-        let logo_col = [1.0, 1.0, 1.0, alpha * ease_in];
-        push_ui_rect(
-            &mut vertices,
-            &mut indices,
-            logo_cx - logo_size * 0.5,
-            logo_cy - logo_size * 0.5,
-            logo_size,
-            logo_size,
-            -50.0,
-            logo_col,
-        );
-        push_ui_batch(
-            &mut batches,
-            logo_start,
-            indices.len() as u32 - logo_start,
-            logo_tex,
-            None,
-        );
-    }
-
-    let mut cursor_y = if has_logo {
-        cy + content_offset_y + base_logo * 0.5 + 18.0
-    } else {
-        cy - 28.0
-    };
-
-    let ttf_key = resolve_ttf_font(world, ttf_fonts, Some("system")).map(|(k, _)| k);
-
-    if cfg.show_title && !state.title.trim().is_empty() {
-        let title_col = [0.93, 0.94, 0.98, alpha];
-        let text_start = indices.len() as u32;
-        let box_w = (vw * 0.8).max(200.0);
-        let box_x = cx - box_w * 0.5;
-        let batch_tex = if let Some(key) = ttf_key.as_deref()
-            && let Some(gf) = ttf_fonts.get_mut(key)
-        {
-            push_ttf_text_aligned(
-                &mut vertices,
-                &mut indices,
-                &mut gf.atlas,
-                box_x,
-                cursor_y,
-                -45.0,
-                box_w,
-                state.title,
-                26.0,
-                title_col,
-                UiTextAlign::Center,
-                false,
-                None,
-            );
-            UiBatchTex::TtfFont(key.to_string())
-        } else {
-            push_ui_text_aligned(
-                &mut vertices,
-                &mut indices,
-                box_x,
-                cursor_y,
-                -45.0,
-                box_w,
-                state.title,
-                20.0,
-                title_col,
-                UiTextAlign::Center,
-                false,
-                None,
-            );
-            UiBatchTex::Font
-        };
-        push_ui_batch(
-            &mut batches,
-            text_start,
-            indices.len() as u32 - text_start,
-            batch_tex,
-            None,
-        );
-        cursor_y += 34.0;
-    }
-
-    let status_text = cfg
-        .subtitle
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(state.stage_label);
-    if !status_text.trim().is_empty() {
-        let sub_col = [0.63, 0.67, 0.77, alpha * 0.92];
-        let text_start = indices.len() as u32;
-        let box_w = (vw * 0.8).max(200.0);
-        let box_x = cx - box_w * 0.5;
-        let batch_tex = if let Some(key) = ttf_key.as_deref()
-            && let Some(gf) = ttf_fonts.get_mut(key)
-        {
-            push_ttf_text_aligned(
-                &mut vertices,
-                &mut indices,
-                &mut gf.atlas,
-                box_x,
-                cursor_y,
-                -45.0,
-                box_w,
-                status_text,
-                14.0,
-                sub_col,
-                UiTextAlign::Center,
-                false,
-                None,
-            );
-            UiBatchTex::TtfFont(key.to_string())
-        } else {
-            push_ui_text_aligned(
-                &mut vertices,
-                &mut indices,
-                box_x,
-                cursor_y,
-                -45.0,
-                box_w,
-                status_text,
-                12.0,
-                sub_col,
-                UiTextAlign::Center,
-                false,
-                None,
-            );
-            UiBatchTex::Font
-        };
-        push_ui_batch(
-            &mut batches,
-            text_start,
-            indices.len() as u32 - text_start,
-            batch_tex,
-            None,
-        );
-        cursor_y += 26.0;
-    }
-
-    if cfg.show_progress_bar {
-        let bar_w = (vw * 0.42).clamp(180.0, 300.0);
-        let bar_h = 6.0;
-        let bar_x = cx - bar_w * 0.5;
-        let bar_y = cursor_y + 4.0;
-        let prog = state.progress.clamp(0.0, 1.0);
-
-        let bar_start = indices.len() as u32;
-        push_ui_rounded_rect(
-            &mut vertices,
-            &mut indices,
-            bar_x - 1.0,
-            bar_y - 1.0,
-            bar_w + 2.0,
-            bar_h + 2.0,
-            -46.0,
-            4.0,
-            [0.24, 0.28, 0.38, 0.7 * alpha],
-        );
-        push_ui_rounded_rect(
-            &mut vertices,
-            &mut indices,
-            bar_x,
-            bar_y,
-            bar_w,
-            bar_h,
-            -45.5,
-            3.0,
-            [0.10, 0.12, 0.18, 0.92 * alpha],
-        );
-        let fill_w = (bar_w * prog).max(if prog > 0.0 { 8.0 } else { 0.0 });
-        if fill_w > 0.5 {
-            push_ui_rounded_rect(
-                &mut vertices,
-                &mut indices,
-                bar_x,
-                bar_y,
-                fill_w,
-                bar_h,
-                -45.0,
-                3.0,
-                [accent[0], accent[1], accent[2], accent[3] * alpha],
-            );
-            if prog < 0.995 && fill_w > 24.0 {
-                let sweep = ((state.elapsed * 1.4).fract() * (fill_w - 18.0)).max(0.0);
-                push_ui_rounded_rect(
-                    &mut vertices,
-                    &mut indices,
-                    bar_x + sweep,
-                    bar_y + 0.5,
-                    18.0,
-                    bar_h - 1.0,
-                    -44.5,
-                    2.5,
-                    [0.95, 0.97, 1.0, 0.45 * alpha],
-                );
-            }
-        }
-        push_ui_batch(
-            &mut batches,
-            bar_start,
-            indices.len() as u32 - bar_start,
-            UiBatchTex::White,
-            None,
-        );
-    }
-
-    (vertices, indices, batches)
 }

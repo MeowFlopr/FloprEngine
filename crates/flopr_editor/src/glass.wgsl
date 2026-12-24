@@ -179,6 +179,18 @@ fn sample_glass_bg(uv: vec2<f32>, blur_weight: f32) -> vec3<f32> {
     return mix(sharp, soft, blur_weight);
 }
 
+fn sample_adaptive_luma(rect_origin: vec2<f32>, rect_size: vec2<f32>, src_origin: vec2<f32>, src_size: vec2<f32>) -> f32 {
+    let center_uv = (rect_origin + rect_size * 0.5 - src_origin) / src_size;
+    let half_span = (rect_size * 0.35) / src_size;
+    let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let c0 = dot(sample_glass_bg(center_uv, 1.0), luma_w);
+    let c1 = dot(sample_glass_bg(center_uv + vec2<f32>(-half_span.x, -half_span.y), 1.0), luma_w);
+    let c2 = dot(sample_glass_bg(center_uv + vec2<f32>(half_span.x, -half_span.y), 1.0), luma_w);
+    let c3 = dot(sample_glass_bg(center_uv + vec2<f32>(-half_span.x, half_span.y), 1.0), luma_w);
+    let c4 = dot(sample_glass_bg(center_uv + vec2<f32>(half_span.x, half_span.y), 1.0), luma_w);
+    return (c0 * 2.0 + c1 + c2 + c3 + c4) / 6.0;
+}
+
 @fragment
 fn fs_glass_surface(in: VsOut) -> @location(0) vec4<f32> {
     let half_size = gu.rect_px.zw * 0.5;
@@ -194,25 +206,28 @@ fn fs_glass_surface(in: VsOut) -> @location(0) vec4<f32> {
 
     let n = sd_round_box_normal(p, half_size, radius);
 
-    // Convex quarter-dome lens bevel thickness profile near perimeter.
-    let bevel = clamp(max(radius * 0.85, 14.0), 10.0, 30.0);
+    // Dual-zone Snell lensing (IOR 1.45): steep refractive bezel transitioning to subtle dome center.
+    let ior = 1.45;
+    let bevel = clamp(max(radius * 0.90, 14.0), 10.0, 32.0);
     let t = clamp(-d / bevel, 0.0, 1.0);
     let one_minus_t = 1.0 - t;
-    let lens_slope = one_minus_t / sqrt(max(1.0 - one_minus_t * one_minus_t, 0.035));
-    let normal_3d = normalize(vec3<f32>(n * lens_slope * 0.55, 1.0));
+    let rim_zone = pow(one_minus_t, 1.65);
+    let dome_zone = 1.0 - smoothstep(0.0, 1.0, length(p / max(half_size, vec2<f32>(1.0))));
+    let eta = 1.0 / ior;
+    let lens_slope = (one_minus_t / sqrt(max(1.0 - one_minus_t * one_minus_t, 0.04))) * 0.58;
+    let normal_3d = normalize(vec3<f32>(n * lens_slope, 1.0));
+    let refract_xy = refract(vec3<f32>(0.0, 0.0, -1.0), normal_3d, eta).xy;
 
     let src_size = max(gu.source_rect_px.zw, vec2<f32>(1.0));
     let base_uv = (in.pos.xy - gu.source_rect_px.xy) / src_size;
 
-    // Gentle magnification in the flat interior + strong Snell-style edge bending along the curved rim.
-    let center_zoom = (base_uv - ((center - gu.source_rect_px.xy) / src_size)) * -0.022;
-    let edge_bend = (-n * (gu.params.x * pow(one_minus_t, 1.45))) / src_size;
+    let center_zoom = (base_uv - ((center - gu.source_rect_px.xy) / src_size)) * (-0.028 * dome_zone);
+    let edge_bend = (refract_xy * gu.params.x * 1.35 * rim_zone - n * (gu.params.x * 0.35 * rim_zone)) / src_size;
     let disp_uv = edge_bend + center_zoom * t;
 
-    // Sharpness peaks right on the optical rim, transitioning smoothly into creamy frosted blur inside.
-    let blur_w = clamp(gu.params.z * (0.28 + 0.72 * smoothstep(0.0, 0.85, t)), 0.0, 1.0);
+    let blur_w = clamp(gu.params.z * (0.20 + 0.80 * smoothstep(0.0, 0.82, t)), 0.0, 1.0);
 
-    let disp_scale = gu.params.y * pow(one_minus_t, 1.7);
+    let disp_scale = gu.params.y * pow(one_minus_t, 1.45);
     let uv_r = base_uv + disp_uv * (1.0 + disp_scale);
     let uv_g = base_uv + disp_uv;
     let uv_b = base_uv + disp_uv * (1.0 - disp_scale);
@@ -223,22 +238,23 @@ fn fs_glass_surface(in: VsOut) -> @location(0) vec4<f32> {
         sample_glass_bg(uv_b, blur_w).b,
     );
 
-    // Vibrancy boost keeps refracted colors crisp instead of milky gray.
-    refracted = boost_vibrancy(refracted, 1.24);
+    refracted = boost_vibrancy(refracted, 1.26);
 
-    // Adaptive contrast cushion: darken slightly over bright areas to guarantee foreground text legibility.
-    let bg_luma = dot(refracted, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let tint_alpha = clamp(gu.tint_rgba.a + bg_luma * 0.14, 0.0, 0.76);
-    var glass = mix(refracted, gu.tint_rgba.rgb, tint_alpha);
+    // Adaptive backdrop luminance sampling ensures crisp legibility over bright 3D skies and dark interiors.
+    let regional_luma = sample_adaptive_luma(gu.rect_px.xy, gu.rect_px.zw, gu.source_rect_px.xy, src_size);
+    let local_luma = dot(refracted, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let bg_luma = max(regional_luma, local_luma);
+    let tint_cushion = smoothstep(0.18, 0.78, bg_luma) * 0.28;
+    let tint_alpha = clamp(gu.tint_rgba.a + tint_cushion, 0.0, 0.80);
+    let adapted_tint = mix(gu.tint_rgba.rgb, vec3<f32>(0.025, 0.030, 0.042), tint_cushion * 0.65);
+    var glass = mix(refracted, adapted_tint, tint_alpha);
 
-    // Fresnel + virtual top-left studio light + opposite internal caustic bounce.
-    let fresnel = pow(1.0 - clamp(normal_3d.z, 0.0, 1.0), 2.4);
+    let fresnel = pow(1.0 - clamp(normal_3d.z, 0.0, 1.0), 2.3);
     let light_top_left = normalize(vec3<f32>(-0.48, -0.78, 0.40));
     let light_bot_right = normalize(vec3<f32>(0.48, 0.78, 0.34));
     let key_spec = pow(max(dot(normal_3d, light_top_left), 0.0), 5.0);
     let bounce_spec = pow(max(dot(normal_3d, light_bot_right), 0.0), 7.0);
 
-    // Interactive cursor reflection sweeping along the glass bezel.
     var pointer_spec = 0.0;
     if gu.pointer_px.z > 0.005 {
         let dp = gu.pointer_px.xy - in.pos.xy;
@@ -251,14 +267,14 @@ fn fs_glass_surface(in: VsOut) -> @location(0) vec4<f32> {
     let rim_band = smoothstep(-2.4, -0.3, d) * smoothstep(0.6, -0.45, d);
     let directional_rim = pow(max(-0.42 * n.x - 0.90 * n.y, 0.0), 2.0);
     let opposite_rim = pow(max(0.42 * n.x + 0.90 * n.y, 0.0), 2.4);
+    let luma_rim_boost = 1.0 + smoothstep(0.35, 0.85, regional_luma) * 0.35;
 
-    let specular_col = mix(vec3<f32>(1.0), gu.accent_rgb.rgb, 0.18 + 0.28 * pointer_spec);
-    let rim_strength = rim_band * (0.14 + 0.58 * directional_rim + 0.22 * opposite_rim + 0.42 * pointer_spec);
+    let specular_col = mix(vec3<f32>(1.0), gu.accent_rgb.rgb, 0.16 + 0.24 * pointer_spec);
+    let rim_strength = rim_band * luma_rim_boost * (0.16 + 0.62 * directional_rim + 0.24 * opposite_rim + 0.42 * pointer_spec);
     let body_sheen = (fresnel * 0.22 + key_spec * 0.12 + bounce_spec * 0.05) * (0.35 + 0.65 * one_minus_t);
     glass += specular_col * (rim_strength + body_sheen);
 
-    // Subtle inner depth shadow along bottom interior edge.
-    let bottom_shadow = smoothstep(0.0, 1.0, n.y) * smoothstep(-10.0, 0.0, d) * 0.06;
+    let bottom_shadow = smoothstep(0.0, 1.0, n.y) * smoothstep(-10.0, 0.0, d) * 0.08;
     glass *= (1.0 - bottom_shadow);
 
     let dither = (hash12(in.pos.xy) - 0.5) / 255.0;

@@ -1,5 +1,11 @@
 //! Audio playback worker (`rodio`) supporting spatial panning, ambient channels, music crossfade, and procedural `.sfx.ron`/`.music.ron` assets.
 
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "android", test)))]
+mod output_gate;
+mod spatial;
+#[cfg(not(target_arch = "wasm32"))]
+mod stereo;
+
 use flopr_core::{AssetPack, AudioCommand};
 #[cfg(not(target_arch = "wasm32"))]
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source, source::ChannelVolume};
@@ -15,6 +21,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 enum AudioWorkerMsg {
+    #[cfg(any(target_os = "android", test))]
+    SuspendOutput(bool),
+    Play3D {
+        bytes: Arc<[u8]>,
+        rel: String,
+        speed: f32,
+        looping: bool,
+        control: Arc<spatial::Control>,
+    },
     PlaySfx {
         bytes: Arc<[u8]>,
         rel: String,
@@ -66,6 +81,7 @@ pub struct AudioEngine {
     music_track_volume: f32,
     ambient_track_volumes: HashMap<String, f32>,
     listener_pos: [f32; 2],
+    stage: spatial::Stage,
     listener_pos_3d: [f32; 3],
     listener_forward_3d: [f32; 3],
     listener_up_3d: [f32; 3],
@@ -121,7 +137,8 @@ impl AudioEngine {
                         music_track_volume: 1.0,
                         ambient_track_volumes: HashMap::new(),
                         listener_pos: [0.0, 0.0],
-                        listener_pos_3d: [0.0, 0.0, 0.0],
+                        stage: spatial::Stage::default(),
+                        listener_pos_3d: [0.0; 3],
                         listener_forward_3d: [0.0, 0.0, -1.0],
                         listener_up_3d: [0.0, 1.0, 0.0],
                     },
@@ -149,7 +166,8 @@ impl AudioEngine {
             music_track_volume: 1.0,
             ambient_track_volumes: HashMap::new(),
             listener_pos: [0.0, 0.0],
-            listener_pos_3d: [0.0, 0.0, 0.0],
+            stage: spatial::Stage::default(),
+            listener_pos_3d: [0.0; 3],
             listener_forward_3d: [0.0, 0.0, -1.0],
             listener_up_3d: [0.0, 1.0, 0.0],
         }
@@ -171,7 +189,8 @@ impl AudioEngine {
             music_track_volume: 1.0,
             ambient_track_volumes: HashMap::new(),
             listener_pos: [0.0, 0.0],
-            listener_pos_3d: [0.0, 0.0, 0.0],
+            stage: spatial::Stage::default(),
+            listener_pos_3d: [0.0; 3],
             listener_forward_3d: [0.0, 0.0, -1.0],
             listener_up_3d: [0.0, 1.0, 0.0],
         }
@@ -225,9 +244,17 @@ impl AudioEngine {
     }
 
     pub fn stop_all(&mut self) {
+        self.clear_spatial();
         self.ambient_track_volumes.clear();
         if let Some(tx) = &self.worker_tx {
             let _ = tx.send(AudioWorkerMsg::StopAll);
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub fn set_output_suspended(&self, value: bool) {
+        if let Some(tx) = &self.worker_tx {
+            let _ = tx.send(AudioWorkerMsg::SuspendOutput(value));
         }
     }
 
@@ -295,11 +322,13 @@ impl AudioEngine {
                 }
                 AudioCommand::SetMasterVolume(v) => {
                     self.master_volume = v.clamp(0.0, 2.0);
+                    self.sync_spatial();
                     self.sync_music_gain();
                     self.sync_ambient_gains();
                 }
                 AudioCommand::SetSfxVolume(v) => {
                     self.sfx_volume = v.clamp(0.0, 2.0);
+                    self.sync_spatial();
                 }
                 AudioCommand::SetMusicVolume(v) => {
                     self.music_volume = v.clamp(0.0, 2.0);
@@ -371,59 +400,15 @@ impl AudioEngine {
                 AudioCommand::SetListenerPos(pos) => {
                     self.listener_pos = pos;
                 }
-                AudioCommand::PlaySfxSpatial3D {
-                    path,
-                    volume,
-                    pitch,
-                    pos,
-                    max_distance,
-                } => {
-                    let dx = pos[0] - self.listener_pos_3d[0];
-                    let dy = pos[1] - self.listener_pos_3d[1];
-                    let dz = pos[2] - self.listener_pos_3d[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    let range = max_distance.max(0.5);
-                    let norm = (1.0 - dist / range).clamp(0.0, 1.0);
-                    let atten = norm * norm;
-                    let f = self.listener_forward_3d;
-                    let u = self.listener_up_3d;
-                    let rx = f[1] * u[2] - f[2] * u[1];
-                    let ry = f[2] * u[0] - f[0] * u[2];
-                    let rz = f[0] * u[1] - f[1] * u[0];
-                    let rlen = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-5);
-                    let right = [rx / rlen, ry / rlen, rz / rlen];
-                    let pan = if dist > 1e-4 {
-                        ((dx * right[0] + dy * right[1] + dz * right[2]) / dist).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    if atten > 0.001
-                        && let Err(err) = self.play_sfx_panned(
-                            project_root,
-                            pack,
-                            &path,
-                            volume * atten,
-                            pitch,
-                            pan,
-                        )
-                    {
+                AudioCommand::PlaySfxSpatial3D { .. }
+                | AudioCommand::SetListener3D { .. }
+                | AudioCommand::PlayLoop3D { .. }
+                | AudioCommand::SetLoop3D { .. }
+                | AudioCommand::StopLoop3D(_)
+                | AudioCommand::ResetSpatial3D => {
+                    if let Err(err) = self.spatial_command(project_root, pack, cmd) {
                         errors.push(err);
                     }
-                }
-                AudioCommand::SetListener3D { pos, forward, up } => {
-                    self.listener_pos_3d = pos;
-                    let fl = (forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]).sqrt();
-                    self.listener_forward_3d = if fl > 1e-5 {
-                        [forward[0] / fl, forward[1] / fl, forward[2] / fl]
-                    } else {
-                        [0.0, 0.0, -1.0]
-                    };
-                    let ul = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
-                    self.listener_up_3d = if ul > 1e-5 {
-                        [up[0] / ul, up[1] / ul, up[2] / ul]
-                    } else {
-                        [0.0, 1.0, 0.0]
-                    };
                 }
             }
         }
@@ -790,7 +775,7 @@ fn open_audio_sink() -> Result<MixerDeviceSink, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_music_player(
-    sink: &MixerDeviceSink,
+    mixer: &rodio::mixer::Mixer,
     bytes: Arc<[u8]>,
     rel: &str,
     gain: f32,
@@ -799,7 +784,7 @@ fn spawn_music_player(
     if looping {
         Decoder::new_looped(Cursor::new(bytes))
             .map(|src| {
-                let player = Player::connect_new(sink.mixer());
+                let player = Player::connect_new(mixer);
                 player.set_volume(gain);
                 player.append(src);
                 player
@@ -808,7 +793,7 @@ fn spawn_music_player(
     } else {
         Decoder::new(Cursor::new(bytes))
             .map(|src| {
-                let player = Player::connect_new(sink.mixer());
+                let player = Player::connect_new(mixer);
                 player.set_volume(gain);
                 player.append(src);
                 player
@@ -817,7 +802,6 @@ fn spawn_music_player(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_SFX_VOICES: usize = 32;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -826,6 +810,12 @@ fn audio_worker_loop(
     rx: mpsc::Receiver<AudioWorkerMsg>,
     error_tx: Sender<String>,
 ) {
+    #[cfg(any(target_os = "android", test))]
+    let suspension = output_gate::Suspension::default();
+    #[cfg(any(target_os = "android", test))]
+    let mixer = &suspension.attach(sink.mixer(), sink.config().channel_count(), sink.config().sample_rate());
+    #[cfg(not(any(target_os = "android", test)))]
+    let mixer = sink.mixer();
     let mut music_player: Option<Player> = None;
     let mut ambient_players: HashMap<String, Player> = HashMap::new();
     let mut sfx_players: Vec<Player> = Vec::new();
@@ -848,6 +838,40 @@ fn audio_worker_loop(
 
         if let Some(m) = msg {
             match m {
+                #[cfg(any(target_os = "android", test))]
+                AudioWorkerMsg::SuspendOutput(value) => suspension.set(value),
+                AudioWorkerMsg::Play3D { bytes, rel, speed, looping, control } => {
+                    if control.stopped() {
+                        continue;
+                    }
+                    if looping {
+                        match Decoder::new_looped(Cursor::new(bytes)) {
+                            Ok(source) => {
+                                mixer.add(stereo::Stereo::new(source, control, true));
+                            }
+                            Err(e) => {
+                                control.stop();
+                                let _ = error_tx.send(format!("Audio decode error ({rel}): {e}"));
+                            }
+                        }
+                    } else {
+                        match Decoder::new(Cursor::new(bytes)) {
+                            Ok(source) => {
+                                sfx_players.retain(|p| !p.empty());
+                                while sfx_players.len() >= MAX_SFX_VOICES {
+                                    sfx_players.remove(0).stop();
+                                }
+                                let player = Player::connect_new(mixer);
+                                player.append(stereo::Stereo::new(source.speed(speed), control, false));
+                                sfx_players.push(player);
+                            }
+                            Err(e) => {
+                                control.stop();
+                                let _ = error_tx.send(format!("Audio decode error ({rel}): {e}"));
+                            }
+                        }
+                    }
+                }
                 AudioWorkerMsg::PlaySfx {
                     bytes,
                     rel,
@@ -862,7 +886,7 @@ fn audio_worker_loop(
                     }
                     match Decoder::new(Cursor::new(bytes)) {
                         Ok(source) => {
-                            let player = Player::connect_new(sink.mixer());
+                            let player = Player::connect_new(mixer);
                             if pan.abs() > 0.001 {
                                 let left = ((1.0 - pan) * 0.5).max(0.0).sqrt();
                                 let right = ((1.0 + pan) * 0.5).max(0.0).sqrt();
@@ -889,7 +913,7 @@ fn audio_worker_loop(
                 } => {
                     fading_out = None;
                     fading_in = None;
-                    match spawn_music_player(&sink, bytes, &rel, gain, looping) {
+                    match spawn_music_player(mixer, bytes, &rel, gain, looping) {
                         Ok(player) => {
                             music_player = Some(player);
                         }
@@ -910,7 +934,7 @@ fn audio_worker_loop(
                         let start_vol = old_player.volume();
                         fading_out = Some((old_player, start_vol, Instant::now(), dur));
                     }
-                    match spawn_music_player(&sink, bytes, &rel, 0.0, looping) {
+                    match spawn_music_player(mixer, bytes, &rel, 0.0, looping) {
                         Ok(player) => {
                             music_player = Some(player);
                             fading_in = Some((gain, Instant::now(), dur));
@@ -926,7 +950,7 @@ fn audio_worker_loop(
                     rel,
                     gain,
                     looping,
-                } => match spawn_music_player(&sink, bytes, &rel, gain, looping) {
+                } => match spawn_music_player(mixer, bytes, &rel, gain, looping) {
                     Ok(player) => {
                         ambient_players.insert(channel, player);
                     }

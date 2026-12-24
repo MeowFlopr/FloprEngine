@@ -3,8 +3,13 @@ use bytemuck::{Pod, Zeroable};
 pub const MAX_LIGHTS_3D: usize = 64;
 pub const SHADOW_CASCADE_COUNT: usize = 3;
 pub const SHADOW_MAP_SIZE: u32 = 2048;
-pub const MAX_LOCAL_SHADOW_LAYERS: usize = 12;
+pub const MAX_LOCAL_SHADOW_LAYERS: usize = 32;
 pub const LOCAL_SHADOW_SIZE: u32 = 1024;
+pub const MAX_REFLECTION_PROBES: usize = 8;
+pub const PROBE_FACE_SIZE: u32 = 128;
+pub const PROBE_EQUIRECT_W: u32 = 256;
+pub const PROBE_EQUIRECT_H: u32 = 128;
+pub const PROBE_MIP_LEVELS: u32 = 5;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -150,6 +155,34 @@ impl Default for LocalShadowUniformGpu {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
+pub(crate) struct ProbeEntryGpu {
+    pub center_intensity: [f32; 4],
+    pub extents_blend: [f32; 4],
+    pub meta: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub(crate) struct ProbeUniformGpu {
+    pub count: [u32; 4],
+    pub items: [ProbeEntryGpu; MAX_REFLECTION_PROBES],
+}
+
+impl Default for ProbeUniformGpu {
+    fn default() -> Self {
+        Self {
+            count: [0; 4],
+            items: [ProbeEntryGpu {
+                center_intensity: [0.0; 4],
+                extents_blend: [1.0, 1.0, 1.0, 1.0],
+                meta: [0.0; 4],
+            }; MAX_REFLECTION_PROBES],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
 pub(crate) struct ShadowCamUniformGpu {
     pub light_vp: [[f32; 4]; 4],
 }
@@ -161,6 +194,7 @@ pub(crate) struct Object3DGpu {
     pub normal_mat: [[f32; 4]; 4],
     pub tint_linear: [f32; 4],
     pub flags: [u32; 4],
+    pub uv_metric_scale: [f32; 4],
 }
 
 #[repr(C)]
@@ -177,6 +211,8 @@ pub(crate) struct Material3DUniform {
     pub clay_params: [f32; 4],
     pub surface_params: [f32; 4],
     pub subsurface_color_linear: [f32; 4],
+    pub tile_params: [f32; 4],
+    pub shader_params: [f32; 4],
 }
 
 #[repr(C)]

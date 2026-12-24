@@ -1,5 +1,5 @@
 use crate::state::{CinematicMutation, SharedScriptFrame};
-use flopr_core::{Camera, CameraMode, CutsceneAction, EngineWorld, EntityMeta, Transform};
+use flopr_core::{Camera, CameraMode, CutsceneAction, EngineWorld, EntityMeta};
 use glam::{Vec3, Vec4};
 use rhai::{Dynamic, Engine, Map};
 use serde_json::{Value, json};
@@ -11,6 +11,62 @@ fn vec3_to_map(v: [f32; 3]) -> Map {
     m.insert("y".into(), Dynamic::from(v[1] as f64));
     m.insert("z".into(), Dynamic::from(v[2] as f64));
     m
+}
+
+fn view_projection(frame: &SharedScriptFrame) -> Option<glam::Mat4> {
+    let [width, height] = frame.viewport_size;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let aspect = (w / h).max(0.01);
+    let snap = &frame.snapshot;
+    let eye = Vec3::from_array(snap.cam3d_eye);
+    let target = Vec3::from_array(snap.cam3d_target);
+    let up = Vec3::from_array(snap.cam3d_up);
+    let view = flopr_core::camera_view_3d(eye, target, up);
+    let near = snap.cam3d_near.max(0.02);
+    let far = snap.cam3d_far.max(near + 1.0);
+    let proj = if let Some(oh) = snap.cam3d_ortho_height {
+        let half_h = (oh * 0.5).max(0.1);
+        let half_w = half_h * aspect;
+        glam::camera::rh::proj::directx::orthographic(-half_w, half_w, -half_h, half_h, near, far)
+    } else {
+        glam::camera::rh::proj::directx::perspective(
+            snap.cam3d_fov_deg.clamp(15.0, 140.0).to_radians(),
+            aspect,
+            near,
+            far,
+        )
+    };
+    let vp = proj * view;
+    vp.is_finite().then_some(vp)
+}
+
+fn screen_ray(frame: &SharedScriptFrame, x: f64, y: f64) -> Option<flopr_core::Ray3D> {
+    let [width, height] = frame.viewport_size;
+    if !(0.0..width as f64).contains(&x) || !(0.0..height as f64).contains(&y) {
+        return None;
+    }
+    let vp = view_projection(frame)?;
+    if vp.determinant() == 0.0 {
+        return None;
+    }
+    let ray = flopr_core::screen_to_ray_3d([x as f32, y as f32], frame.viewport_size, vp.inverse());
+    (Vec3::from_array(ray.origin).is_finite() && Vec3::from_array(ray.dir).is_normalized())
+        .then_some(ray)
+}
+
+fn screen_raycast(frame: &SharedScriptFrame, x: f64, y: f64, distance: f64, mask: u32) -> Dynamic {
+    let Some(ray) = screen_ray(frame, x, y) else {
+        return Dynamic::UNIT;
+    };
+    if !(distance as f32).is_finite() || distance <= 0.0 {
+        return Dynamic::UNIT;
+    }
+    let [ox, oy, oz] = ray.origin.map(f64::from);
+    let [dx, dy, dz] = ray.dir.map(f64::from);
+    crate::api3d::do_raycast_3d(frame, ox, oy, oz, dx, dy, dz, distance, mask)
 }
 
 pub(crate) fn register_api_cinematics(engine: &mut Engine, shared: Arc<Mutex<SharedScriptFrame>>) {
@@ -249,6 +305,7 @@ pub(crate) fn register_api_cinematics(engine: &mut Engine, shared: Arc<Mutex<Sha
                 None
             };
             s.lock().unwrap().cinematic_mutations.push(CinematicMutation::SetCamera3DPose {
+                feed_id: None,
                 pos: [px as f32, py as f32, pz as f32],
                 target: [tx as f32, ty as f32, tz as f32],
                 fov_deg: fov,
@@ -257,26 +314,66 @@ pub(crate) fn register_api_cinematics(engine: &mut Engine, shared: Arc<Mutex<Sha
     );
 
     let s = Arc::clone(&shared);
+    engine.register_fn("set_camera_feed_active_3d", move |id: i64, active: bool| {
+        if id > 0 {
+            s.lock().unwrap().cinematic_mutations.push(CinematicMutation::SetCameraFeedActive {
+                id: id as u64,
+                active,
+            });
+        }
+    });
+
+    let s = Arc::clone(&shared);
+    engine.register_fn(
+        "set_camera_feed_pose_3d",
+        move |id: i64, px: f64, py: f64, pz: f64, tx: f64, ty: f64, tz: f64, fov_deg: f64| {
+            if id > 0 && [px, py, pz, tx, ty, tz, fov_deg].iter().all(|v| (*v as f32).is_finite()) {
+                s.lock().unwrap().cinematic_mutations.push(CinematicMutation::SetCamera3DPose {
+                    feed_id: Some(id as u64),
+                    pos: [px as f32, py as f32, pz as f32],
+                    target: [tx as f32, ty as f32, tz as f32],
+                    fov_deg: (fov_deg > 1.0).then_some(fov_deg.clamp(15.0, 140.0) as f32),
+                });
+            }
+        },
+    );
+
+    let s = Arc::clone(&shared);
+    engine.register_fn("screen_to_ray_3d", move |x: f64, y: f64| -> Dynamic {
+        let Some(ray) = screen_ray(&s.lock().unwrap(), x, y) else {
+            return Dynamic::UNIT;
+        };
+        let mut out = Map::new();
+        for (i, axis) in ["x", "y", "z"].iter().enumerate() {
+            out.insert(format!("o{axis}").into(), Dynamic::from(ray.origin[i] as f64));
+            out.insert(format!("d{axis}").into(), Dynamic::from(ray.dir[i] as f64));
+        }
+        Dynamic::from_map(out)
+    });
+
+    let s = Arc::clone(&shared);
+    engine.register_fn("screen_raycast_3d", move |x: f64, y: f64, distance: f64| {
+        screen_raycast(&s.lock().unwrap(), x, y, distance, u32::MAX)
+    });
+
+    let s = Arc::clone(&shared);
+    engine.register_fn(
+        "screen_raycast_3d_mask",
+        move |x: f64, y: f64, distance: f64, mask: i64| {
+            screen_raycast(&s.lock().unwrap(), x, y, distance, mask.clamp(0, u32::MAX as i64) as u32)
+        },
+    );
+
+    let s = Arc::clone(&shared);
     engine.register_fn("world_to_screen_3d", move |x: f64, y: f64, z: f64| -> Map {
         let frame = s.lock().unwrap();
         let w = frame.viewport_size[0].max(1) as f32;
         let h = frame.viewport_size[1].max(1) as f32;
-        let aspect = (w / h).max(0.01);
-        let snap = &frame.snapshot;
-        let view = glam::camera::rh::view::look_at_mat4(
-            Vec3::from_array(snap.cam3d_eye),
-            Vec3::from_array(snap.cam3d_target),
-            Vec3::from_array(snap.cam3d_up),
-        );
-        let proj = glam::camera::rh::proj::directx::perspective(
-            snap.cam3d_fov_deg.clamp(15.0, 140.0).to_radians(),
-            aspect,
-            snap.cam3d_near.max(0.02),
-            snap.cam3d_far.max(snap.cam3d_near.max(0.02) + 1.0),
-        );
-        let clip = proj * view * Vec4::new(x as f32, y as f32, z as f32, 1.0);
+        let clip = view_projection(&frame)
+            .map(|vp| vp * Vec4::new(x as f32, y as f32, z as f32, 1.0))
+            .unwrap_or(Vec4::ZERO);
         let mut out = Map::new();
-        if clip.w <= 1e-4 {
+        if !clip.is_finite() || clip.w <= 1e-4 {
             out.insert("x".into(), Dynamic::from(-10000.0_f64));
             out.insert("y".into(), Dynamic::from(-10000.0_f64));
             out.insert("visible".into(), Dynamic::from(false));
@@ -293,77 +390,101 @@ pub(crate) fn register_api_cinematics(engine: &mut Engine, shared: Arc<Mutex<Sha
     });
 }
 
-fn find_active_cam3d_id(world: &EngineWorld) -> Option<u64> {
-    world
-        .ecs
-        .query::<(&EntityMeta, &Camera)>()
-        .iter()
-        .find_map(|(m, c)| {
-            (c.active
-                && world.is_entity_active_in_hierarchy(m.id)
-                && matches!(c.mode, CameraMode::Perspective3D { .. }))
-            .then_some(m.id)
-        })
+fn feed_key(world: &EngineWorld, id: u64) -> Option<String> {
+    let cam = world.ecs.get::<&Camera>(*world.id_to_entity.get(&id)?).ok()?;
+    if matches!(cam.mode, CameraMode::Ortho2D { .. }) {
+        return None;
+    }
+    cam.normalized_render_target()
 }
 
 pub(crate) fn apply_cinematic_mutation(world: &mut EngineWorld, cmd: CinematicMutation) {
     match cmd {
-        CinematicMutation::SetCamera3DPos { pos } => {
-            if let Some(cid) = find_active_cam3d_id(world)
-                && let Some(&ent) = world.id_to_entity.get(&cid)
-                && let Ok(mut tr) = world.ecs.get::<&mut Transform>(ent)
+        CinematicMutation::SetCameraFeedActive { id, active } => {
+            if let Some(key) = feed_key(world, id)
+                && (!active || world.is_entity_active_in_hierarchy(id))
             {
-                tr.position = pos;
+                for (meta, cam) in world.ecs.query_mut::<(&EntityMeta, &mut Camera)>() {
+                    if meta.id == id {
+                        cam.active = active;
+                    } else if active && cam.active && cam.normalized_render_target().as_ref() == Some(&key) {
+                        cam.active = false;
+                    }
+                }
+            }
+        }
+        CinematicMutation::SetCamera3DPos { pos } => {
+            if let Some(cid) = world.active_camera_3d_id() {
+                world.set_camera_world_position(cid, pos);
             }
         }
         CinematicMutation::SetCamera3DTarget { target } => {
-            if let Some(cid) = find_active_cam3d_id(world)
+            if let Some(cid) = world.active_camera_3d_id()
                 && let Some(&ent) = world.id_to_entity.get(&cid)
                 && let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent)
-                && let CameraMode::Perspective3D {
-                    target: ref mut cam_t,
-                    ..
-                } = cam.mode
             {
-                *cam_t = target;
-                cam.use_transform_rotation = false;
+                match &mut cam.mode {
+                    CameraMode::Perspective3D { target: cam_t, .. }
+                    | CameraMode::Ortho3D { target: cam_t, .. } => {
+                        *cam_t = target;
+                        cam.use_transform_rotation = false;
+                    }
+                    CameraMode::Ortho2D { .. } => {}
+                }
             }
         }
         CinematicMutation::SetCamera3DFov { fov_deg } => {
-            if let Some(cid) = find_active_cam3d_id(world)
+            if let Some(cid) = world.active_camera_3d_id()
                 && let Some(&ent) = world.id_to_entity.get(&cid)
                 && let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent)
-                && let CameraMode::Perspective3D {
-                    fov_deg: ref mut cam_f,
-                    ..
-                } = cam.mode
             {
-                *cam_f = fov_deg.clamp(15.0, 140.0);
+                match &mut cam.mode {
+                    CameraMode::Perspective3D { fov_deg: cam_f, .. } => {
+                        *cam_f = fov_deg.clamp(15.0, 140.0);
+                    }
+                    CameraMode::Ortho3D { ortho_height, .. } => {
+                        *ortho_height = fov_deg.max(0.2);
+                    }
+                    CameraMode::Ortho2D { .. } => {}
+                }
             }
         }
         CinematicMutation::SetCamera3DPose {
+            feed_id,
             pos,
             target,
             fov_deg,
         } => {
-            if let Some(cid) = find_active_cam3d_id(world)
+            let camera = match feed_id {
+                Some(id) => feed_key(world, id).map(|_| id),
+                None => world.active_camera_3d_id(),
+            };
+            if let Some(cid) = camera
                 && let Some(&ent) = world.id_to_entity.get(&cid)
             {
-                if let Ok(mut tr) = world.ecs.get::<&mut Transform>(ent) {
-                    tr.position = pos;
-                }
-                if let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent)
-                    && let CameraMode::Perspective3D {
-                        target: ref mut cam_t,
-                        fov_deg: ref mut cam_f,
-                    } = cam.mode
-                {
-                    *cam_t = target;
-                    if let Some(f) = fov_deg {
-                        *cam_f = f.clamp(15.0, 140.0);
-                    }
-                }
+                world.set_camera_world_position(cid, pos);
                 if let Ok(mut cam) = world.ecs.get::<&mut Camera>(ent) {
+                    match &mut cam.mode {
+                        CameraMode::Perspective3D {
+                            target: cam_t,
+                            fov_deg: cam_f,
+                        } => {
+                            *cam_t = target;
+                            if let Some(f) = fov_deg {
+                                *cam_f = f.clamp(15.0, 140.0);
+                            }
+                        }
+                        CameraMode::Ortho3D {
+                            target: cam_t,
+                            ortho_height,
+                        } => {
+                            *cam_t = target;
+                            if let Some(oh) = fov_deg {
+                                *ortho_height = oh.max(0.2);
+                            }
+                        }
+                        CameraMode::Ortho2D { .. } => {}
+                    }
                     cam.use_transform_rotation = false;
                 }
             }
@@ -417,7 +538,11 @@ pub(crate) fn rhai_api_cinematics_reference() -> Value {
             "cutscene_wait(dur) / cutscene_event(name, data) / cutscene_play([skippable]) / cutscene_skip() / is_cutscene_active() -> bool",
             "get_camera_3d_pos() / get_camera_3d_target() -> #{ x, y, z } / get_camera_3d_fov() -> float",
             "set_camera_3d_pos(x, y, z) / set_camera_3d_target(x, y, z) / set_camera_3d_fov(fov_deg) / set_camera_3d_pose(px, py, pz, tx, ty, tz, fov_deg)",
+            "set_camera_feed_active_3d(id, active): enable one 3D feed per rt:name or pause this feed. Never affects the main camera.",
+            "set_camera_feed_pose_3d(id, px, py, pz, tx, ty, tz, fov_deg): world-space pose of a 3D render-target camera, fov <= 1 preserves lens.",
             "world_to_screen_3d(x, y, z) -> #{ x, y, visible }",
+            "screen_to_ray_3d(x, y) -> #{ ox, oy, oz, dx, dy, dz } or (); top-left viewport pixels, near plane origin, unit direction.",
+            "screen_raycast_3d(x, y, distance) / screen_raycast_3d_mask(x, y, distance, mask): nearest solid raycast_3d hit or () in this tick's main camera snapshot. Skips self and triggers.",
             "3D & UI tweens via tween/tween_entity/tween_ui: pos_z, rot_x, rot_y, scale_z, camera_fov, camera_target_x/y/z, light_intensity, ui_scale"
         ]
     })
@@ -428,6 +553,159 @@ mod tests {
     use crate::ScriptHost;
     use flopr_core::{Camera, CameraMode, EngineWorld, EntityData, Script, UiElement, ViewMode};
     use std::fs;
+
+    fn camera(name: &str, position: [f32; 3], feed: Option<&str>, active: bool) -> EntityData {
+        let mut entity = EntityData::new_empty(0, name);
+        entity.transform.position = position;
+        entity.camera = Some(Camera {
+            mode: CameraMode::Perspective3D {
+                fov_deg: 60.0,
+                target: [0.0; 3],
+            },
+            render_target: feed.map(str::to_owned),
+            active,
+            ..Default::default()
+        });
+        entity
+    }
+
+    fn snapshot_host(world: &mut EngineWorld) -> ScriptHost {
+        let mut host = ScriptHost::new();
+        let mut frame = host.shared.lock().unwrap();
+        frame.viewport_size = world.viewport_size;
+        frame.snapshot = crate::snapshot::collect_snapshots(world, &mut host.tilemap_cache);
+        drop(frame);
+        host
+    }
+
+    #[test]
+    fn rhai_main_camera_and_parented_feeds_switch_independently() {
+        let mut world = EngineWorld::new();
+        world.view_mode = ViewMode::Mode3D;
+        let mut rig = EntityData::new_empty(0, "Rig");
+        rig.transform.position = [10.0, 0.0, 0.0];
+        let rig_id = world.spawn_from_data(rig);
+        let old = world.spawn_from_data(camera("Old", [6.0; 3], Some("screen"), true));
+        let other = world.spawn_from_data(camera("Other", [7.0; 3], Some("other"), true));
+        let mut next = camera("Next", [5.0; 3], Some(" rt:screen "), false);
+        next.parent = Some(rig_id);
+        let next_id = world.spawn_from_data(next);
+        let mut viewer = camera("Viewer", [0.0, 0.0, 4.0], None, true);
+        viewer.parent = Some(rig_id);
+        let viewer_id = world.spawn_from_data(viewer);
+        let host = snapshot_host(&mut world);
+
+        host.engine.run(r#"
+            let next = find_by_name("Next").id;
+            let main = find_by_name("Viewer").id;
+            set_camera_3d_pose(1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 65.0);
+            set_camera_feed_pose_3d(next, 9.0, 7.0, 0.0, 6.0, 0.0, 0.0, 43.0);
+            set_camera_feed_active_3d(next, true);
+            set_camera_feed_active_3d(main, false);
+            set_camera_feed_active_3d(9999, true);
+            set_camera_feed_pose_3d(main, 15.0, 7.0, 0.0, 6.0, 0.0, 0.0, 43.0);
+        "#).unwrap();
+        assert_eq!(world.world_transform(viewer_id).position, [10.0, 0.0, 4.0]);
+        for cmd in host.shared.lock().unwrap().cinematic_mutations.drain(..) {
+            super::apply_cinematic_mutation(&mut world, cmd);
+        }
+
+        assert_eq!(world.active_camera_id(), Some(viewer_id));
+        assert_eq!(world.world_transform(viewer_id).position, [1.0, 2.0, 3.0]);
+        assert_eq!(world.world_transform(next_id).position, [9.0, 7.0, 0.0]);
+        assert_eq!(world.world_transform(old).position, [6.0; 3]);
+        let feeds = world.active_render_target_cameras();
+        assert_eq!(feeds.len(), 2);
+        assert_eq!(feeds[0].0, other);
+        assert_eq!(feeds[1].0, next_id);
+        assert!(matches!(feeds[1].2.mode, CameraMode::Perspective3D { fov_deg: 43.0, .. }));
+    }
+
+    #[test]
+    fn rhai_screen_rays_hit_mesh_walls_and_respect_layers_in_both_projections() {
+        use flopr_core::{Collider3D, ColliderShape3D, Mesh3D, MeshKind};
+
+        for ortho in [false, true] {
+            let mut world = EngineWorld::new();
+            world.view_mode = ViewMode::Mode3D;
+            world.viewport_size = [1280, 720];
+            world.spawn_from_data(camera("Remote", [7.0; 3], Some("monitor"), true));
+            let mut viewer = camera("Viewer", [0.0, 0.0, 5.0], None, true);
+            if ortho {
+                viewer.camera.as_mut().unwrap().mode = CameraMode::Ortho3D {
+                    ortho_height: 6.0,
+                    target: [0.0; 3],
+                };
+            }
+            world.spawn_from_data(viewer);
+            let mut wall = EntityData::new_empty(0, "Wall");
+            wall.mesh = Some(Mesh3D { kind: MeshKind::Cube, ..Default::default() });
+            wall.transform.scale = [6.0, 6.0, 0.5];
+            wall.collider3d = Some(Collider3D {
+                shape: ColliderShape3D::TriMesh,
+                layer: 2,
+                is_static: true,
+                ..Default::default()
+            });
+            world.spawn_from_data(wall);
+            let mut object = EntityData::new_empty(0, "Behind");
+            object.transform.position = [0.0, 0.0, -2.0];
+            object.collider3d = Some(Collider3D {
+                shape: ColliderShape3D::Sphere { radius: 0.3 },
+                layer: 4,
+                is_static: true,
+                ..Default::default()
+            });
+            world.spawn_from_data(object);
+            let host = snapshot_host(&mut world);
+            let status = host.engine.eval::<bool>(r#"
+                let cx = viewport_width() * 0.5;
+                let cy = viewport_height() * 0.5;
+                let ray = screen_to_ray_3d(cx, cy);
+                let center = screen_raycast_3d(cx, cy, 9.0);
+                let mask = screen_raycast_3d_mask(cx, cy, 9.0, 4);
+                let point = world_to_screen_3d(1.0, 0.5, 0.0);
+                let off_center = screen_raycast_3d(point.x, point.y, 9.0);
+                let back = world_to_screen_3d(off_center.x, off_center.y, off_center.z);
+                ray.dz < -0.999 && ray.oz < 5.0 && ray.oz > 4.0
+                    && center.name == "Wall" && mask.name == "Behind"
+                    && raycast_3d(0.0, 0.0, 5.0, 0.0, 0.0, -1.0, 9.0).name == "Wall"
+                    && point.visible && off_center.name == "Wall"
+                    && abs(back.x - point.x) < 0.1 && abs(back.y - point.y) < 0.1
+                    && screen_raycast_3d(cx, cy, 1.0) == ()
+                    && screen_raycast_3d(-1.0, cy, 10.0) == ()
+                    && screen_to_ray_3d(1280.0, cy) == ()
+                    && screen_raycast_3d_mask(cx, cy, 9.0, 0) == ()
+            "#).unwrap();
+            assert!(status, "orthographic: {ortho}");
+        }
+    }
+
+    #[test]
+    fn rhai_vertical_view_hits_terrain_without_blocking_clearance_above_it() {
+        use flopr_core::{Terrain3D, TerrainPreset3D};
+
+        let mut world = EngineWorld::new();
+        world.view_mode = ViewMode::Mode3D;
+        world.viewport_size = [800, 600];
+        world.spawn_from_data(camera("Ceiling", [0.0, 5.0, 0.0], None, true));
+        let mut ground = EntityData::new_empty(0, "Ground");
+        ground.terrain3d = Some(Terrain3D {
+            collider: true,
+            preset: TerrainPreset3D::Flat,
+            resolution_x: 8,
+            resolution_z: 8,
+            ..Default::default()
+        });
+        world.spawn_from_data(ground);
+        let host = snapshot_host(&mut world);
+        assert!(host.engine.eval::<bool>(r#"
+            let hit = screen_raycast_3d(400.0, 300.0, 20.0);
+            hit.name == "Ground" && abs(hit.y) < 0.01
+                && is_walkable_3d(0.0, 0.0, 0.0, 0.3, 1.7)
+                && overlap_sphere_3d(0.0, 1.5, 0.0, 0.25).len == 0
+        "#).unwrap());
+    }
 
     #[test]
     fn rhai_cinematics_camera3d_projection_and_tweens_work() {

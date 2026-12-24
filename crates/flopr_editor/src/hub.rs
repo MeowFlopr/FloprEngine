@@ -32,6 +32,7 @@ pub struct HubState {
     pub studio: crate::studio::StudioState,
     dialog: Option<ProjectDialog>,
     previews: ProjectPreviews,
+    force_preview_refresh: bool,
 }
 
 #[derive(Default)]
@@ -101,6 +102,7 @@ impl HubState {
             studio: crate::studio::StudioState::default(),
             dialog: None,
             previews: ProjectPreviews::default(),
+            force_preview_refresh: false,
         }
     }
 
@@ -122,11 +124,13 @@ impl HubState {
         self.status_error = None;
     }
 
-    pub fn next_preview(&mut self) -> Option<PathBuf> {
+    pub fn drain_pending_previews(&mut self) -> (Vec<PathBuf>, bool) {
         if self.tab == HubTab::Projects && self.dialog.is_none() {
-            self.previews.pending.pop_front()
+            let paths = self.previews.pending.drain(..).collect();
+            let force = std::mem::take(&mut self.force_preview_refresh);
+            (paths, force)
         } else {
-            None
+            (Vec::new(), false)
         }
     }
 
@@ -835,6 +839,7 @@ fn draw_projects(
     }
     if reload {
         state.previews = ProjectPreviews::default();
+        state.force_preview_refresh = true;
         state.refresh(settings);
     }
     ui.add_space(14.0);

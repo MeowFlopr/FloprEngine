@@ -46,6 +46,6 @@
 1. Note on Windows: `target\release\flopr_editor.exe` or `dist\Flopr\flopr_mcp.exe` may be locked while an editor/MCP session is running; close `Flopr.exe` (`flopr_editor.exe`) before building release binaries (`scripts/build_release.ps1` automatically moves locked `dist\Flopr\*.exe` aside to `*.old.*`).
 2. Keep Rust files (`crates/`) free of emojis and obvious "what" comments; add concise `//!`/`///` docs and `// INVARIANT:`/`// WHY:` comments for cross-crate contracts, coordinate/color spaces, and non-obvious math or ordering.
 3. Run:
-   - `cargo test --workspace`
-   - `.\scripts\build_release.ps1`
-   - Copy `skills\flopr-engine` and `skills\flopr-engine-dev` to `%USERPROFILE%\.codex\skills\` and `%USERPROFILE%\.gemini\config\skills\`, confirming identical SHA-256 hashes.
+   - `cargo test --locked --workspace`
+   - `.\scripts\build_release.ps1` (NOTE: overwrites `dist\Flopr\`; stage to a separate portable folder when testing locally without altering an installed bundle)
+   - Sync skills (`skills\flopr-engine` and `skills\flopr-engine-dev` -> `%USERPROFILE%\.codex\skills\` and `%USERPROFILE%\.gemini\config\skills\`) only when requested or cutting a release, confirming identical SHA-256 hashes.

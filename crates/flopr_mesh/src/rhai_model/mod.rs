@@ -20,10 +20,10 @@ use crate::{
     CompiledModel3D, MeshGenError, compute_assembled_aabb_with_mats, compute_part_world_transforms,
 };
 use glam::{Vec2, Vec3};
-use rhai::Engine;
+use rhai::{Engine, EvalAltResult, Module, ModuleResolver, Position, Scope, Shared};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use mesh_ops::ScriptMesh;
@@ -180,6 +180,74 @@ fn processed_with_explicit_uvs(
     }
 }
 
+struct ModelModuleResolver {
+    project_root: PathBuf,
+}
+
+impl ModelModuleResolver {
+    fn resolve_path(&self, rel: &str) -> Option<PathBuf> {
+        let norm = rel.trim().replace('\\', "/");
+        if norm.is_empty()
+            || Path::new(&norm).is_absolute()
+            || norm
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        let mut candidates = Vec::with_capacity(6);
+        candidates.push(norm.clone());
+        if !norm.ends_with(".rhai") {
+            candidates.push(format!("{norm}.rhai"));
+        }
+        if !norm.starts_with("art/") {
+            candidates.push(format!("art/{norm}"));
+            if !norm.ends_with(".rhai") {
+                candidates.push(format!("art/{norm}.rhai"));
+            }
+        }
+        if !norm.starts_with("assets/models/") {
+            candidates.push(format!("assets/models/{norm}"));
+            if !norm.ends_with(".rhai") {
+                candidates.push(format!("assets/models/{norm}.rhai"));
+            }
+        }
+        for cand in candidates {
+            let full = self.project_root.join(&cand);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+        None
+    }
+}
+
+impl ModuleResolver for ModelModuleResolver {
+    fn resolve(
+        &self,
+        engine: &Engine,
+        _source: Option<&str>,
+        path: &str,
+        pos: Position,
+    ) -> Result<Shared<Module>, Box<EvalAltResult>> {
+        let Some(full) = self.resolve_path(path) else {
+            return Err(Box::new(EvalAltResult::ErrorModuleNotFound(
+                path.to_string(),
+                pos,
+            )));
+        };
+        let src = std::fs::read_to_string(&full).map_err(|e| {
+            Box::new(EvalAltResult::ErrorRuntime(
+                format!("Failed to read module {}: {e}", full.display()).into(),
+                pos,
+            ))
+        })?;
+        let ast = engine.compile_with_scope(&Scope::new(), &src)?;
+        let module = Module::eval_ast_as_new(Scope::new(), &ast, engine)?;
+        Ok(Shared::new(module))
+    }
+}
+
 pub fn compile_rhai_to_glb(
     script: &str,
     project_root: Option<&Path>,
@@ -200,6 +268,11 @@ pub fn compile_rhai_to_glb_with_options(
     engine.set_max_expr_depths(64, 64);
     engine.set_max_array_size(65_536);
     engine.set_max_map_size(4_096);
+    if let Some(root) = project_root {
+        engine.set_module_resolver(ModelModuleResolver {
+            project_root: root.to_path_buf(),
+        });
+    }
 
     bindings::register_all(&mut engine, state.clone());
 
@@ -643,5 +716,38 @@ mod tests {
         let verts = &asset.meshes[0].primitives[0].mesh.vertices;
         assert!(verts.iter().any(|v| v.normal[2] > 0.5 && v.uv[0] <= 0.5));
         assert!(verts.iter().any(|v| v.normal[2] < -0.5 && v.uv[0] >= 0.5));
+    }
+
+    #[test]
+    fn rhai_import_join_all_and_stroke_text_3d_work() {
+        let dir = std::env::temp_dir().join(format!("flopr_mesh_import_text_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("art")).unwrap();
+        std::fs::write(
+            dir.join("art/helpers.rhai"),
+            r#"
+fn pillar(x) {
+    bevel_box([0.1, 0.4, 0.1], 0.01, 1).translate(x, 0.2, 0.0)
+}
+"#,
+        )
+        .unwrap();
+
+        let script = r##"
+            import "art/helpers" as h;
+            model_name("SignPlate");
+            model_anchor_to_ground(false);
+            mat("neon", #{ color: "#ffe1a0", emissive: "#ffe3a2", emissive_strength: 1.5 });
+            let pillars = join_all([h::pillar(-0.5), h::pillar(0.0), h::pillar(0.5)]);
+            let label = stroke_text_3d("STAGE 01", 0.25, 0.01);
+            add_part("pillars", pillars, "neon");
+            add_part("label", label, "neon");
+        "##;
+
+        let (compiled, _) =
+            compile_rhai_to_glb_with_options(script, Some(&dir), None, None).expect("compile import+text");
+        assert!(compiled.part_triangles.iter().any(|(n, c)| n == "pillars" && *c > 0));
+        assert!(compiled.part_triangles.iter().any(|(n, c)| n == "label" && *c > 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

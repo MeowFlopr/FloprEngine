@@ -219,7 +219,7 @@ pub(crate) fn push_colliders_3d(verts: &mut Vec<LineVertex3D>, world: &EngineWor
         } else {
             [0.35, 0.78, 1.0, 0.9]
         };
-        match col.shape {
+        match &col.shape {
             ColliderShape3D::Box { half_extents } => {
                 let h = Vec3::new(
                     half_extents[0] * scale.x.abs(),
@@ -248,6 +248,11 @@ pub(crate) fn push_colliders_3d(verts: &mut Vec<LineVertex3D>, world: &EngineWor
             ColliderShape3D::TriMesh => {
                 let m = Mat4::from_scale_rotation_translation(scale, rot, center);
                 push_wire_aabb(verts, m, [-0.5; 3], [0.5; 3], color);
+            }
+            ColliderShape3D::ConvexHull(_) | ColliderShape3D::Compound(_) => {
+                let aabb = flopr_core::shapes::shape_world_aabb(&col.shape, Vec3::ZERO, Quat::IDENTITY, 0);
+                let m = Mat4::from_scale_rotation_translation(scale, rot, center);
+                push_wire_aabb(verts, m, aabb.min.to_array(), aabb.max.to_array(), color);
             }
         }
     }

@@ -46,8 +46,14 @@ pub(crate) fn apply_input_step(world: &mut EngineWorld, step: &Value) {
     if let Some(mp) = step.get("mouse_pos").and_then(parse_v2) {
         world.input.mouse_pos = mp;
     }
+    if let Some(md) = step.get("mouse_delta").and_then(parse_v2) {
+        world.input.add_mouse_delta(md[0], md[1]);
+    }
     if let Some(mw) = step.get("mouse_world").and_then(parse_v2) {
         world.input.mouse_world = mw;
+    }
+    if let Some(wf) = step.get("window_focused").and_then(|v| v.as_bool()) {
+        world.input.set_window_focused(wf);
     }
 }
 
@@ -90,7 +96,7 @@ pub(crate) fn capture_viewport_png(
         )
         .map_err(|e| e.to_string())?;
 
-    let saved_path = if let Some(out) = args.get("screenshot_path").and_then(|v| v.as_str()) {
+    let (saved_path, b64) = if let Some(out) = args.get("screenshot_path").and_then(|v| v.as_str()) {
         let p = PathBuf::from(out);
         let full = if p.is_absolute() {
             p
@@ -105,17 +111,10 @@ pub(crate) fn capture_viewport_png(
             let _ = fs::create_dir_all(parent);
         }
         fs::write(&full, &png_bytes).map_err(|e| e.to_string())?;
-        Some(full.display().to_string())
-    } else if let Some(root) = &world.project_root {
-        let dir = root.join(".flopr_tmp");
-        let _ = fs::create_dir_all(&dir);
-        let p = dir.join(format!("shot_{}.png", world.tick));
-        fs::write(&p, &png_bytes).map_err(|e| e.to_string())?;
-        Some(p.display().to_string())
+        (Some(full.display().to_string()), encode_base64(&png_bytes))
     } else {
-        None
+        (None, crate::write_temp_png_and_encode("shot", &png_bytes)?)
     };
-    let b64 = encode_base64(&png_bytes);
     Ok((saved_path, b64))
 }
 
@@ -188,26 +187,11 @@ pub(crate) fn execute_run_input_sequence(
 pub(crate) fn tool_definition_run_input_sequence() -> Value {
     json!({
         "name": "run_input_sequence",
-        "description": "Execute a multi-step input + simulation sequence in one call and optionally capture a screenshot.",
+        "description": "Run a multi-step input + simulation sequence, optionally capturing a screenshot.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "steps": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "clear_all": { "type": "boolean" },
-                            "keys_down": { "type": "array", "items": { "type": "string" } },
-                            "keys_up": { "type": "array", "items": { "type": "string" } },
-                            "mouse_down": { "type": "array", "items": { "type": "string" } },
-                            "mouse_up": { "type": "array", "items": { "type": "string" } },
-                            "mouse_pos": { "type": "array", "items": { "type": "number" } },
-                            "mouse_world": { "type": "array", "items": { "type": "number" } },
-                            "frames": { "type": "integer" }
-                        }
-                    }
-                },
+                "steps": { "type": "array", "items": { "type": "object" } },
                 "dt": { "type": "number" },
                 "capture_screenshot": { "type": "boolean" },
                 "screenshot_path": { "type": "string" },

@@ -287,6 +287,14 @@ pub struct ThirdPersonController3D {
     pub camera_smooth: f32,
     pub camera_orbit_speed_deg: f32,
     pub camera_yaw_deg: f32,
+    pub mouse_look: bool,
+    pub mouse_sensitivity: f32,
+    pub camera_pitch_deg: f32,
+    pub camera_pitch_min_deg: f32,
+    pub camera_pitch_max_deg: f32,
+    pub camera_collision: bool,
+    pub first_person_toggle_action: String,
+    pub first_person_eye_height: f32,
     pub orbit_left_key: String,
     pub orbit_right_key: String,
     pub sprint_action: String,
@@ -321,6 +329,12 @@ pub struct ThirdPersonController3D {
     pub current_cam_yaw_deg: f32,
     #[serde(skip)]
     pub cam_yaw_initialized: bool,
+    #[serde(skip)]
+    pub current_cam_pitch_deg: f32,
+    #[serde(skip)]
+    pub cam_pitch_initialized: bool,
+    #[serde(skip)]
+    pub first_person: bool,
 }
 
 impl Default for ThirdPersonController3D {
@@ -345,6 +359,14 @@ impl Default for ThirdPersonController3D {
             camera_smooth: 10.0,
             camera_orbit_speed_deg: 110.0,
             camera_yaw_deg: 0.0,
+            mouse_look: false,
+            mouse_sensitivity: 0.18,
+            camera_pitch_deg: 16.0,
+            camera_pitch_min_deg: -65.0,
+            camera_pitch_max_deg: 70.0,
+            camera_collision: true,
+            first_person_toggle_action: String::new(),
+            first_person_eye_height: 1.6,
             orbit_left_key: String::new(),
             orbit_right_key: String::new(),
             sprint_action: String::from("shift"),
@@ -369,6 +391,9 @@ impl Default for ThirdPersonController3D {
             was_grounded: false,
             current_cam_yaw_deg: 0.0,
             cam_yaw_initialized: false,
+            current_cam_pitch_deg: 16.0,
+            cam_pitch_initialized: false,
+            first_person: false,
         }
     }
 }
@@ -384,5 +409,8 @@ impl ThirdPersonController3D {
         self.was_grounded = prev.was_grounded;
         self.current_cam_yaw_deg = prev.current_cam_yaw_deg;
         self.cam_yaw_initialized = prev.cam_yaw_initialized;
+        self.current_cam_pitch_deg = prev.current_cam_pitch_deg;
+        self.cam_pitch_initialized = prev.cam_pitch_initialized;
+        self.first_person = prev.first_person;
     }
 }

@@ -5,6 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["setup-bin"]
+setup-bin = ["dep:jsonc-parser", "dep:toml_edit"]
+
+[[bin]]
+name = "flopr_setup"
+path = "src/bin/flopr_setup.rs"
+required-features = ["setup-bin"]
+
 [dependencies]
 bytemuck.workspace = true
 egui.workspace = true
@@ -26,12 +35,12 @@ image.workspace = true
 pollster.workspace = true
 rfd = "0.14"
 ron.workspace = true
-jsonc-parser = { version = "0.34", features = ["cst"] }
+jsonc-parser = { version = "0.34", features = ["cst"], optional = true }
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.27"
-toml_edit = "0.25"
+toml_edit = { version = "0.25", optional = true }
 wgpu.workspace = true
 winit.workspace = true
 

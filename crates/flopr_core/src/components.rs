@@ -1,5 +1,6 @@
 use crate::scene3d::{
-    Animator3D, Billboard3D, Environment3D, Light3D, Material3D, ParticleEmitter3D,
+    Animator3D, Billboard3D, Decal3D, Environment3D, Light3D, Material3D, ParticleEmitter3D,
+    ReflectionProbe3D,
 };
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -203,6 +204,54 @@ fn default_white() -> [f32; 4] {
     [1.0, 1.0, 1.0, 1.0]
 }
 
+fn default_keycap_bg() -> [f32; 4] {
+    [0.16, 0.17, 0.20, 0.96]
+}
+
+fn default_keycap_border() -> [f32; 4] {
+    [0.62, 0.64, 0.68, 1.0]
+}
+
+fn default_keycap_font_size() -> f32 {
+    15.0
+}
+
+fn default_trail_color() -> [f32; 4] {
+    [0.95, 0.90, 0.78, 0.85]
+}
+
+fn default_text_shadow_offset() -> [f32; 2] {
+    [0.0, 2.0]
+}
+
+fn default_text_shadow_color() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 0.65]
+}
+
+fn default_text_outline_width() -> f32 {
+    1.5
+}
+
+fn default_text_outline_color() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 0.9]
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    v.abs() < 1e-6
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_vec3(v: &[f32; 3]) -> bool {
+    v[0].abs() < 1e-6 && v[1].abs() < 1e-6 && v[2].abs() < 1e-6
+}
+
 fn default_input_bg() -> [f32; 4] {
     [0.14, 0.16, 0.20, 0.95]
 }
@@ -275,6 +324,15 @@ pub enum StartupLogoMode {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StartupAnimationStyle {
+    #[default]
+    MorphingEmblem,
+    MinimalSweep,
+    CinematicFade,
+    None,
+}
+
 fn default_startup_bg() -> [f32; 4] {
     [0.055, 0.067, 0.094, 1.0]
 }
@@ -293,6 +351,8 @@ pub struct StartupConfig {
     pub enabled: bool,
     #[serde(default)]
     pub logo_mode: StartupLogoMode,
+    #[serde(default)]
+    pub animation_style: StartupAnimationStyle,
     #[serde(default)]
     pub custom_logo_path: Option<String>,
     #[serde(default = "default_startup_bg")]
@@ -320,6 +380,7 @@ impl Default for StartupConfig {
         Self {
             enabled: true,
             logo_mode: StartupLogoMode::EngineLogo,
+            animation_style: StartupAnimationStyle::MorphingEmblem,
             custom_logo_path: None,
             background_color: default_startup_bg(),
             accent_color: default_startup_accent(),
@@ -356,6 +417,8 @@ pub struct ProjectConfig {
     pub ui_reference_size: [f32; 2],
     #[serde(default)]
     pub default_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
     #[serde(default)]
     pub android: AndroidConfig,
     #[serde(default)]
@@ -377,6 +440,7 @@ impl Default for ProjectConfig {
             vsync: true,
             ui_reference_size: [0.0, 0.0],
             default_font: None,
+            icon_path: None,
             android: AndroidConfig::default(),
             startup: StartupConfig::default(),
         }
@@ -1064,6 +1128,27 @@ pub enum UiKind {
         max: f32,
         fill_color: [f32; 4],
         bg_color: [f32; 4],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trail_value: Option<f32>,
+        #[serde(default = "default_trail_color")]
+        trail_color: [f32; 4],
+        #[serde(default, skip_serializing_if = "is_zero_u16")]
+        segments: u16,
+        #[serde(default, skip_serializing_if = "is_zero_f32")]
+        slant_deg: f32,
+    },
+    Keycap {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default = "default_keycap_bg")]
+        bg_color: [f32; 4],
+        #[serde(default = "default_keycap_border")]
+        border_color: [f32; 4],
+        #[serde(default = "default_white")]
+        text_color: [f32; 4],
+        #[serde(default = "default_keycap_font_size")]
+        font_size: f32,
     },
     Button {
         text: String,
@@ -1298,6 +1383,40 @@ fn parse_rich_color(raw: &str, default_alpha: f32) -> Option<[f32; 4]> {
     Some([rgb[0], rgb[1], rgb[2], default_alpha])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UiTextShadow {
+    #[serde(default = "default_text_shadow_offset")]
+    pub offset: [f32; 2],
+    #[serde(default = "default_text_shadow_color")]
+    pub color: [f32; 4],
+}
+
+impl Default for UiTextShadow {
+    fn default() -> Self {
+        Self {
+            offset: default_text_shadow_offset(),
+            color: default_text_shadow_color(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UiTextOutline {
+    #[serde(default = "default_text_outline_width")]
+    pub width: f32,
+    #[serde(default = "default_text_outline_color")]
+    pub color: [f32; 4],
+}
+
+impl Default for UiTextOutline {
+    fn default() -> Self {
+        Self {
+            width: default_text_outline_width(),
+            color: default_text_outline_color(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiElement {
     #[serde(default)]
@@ -1319,6 +1438,20 @@ pub struct UiElement {
     pub ui_scale: f32,
     #[serde(default, skip_serializing_if = "is_instant_ui")]
     pub transition_ms: u16,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub letter_spacing: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_shadow: Option<UiTextShadow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_outline: Option<UiTextOutline>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tabular_nums: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_anchor_3d: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_anchor_entity: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_vec3")]
+    pub world_anchor_offset: [f32; 3],
 }
 
 fn is_instant_ui(ms: &u16) -> bool {
@@ -1350,6 +1483,13 @@ impl Default for UiElement {
             focus_color: None,
             ui_scale: 1.0,
             transition_ms: 0,
+            letter_spacing: 0.0,
+            text_shadow: None,
+            text_outline: None,
+            tabular_nums: false,
+            world_anchor_3d: None,
+            world_anchor_entity: None,
+            world_anchor_offset: [0.0, 0.0, 0.0],
         }
     }
 }
@@ -1362,6 +1502,7 @@ impl UiElement {
             | UiKind::Image { color, .. }
             | UiKind::Button { color, .. } => color[3],
             UiKind::ProgressBar { fill_color, .. } => fill_color[3],
+            UiKind::Keycap { bg_color, .. } => bg_color[3],
             UiKind::HBox { bg_color, .. }
             | UiKind::VBox { bg_color, .. }
             | UiKind::Margin { bg_color, .. }
@@ -1424,10 +1565,22 @@ impl UiElement {
             UiKind::ProgressBar {
                 fill_color,
                 bg_color,
+                trail_color,
                 ..
             } => {
                 fill_color[3] = a;
                 bg_color[3] = a;
+                trail_color[3] = a;
+            }
+            UiKind::Keycap {
+                bg_color,
+                border_color,
+                text_color,
+                ..
+            } => {
+                bg_color[3] = a;
+                border_color[3] = a;
+                text_color[3] = a;
             }
             UiKind::HBox { bg_color, .. }
             | UiKind::VBox { bg_color, .. }
@@ -1480,6 +1633,9 @@ impl UiElement {
             UiKind::ProgressBar { fill_color, .. } => {
                 *fill_color = c;
             }
+            UiKind::Keycap { bg_color, .. } => {
+                *bg_color = c;
+            }
             UiKind::HBox { bg_color, .. }
             | UiKind::VBox { bg_color, .. }
             | UiKind::Margin { bg_color, .. }
@@ -1504,6 +1660,7 @@ impl UiElement {
             | UiKind::Image { color, .. }
             | UiKind::Button { color, .. } => *color,
             UiKind::ProgressBar { fill_color, .. } => *fill_color,
+            UiKind::Keycap { bg_color, .. } => *bg_color,
             UiKind::HBox { bg_color, .. }
             | UiKind::VBox { bg_color, .. }
             | UiKind::Margin { bg_color, .. }
@@ -1529,6 +1686,9 @@ impl UiElement {
             }
             UiKind::ProgressBar { fill_color, .. } => {
                 fill_color[idx] = v;
+            }
+            UiKind::Keycap { bg_color, .. } => {
+                bg_color[idx] = v;
             }
             UiKind::HBox { bg_color, .. }
             | UiKind::VBox { bg_color, .. }
@@ -1663,6 +1823,22 @@ pub enum AudioCommand {
         forward: [f32; 3],
         up: [f32; 3],
     },
+    PlayLoop3D {
+        channel: String,
+        path: String,
+        pos: [f32; 3],
+        volume: f32,
+        max_distance: f32,
+    },
+    SetLoop3D {
+        channel: String,
+        pos: [f32; 3],
+        volume: f32,
+        #[serde(default)]
+        occlusion: f32,
+    },
+    StopLoop3D(String),
+    ResetSpatial3D,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1931,6 +2107,7 @@ impl Default for RigidBody2D {
 pub enum CameraMode {
     Ortho2D { zoom: f32 },
     Perspective3D { fov_deg: f32, target: [f32; 3] },
+    Ortho3D { ortho_height: f32, target: [f32; 3] },
 }
 
 impl Default for CameraMode {
@@ -1953,6 +2130,10 @@ fn default_cam_near() -> f32 {
 
 fn default_cam_far() -> f32 {
     500.0
+}
+
+fn default_render_target_size() -> [u32; 2] {
+    [256, 256]
 }
 
 /// Active scene camera (`clear_color` is sRGB `[0.0..1.0]`; `aspect_mode` and virtual bounds govern viewport & UI rect).
@@ -1981,6 +2162,24 @@ pub struct Camera {
     pub far: f32,
     #[serde(default)]
     pub use_transform_rotation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_target: Option<String>,
+    #[serde(default = "default_render_target_size")]
+    pub render_target_size: [u32; 2],
+}
+
+impl Camera {
+    pub fn normalized_render_target(&self) -> Option<String> {
+        let raw = self.render_target.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let stripped = raw.strip_prefix("rt:").unwrap_or(raw).trim();
+        if stripped.is_empty() {
+            return None;
+        }
+        Some(format!("rt:{stripped}"))
+    }
 }
 
 impl Default for Camera {
@@ -1999,6 +2198,8 @@ impl Default for Camera {
             near: default_cam_near(),
             far: default_cam_far(),
             use_transform_rotation: false,
+            render_target: None,
+            render_target_size: default_render_target_size(),
         }
     }
 }
@@ -2110,6 +2311,10 @@ pub struct EntityData {
     pub particles3d: Option<ParticleEmitter3D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator3d: Option<Animator3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_probe3d: Option<ReflectionProbe3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decal3d: Option<Decal3D>,
     pub velocity: Option<Velocity>,
     pub collider2d: Option<Collider2D>,
     #[serde(default)]
@@ -2120,6 +2325,8 @@ pub struct EntityData {
     pub rigidbody3d: Option<flopr_physics3d::RigidBody3D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character3d: Option<flopr_physics3d::CharacterController3D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint3d: Option<flopr_physics3d::Joint3D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platformer2d: Option<crate::controllers::PlatformerController2D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2165,12 +2372,15 @@ impl EntityData {
             billboard3d: None,
             particles3d: None,
             animator3d: None,
+            reflection_probe3d: None,
+            decal3d: None,
             velocity: None,
             collider2d: None,
             rigidbody2d: None,
             collider3d: None,
             rigidbody3d: None,
             character3d: None,
+            joint3d: None,
             platformer2d: None,
             topdown2d: None,
             third_person3d: None,
@@ -2219,6 +2429,8 @@ pub struct SceneData {
     pub dialogue_ui: Option<crate::DialogueUiBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interact_prompt_ui: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_grid_3d: Option<crate::NavGrid3D>,
     pub entities: Vec<EntityData>,
 }
 
@@ -2234,6 +2446,7 @@ impl Default for SceneData {
             env3d: Environment3D::default(),
             dialogue_ui: None,
             interact_prompt_ui: None,
+            nav_grid_3d: None,
             entities: Vec::new(),
         }
     }
@@ -2279,4 +2492,31 @@ pub struct LogEntry {
     pub level: LogLevel,
     pub source: String,
     pub message: String,
+}
+
+#[cfg(test)]
+mod entity_data_legacy_tests {
+    use super::EntityData;
+
+    #[test]
+    fn legacy_entity_data_ron_defaults_probe_and_decal_none() {
+        let legacy = r#"(
+            id: 7,
+            name: "OldCrate",
+            tag: "default",
+            active: true,
+            transform: (position: (0.0, 1.0, 0.0), rotation_deg: (0.0, 0.0, 0.0), scale: (1.0, 1.0, 1.0)),
+            sprite: None,
+            mesh: None,
+            velocity: None,
+            collider2d: None,
+            camera: None,
+            script: None,
+        )"#;
+        let data: EntityData = ron::from_str(legacy).unwrap();
+        assert_eq!(data.id, 7);
+        assert!(data.reflection_probe3d.is_none());
+        assert!(data.decal3d.is_none());
+        assert!(data.joint3d.is_none());
+    }
 }

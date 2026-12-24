@@ -51,6 +51,7 @@ impl Trace {
                 }
                 return match c.mode {
                     CameraMode::Perspective3D { target, .. }
+                    | CameraMode::Ortho3D { target, .. }
                         if self.property == "camera_target" =>
                     {
                         let dir = flopr_core::transform_forward(&t);
@@ -61,6 +62,7 @@ impl Trace {
                         }])
                     }
                     CameraMode::Perspective3D { fov_deg, .. } => scalar(fov_deg),
+                    CameraMode::Ortho3D { ortho_height, .. } => scalar(ortho_height),
                     CameraMode::Ortho2D { zoom } if self.property == "camera_lens" => scalar(zoom),
                     _ => None,
                 };

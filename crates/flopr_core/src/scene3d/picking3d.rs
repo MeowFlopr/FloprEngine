@@ -18,6 +18,24 @@ pub struct PickHit3D {
     pub normal: [f32; 3],
 }
 
+/// Shared by rendering, projection and picking. A vertical view (e.g. a ceiling
+/// camera) or a zero-length target must not collapse the camera basis.
+pub fn camera_view_3d(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let forward = (target - eye).try_normalize().unwrap_or(Vec3::NEG_Z);
+    let mut up = up.try_normalize().unwrap_or(Vec3::Y);
+    if forward.cross(up).length_squared() < 1e-8 {
+        up = if forward.y.abs() > 0.9 { Vec3::Z } else { Vec3::Y };
+    }
+    let right = forward.cross(up).normalize();
+    let up = right.cross(forward);
+    Mat4::from_cols(
+        Vec4::new(right.x, up.x, -forward.x, 0.0),
+        Vec4::new(right.y, up.y, -forward.y, 0.0),
+        Vec4::new(right.z, up.z, -forward.z, 0.0),
+        Vec4::new(-right.dot(eye), -up.dot(eye), forward.dot(eye), 1.0),
+    )
+}
+
 pub fn screen_to_ray_3d(pixel: [f32; 2], viewport_size: [u32; 2], inv_view_proj: Mat4) -> Ray3D {
     let w = viewport_size[0].max(1) as f32;
     let h = viewport_size[1].max(1) as f32;
@@ -131,4 +149,23 @@ pub fn pick_entity_3d(world: &EngineWorld, ray: Ray3D, max_dist: f32) -> Option<
         let entry = asset.meshes.get(submesh as usize).or_else(|| asset.meshes.first())?;
         entry.primitives.first().map(|p| p.mesh.clone())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_view_3d_handles_vertical_and_collapsed_targets_without_changing_normal_views() {
+        let eye = Vec3::new(1.0, 4.0, 7.0);
+        let conventional = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        assert!(camera_view_3d(eye, Vec3::ZERO, Vec3::Y).abs_diff_eq(conventional, 1e-5));
+        for (target, dir) in [(eye - Vec3::Y, Vec3::NEG_Y), (eye + Vec3::Y, Vec3::Y), (eye, Vec3::NEG_Z)] {
+            let view = camera_view_3d(eye, target, Vec3::Y);
+            assert!(view.is_finite());
+            assert!(view.transform_point3(eye).length() < 1e-5);
+            assert!(view.transform_vector3(dir).abs_diff_eq(Vec3::NEG_Z, 1e-5));
+            assert!((view.determinant() - 1.0).abs() < 1e-5);
+        }
+    }
 }

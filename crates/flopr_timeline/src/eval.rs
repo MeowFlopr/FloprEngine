@@ -9,7 +9,9 @@ use crate::{Sequence, TimelineError};
 use flopr_core::cinematics::ScreenOverlayState;
 use flopr_core::components::{Camera, CameraMode, SceneData, Sprite2D, Transform, UiElement, UiKind};
 use flopr_core::shape2d::{Shape2D, ShapeKind2D};
-use flopr_core::scene3d::{Animator3D, Light3D, Material3D, rotation_deg_looking_at};
+use flopr_core::scene3d::{
+    Animator3D, Light3D, Material3D, MaterialField3D, rotation_deg_looking_at,
+};
 use flopr_core::world::EngineWorld;
 use flopr_core::hecs;
 use std::path::{Path, PathBuf};
@@ -102,10 +104,23 @@ fn apply_sequence_tracks(
             }
             TrackKind::CameraCut { clips } => {
                 if let Some(active_name) = active_camera_cut(clips, t) {
-                    for (meta, cam) in
-                        world.ecs.query_mut::<(&flopr_core::EntityMeta, &mut Camera)>()
-                    {
-                        cam.active = meta.name == active_name;
+                    let is_main = world
+                        .ecs
+                        .query::<(&flopr_core::EntityMeta, &Camera)>()
+                        .iter()
+                        .any(|(meta, cam)| {
+                            meta.name == active_name
+                                && cam.normalized_render_target().is_none()
+                                && world.is_entity_active_in_hierarchy(meta.id)
+                        });
+                    if is_main {
+                        for (meta, cam) in
+                            world.ecs.query_mut::<(&flopr_core::EntityMeta, &mut Camera)>()
+                        {
+                            if cam.normalized_render_target().is_none() {
+                                cam.active = meta.name == active_name;
+                            }
+                        }
                     }
                 }
             }
@@ -136,7 +151,7 @@ fn apply_sequence_tracks(
                     if let Ok(mut cam) = world.ecs.get::<&mut Camera>(entity) {
                         let current_fov = match cam.mode {
                             CameraMode::Perspective3D { fov_deg, .. } => fov_deg,
-                            CameraMode::Ortho2D { .. } => 60.0,
+                            CameraMode::Ortho2D { .. } | CameraMode::Ortho3D { .. } => 60.0,
                         };
                         cam.mode = CameraMode::Perspective3D {
                             fov_deg: fov.unwrap_or(current_fov).clamp(5.0, 170.0),
@@ -351,7 +366,8 @@ fn apply_entity_property(
         }
         EntityProperty::CameraTarget => {
             if let (Some(tgt), Ok(mut cam)) = (as_vec3(val), world.ecs.get::<&mut Camera>(ent))
-                && let CameraMode::Perspective3D { target, .. } = &mut cam.mode
+                && let CameraMode::Perspective3D { target, .. }
+                | CameraMode::Ortho3D { target, .. } = &mut cam.mode
             {
                 *target = tgt;
             }
@@ -380,27 +396,32 @@ fn apply_entity_property(
             if let (Some(c), Ok(mut mat)) = (as_color4(val), world.ecs.get::<&mut Material3D>(ent))
             {
                 mat.base_color = c;
+                mat.mark_field_set(MaterialField3D::BaseColor);
             }
         }
         EntityProperty::MaterialRoughness => {
             if let (Some(r), Ok(mut mat)) = (as_scalar(val), world.ecs.get::<&mut Material3D>(ent)) {
                 mat.roughness = r.clamp(0.04, 1.0);
+                mat.mark_field_set(MaterialField3D::Roughness);
             }
         }
         EntityProperty::MaterialMetallic => {
             if let (Some(m), Ok(mut mat)) = (as_scalar(val), world.ecs.get::<&mut Material3D>(ent)) {
                 mat.metallic = m.clamp(0.0, 1.0);
+                mat.mark_field_set(MaterialField3D::Metallic);
             }
         }
         EntityProperty::MaterialEmissiveStrength => {
             if let (Some(e), Ok(mut mat)) = (as_scalar(val), world.ecs.get::<&mut Material3D>(ent)) {
                 mat.emissive_strength = e.max(0.0);
+                mat.mark_field_set(MaterialField3D::EmissiveStrength);
             }
         }
         EntityProperty::MaterialUvOffset => {
             if let (Some(uv), Ok(mut mat)) = (as_vec2(val), world.ecs.get::<&mut Material3D>(ent))
             {
                 mat.uv_offset = uv;
+                mat.mark_field_set(MaterialField3D::UvOffset);
             }
         }
         EntityProperty::SpriteColor => {
@@ -659,6 +680,10 @@ mod tests {
             },
             ..Default::default()
         });
+        let mut feed = EntityData::new_empty(0, "Feed");
+        feed.camera = cam_a.camera.clone();
+        feed.camera.as_mut().unwrap().render_target = Some("rt:preview".into());
+        let feed_id = world.spawn_from_data(feed);
         world.spawn_from_data(cam_a);
 
         let mut cam_b = EntityData::new_empty(0, "CamB");
@@ -779,6 +804,7 @@ mod tests {
             .unwrap()
             .active;
         assert!(cam_b_active);
+        assert_eq!(world.active_render_target_cameras()[0].0, feed_id);
 
         evaluate_sequence(&mut world, &base, &seq, 1.5, &ctx).unwrap();
         let back_15_pos = world

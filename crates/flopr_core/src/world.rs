@@ -7,8 +7,9 @@ use crate::components::{
     ViewMode, WindowCommand, default_gravity, default_gravity_3d, default_input_map,
 };
 use crate::scene3d::{
-    Animator3D, Billboard3D, CharacterController3D, Collider3D, CollisionEvent3D, Environment3D,
-    Light3D, Material3D, ParticleEmitter3D, RigidBody3D, Terrain3D, TriMeshBvh, TriggerEvent3D,
+    Animator3D, Billboard3D, CharacterController3D, Collider3D, CollisionEvent3D, Decal3D,
+    Environment3D, Light3D, Material3D, MeshData3D, NavGrid3D, ParticleEmitter3D,
+    ReflectionProbe3D, RigidBody3D, Terrain3D, TriMeshBvh, TriggerEvent3D,
 };
 use crate::controllers::{PlatformerController2D, ThirdPersonController3D, TopDownController2D};
 use crate::input::InputState;
@@ -88,7 +89,12 @@ pub struct EngineWorld {
     pub trigger_exit_events_3d: Vec<(u64, u64)>,
     pub(crate) prev_collisions_3d: BTreeSet<(u64, u64)>,
     pub(crate) prev_triggers_3d: BTreeSet<(u64, u64)>,
-    pub(crate) trimesh_bvh_cache: HashMap<String, TriMeshBvh>,
+    pub(crate) trimesh_bvh_cache: HashMap<String, Arc<TriMeshBvh>>,
+    pub proc_meshes_3d: HashMap<String, MeshData3D>,
+    pub proc_mesh_versions: HashMap<String, u64>,
+    pub proc_mesh_version: u64,
+    pub nav_grid_3d: Option<NavGrid3D>,
+    pub(crate) physics3d_scratch: crate::scene3d::Physics3DScratch,
     pub globals: BTreeMap<String, ScriptValue>,
     pub pending_events: Vec<(String, String)>,
     pub timers: Vec<ScriptTimer>,
@@ -113,6 +119,8 @@ pub struct EngineWorld {
     pub pending_window: Vec<WindowCommand>,
     pub fullscreen: bool,
     pub vsync: bool,
+    pub cursor_locked: bool,
+    pub cursor_visible: bool,
     pub scene_generation: u64,
     pub clicked_ui_buttons: BTreeSet<String>,
     pub hovered_ui_elements: BTreeSet<String>,
@@ -182,6 +190,11 @@ impl EngineWorld {
             prev_collisions_3d: BTreeSet::new(),
             prev_triggers_3d: BTreeSet::new(),
             trimesh_bvh_cache: HashMap::new(),
+            proc_meshes_3d: HashMap::new(),
+            proc_mesh_versions: HashMap::new(),
+            proc_mesh_version: 0,
+            nav_grid_3d: None,
+            physics3d_scratch: crate::scene3d::Physics3DScratch::default(),
             globals: BTreeMap::new(),
             pending_events: Vec::new(),
             timers: Vec::new(),
@@ -206,6 +219,8 @@ impl EngineWorld {
             pending_window: Vec::new(),
             fullscreen: false,
             vsync: true,
+            cursor_locked: false,
+            cursor_visible: true,
             scene_generation: 0,
             clicked_ui_buttons: BTreeSet::new(),
             hovered_ui_elements: BTreeSet::new(),
@@ -259,7 +274,9 @@ impl EngineWorld {
         match &cmd {
             WindowCommand::SetFullscreen(on) => self.fullscreen = *on,
             WindowCommand::SetVsync(on) => self.vsync = *on,
-            _ => {}
+            WindowCommand::SetCursorLocked(on) => self.cursor_locked = *on,
+            WindowCommand::SetCursorVisible(vis) => self.cursor_visible = *vis,
+            WindowCommand::SetWindowSize(_, _) => {}
         }
         self.pending_window.push(cmd);
     }
@@ -525,6 +542,7 @@ impl EngineWorld {
                 .get::<&Camera>(ent)
                 .map(|c| match c.mode {
                     CameraMode::Perspective3D { fov_deg, .. } => fov_deg,
+                    CameraMode::Ortho3D { ortho_height, .. } => ortho_height,
                     CameraMode::Ortho2D { zoom } => zoom,
                 })
                 .unwrap_or(55.0),
@@ -532,7 +550,8 @@ impl EngineWorld {
                 .ecs
                 .get::<&Camera>(ent)
                 .map(|c| match c.mode {
-                    CameraMode::Perspective3D { target, .. } => target[0],
+                    CameraMode::Perspective3D { target, .. }
+                    | CameraMode::Ortho3D { target, .. } => target[0],
                     CameraMode::Ortho2D { .. } => 0.0,
                 })
                 .unwrap_or(0.0),
@@ -540,7 +559,8 @@ impl EngineWorld {
                 .ecs
                 .get::<&Camera>(ent)
                 .map(|c| match c.mode {
-                    CameraMode::Perspective3D { target, .. } => target[1],
+                    CameraMode::Perspective3D { target, .. }
+                    | CameraMode::Ortho3D { target, .. } => target[1],
                     CameraMode::Ortho2D { .. } => 0.0,
                 })
                 .unwrap_or(0.0),
@@ -548,7 +568,8 @@ impl EngineWorld {
                 .ecs
                 .get::<&Camera>(ent)
                 .map(|c| match c.mode {
-                    CameraMode::Perspective3D { target, .. } => target[2],
+                    CameraMode::Perspective3D { target, .. }
+                    | CameraMode::Ortho3D { target, .. } => target[2],
                     CameraMode::Ortho2D { .. } => 0.0,
                 })
                 .unwrap_or(0.0),
@@ -722,6 +743,9 @@ impl EngineWorld {
                         CameraMode::Perspective3D { fov_deg, .. } => {
                             *fov_deg = val.clamp(15.0, 140.0);
                         }
+                        CameraMode::Ortho3D { ortho_height, .. } => {
+                            *ortho_height = val.max(0.2);
+                        }
                         CameraMode::Ortho2D { zoom } => {
                             *zoom = val.max(0.05);
                         }
@@ -730,21 +754,24 @@ impl EngineWorld {
             }
             TweenProperty::CameraTargetX => {
                 if let Ok(mut cam) = self.ecs.get::<&mut Camera>(ent)
-                    && let CameraMode::Perspective3D { target, .. } = &mut cam.mode
+                    && let CameraMode::Perspective3D { target, .. }
+                    | CameraMode::Ortho3D { target, .. } = &mut cam.mode
                 {
                     target[0] = val;
                 }
             }
             TweenProperty::CameraTargetY => {
                 if let Ok(mut cam) = self.ecs.get::<&mut Camera>(ent)
-                    && let CameraMode::Perspective3D { target, .. } = &mut cam.mode
+                    && let CameraMode::Perspective3D { target, .. }
+                    | CameraMode::Ortho3D { target, .. } = &mut cam.mode
                 {
                     target[1] = val;
                 }
             }
             TweenProperty::CameraTargetZ => {
                 if let Ok(mut cam) = self.ecs.get::<&mut Camera>(ent)
-                    && let CameraMode::Perspective3D { target, .. } = &mut cam.mode
+                    && let CameraMode::Perspective3D { target, .. }
+                    | CameraMode::Ortho3D { target, .. } = &mut cam.mode
                 {
                     target[2] = val;
                 }
@@ -1066,6 +1093,12 @@ impl EngineWorld {
             .filter(|&(a, b)| keep_ids.contains(&a) && keep_ids.contains(&b))
             .collect();
         let saved_time_scale = self.time_scale;
+        let saved_proc_meshes: Vec<(String, MeshData3D)> = preserved
+            .iter()
+            .filter_map(|e| e.mesh.as_ref())
+            .filter_map(|m| m.asset_path.as_deref()?.trim().strip_prefix("proc:"))
+            .filter_map(|k| self.proc_meshes_3d.get(k).map(|d| (k.to_string(), d.clone())))
+            .collect();
 
         let preserved_ids: BTreeSet<u64> = preserved.iter().map(|e| e.id).collect();
         let max_preserved = preserved_ids.iter().copied().max().unwrap_or(0);
@@ -1119,6 +1152,9 @@ impl EngineWorld {
         self.prev_triggers = saved_prev_trigs;
         self.time_scale = saved_time_scale;
         self.last_preserved_entity_ids = preserved_ids;
+        for (key, data) in saved_proc_meshes {
+            self.register_proc_mesh_3d(key, data);
+        }
     }
 
     pub fn camera_target_aspect(&self, cam: &Camera) -> f32 {
@@ -1192,16 +1228,71 @@ impl EngineWorld {
         }
 
         let mut resolved = HashMap::new();
+        let vp_u32 = [viewport_w.round().max(1.0) as u32, viewport_h.round().max(1.0) as u32];
         if let Some(roots) = children_map.get(&None) {
             for &(_, root_id) in roots {
                 if let Some((_, ui)) = ui_nodes.get(&root_id) {
-                    let rect = ui.resolve_rect_in_bounds(bounds, scale);
+                    let Some(rect) = self.resolve_ui_root_rect(ui, bounds, scale, vp_u32) else {
+                        continue;
+                    };
                     resolved.insert(root_id, (rect, scale));
                     layout_ui_children(root_id, rect, scale, &ui_nodes, &children_map, &mut resolved, 0);
                 }
             }
         }
         resolved
+    }
+
+    fn resolve_ui_root_rect(
+        &self,
+        ui: &UiElement,
+        bounds: [f32; 4],
+        scale: f32,
+        viewport: [u32; 2],
+    ) -> Option<[f32; 4]> {
+        if self.view_mode == ViewMode::Mode3D {
+            let world_target = if let Some(ent_ref) = ui
+                .world_anchor_entity
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let target_id = ent_ref
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|id| self.id_to_entity.contains_key(id))
+                    .or_else(|| self.find_id_by_name(ent_ref))?;
+                let pos = self.world_transform(target_id).position;
+                Some([
+                    pos[0] + ui.world_anchor_offset[0],
+                    pos[1] + ui.world_anchor_offset[1],
+                    pos[2] + ui.world_anchor_offset[2],
+                ])
+            } else {
+                ui.world_anchor_3d.map(|pos| {
+                    [
+                        pos[0] + ui.world_anchor_offset[0],
+                        pos[1] + ui.world_anchor_offset[1],
+                        pos[2] + ui.world_anchor_offset[2],
+                    ]
+                })
+            };
+            if let Some(target) = world_target {
+                let (screen_pos, visible) = self.world_to_screen_3d(target, viewport);
+                if !visible {
+                    return None;
+                }
+                let w = (ui.size[0] * scale).max(1.0);
+                let h = (ui.size[1] * scale).max(1.0);
+                return Some([
+                    screen_pos[0] - w * 0.5 + ui.offset[0] * scale,
+                    screen_pos[1] - h * 0.5 + ui.offset[1] * scale,
+                    w,
+                    h,
+                ]);
+            }
+        }
+        Some(ui.resolve_rect_in_bounds(bounds, scale))
     }
 
     pub fn resolve_ui_clip_rects(
@@ -1520,7 +1611,74 @@ impl EngineWorld {
         Ok(new_root_id)
     }
 
+    /// Registers or replaces a runtime procedural 3D mesh under `"proc:<key>"`.
+    pub fn register_proc_mesh_3d(&mut self, key: impl Into<String>, mut data: MeshData3D) -> String {
+        let raw = key.into();
+        let clean = raw.trim();
+        let stripped = clean.strip_prefix("proc:").unwrap_or(clean).trim();
+        let vert_count = data.vertices.len();
+        if vert_count == 0 {
+            data.indices.clear();
+        } else {
+            let tri_count = data.indices.len() / 3;
+            let mut valid = Vec::with_capacity(tri_count * 3);
+            for tri in data.indices.chunks_exact(3) {
+                if (tri[0] as usize) < vert_count
+                    && (tri[1] as usize) < vert_count
+                    && (tri[2] as usize) < vert_count
+                {
+                    valid.push(tri[0]);
+                    valid.push(tri[1]);
+                    valid.push(tri[2]);
+                }
+            }
+            data.indices = valid;
+            let needs_normals = data.vertices.iter().all(|v| {
+                v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]
+                    <= 1e-10
+            });
+            if needs_normals {
+                data.recompute_normals();
+            }
+        }
+        data.recompute_bounds();
+        data.recompute_tangents();
+
+        let asset_path = format!("proc:{stripped}");
+        let bvh_needle = format!(":{asset_path}:");
+        self.trimesh_bvh_cache.retain(|k, _| !k.contains(&bvh_needle));
+
+        self.proc_mesh_version = self.proc_mesh_version.wrapping_add(1).max(1);
+        self.proc_mesh_versions
+            .insert(stripped.to_string(), self.proc_mesh_version);
+        self.proc_meshes_3d.insert(stripped.to_string(), data);
+        asset_path
+    }
+
+    pub fn get_proc_mesh_3d(&self, key: &str) -> Option<&MeshData3D> {
+        let clean = key.trim();
+        let stripped = clean.strip_prefix("proc:").unwrap_or(clean).trim();
+        self.proc_meshes_3d.get(stripped)
+    }
+
+    pub fn proc_mesh_version_for(&self, key: &str) -> Option<u64> {
+        let clean = key.trim();
+        let stripped = clean.strip_prefix("proc:").unwrap_or(clean).trim();
+        self.proc_mesh_versions.get(stripped).copied()
+    }
+
+    pub fn clear_proc_meshes_3d(&mut self) {
+        if !self.proc_meshes_3d.is_empty() || !self.proc_mesh_versions.is_empty() {
+            self.proc_meshes_3d.clear();
+            self.proc_mesh_versions.clear();
+            self.proc_mesh_version = self.proc_mesh_version.wrapping_add(1).max(1);
+            self.trimesh_bvh_cache.retain(|k, _| !k.contains(":proc:"));
+        }
+    }
+
     pub fn load_scene_data(&mut self, scene: &SceneData) {
+        self.trimesh_bvh_cache.clear();
+        self.clear_proc_meshes_3d();
         self.ecs.clear();
         self.id_to_entity.clear();
         self.scene_name = scene.name.clone();
@@ -1530,6 +1688,7 @@ impl EngineWorld {
         self.light2d_ambient = scene.light2d_ambient;
         self.post_process = scene.post_process;
         self.env3d = scene.env3d.clone();
+        self.nav_grid_3d = scene.nav_grid_3d.clone();
         self.tick = 0;
         self.elapsed = 0.0;
         self.scene_generation = self.scene_generation.wrapping_add(1);
@@ -1570,6 +1729,7 @@ impl EngineWorld {
             dialogue_ui: (self.dialogue.ui_binding != crate::DialogueUiBinding::default())
                 .then(|| self.dialogue.ui_binding.clone()),
             interact_prompt_ui: self.interact_prompt_ui.clone(),
+            nav_grid_3d: self.nav_grid_3d.clone(),
             entities,
         }
     }
@@ -1647,6 +1807,12 @@ impl EngineWorld {
         if let Some(anim3d) = data.animator3d {
             let _ = self.ecs.insert_one(entity, anim3d);
         }
+        if let Some(probe3d) = data.reflection_probe3d {
+            let _ = self.ecs.insert_one(entity, probe3d);
+        }
+        if let Some(decal3d) = data.decal3d {
+            let _ = self.ecs.insert_one(entity, decal3d);
+        }
         if let Some(velocity) = data.velocity {
             let _ = self.ecs.insert_one(entity, velocity);
         }
@@ -1664,6 +1830,9 @@ impl EngineWorld {
         }
         if let Some(ch3d) = data.character3d {
             let _ = self.ecs.insert_one(entity, ch3d);
+        }
+        if let Some(j3d) = data.joint3d {
+            let _ = self.ecs.insert_one(entity, j3d);
         }
         if let Some(p2) = data.platformer2d {
             let _ = self.ecs.insert_one(entity, p2);
@@ -1785,6 +1954,8 @@ impl EngineWorld {
         sync_optional_component(&mut self.ecs, entity, data.material3d);
         sync_optional_component(&mut self.ecs, entity, data.light3d);
         sync_optional_component(&mut self.ecs, entity, data.billboard3d);
+        sync_optional_component(&mut self.ecs, entity, data.reflection_probe3d);
+        sync_optional_component(&mut self.ecs, entity, data.decal3d);
 
         let existing_p3d = self
             .ecs
@@ -1834,14 +2005,16 @@ impl EngineWorld {
         sync_optional_component(&mut self.ecs, entity, rb);
 
         sync_optional_component(&mut self.ecs, entity, data.collider3d);
-        let existing_grounded_3d = self
+        let existing_rb3 = self
             .ecs
             .get::<&RigidBody3D>(entity)
             .ok()
-            .map(|r| r.is_grounded)
-            .unwrap_or(false);
+            .map(|r| (r.is_grounded, r.is_sleeping));
         let rb3 = data.rigidbody3d.map(|mut r| {
-            r.is_grounded = existing_grounded_3d;
+            if let Some((g, s)) = existing_rb3 {
+                r.is_grounded = g;
+                r.is_sleeping = s;
+            }
             r
         });
         sync_optional_component(&mut self.ecs, entity, rb3);
@@ -1849,15 +2022,18 @@ impl EngineWorld {
             .ecs
             .get::<&CharacterController3D>(entity)
             .ok()
-            .map(|c| (c.is_grounded, c.ground_normal));
+            .map(|c| (c.is_grounded, c.ground_normal, c.ground_entity_id, c.platform_velocity));
         let ch3 = data.character3d.map(|mut c| {
-            if let Some((g, gn)) = existing_ch3 {
+            if let Some((g, gn, gid, pv)) = existing_ch3 {
                 c.is_grounded = g;
                 c.ground_normal = gn;
+                c.ground_entity_id = gid;
+                c.platform_velocity = pv;
             }
             c
         });
         sync_optional_component(&mut self.ecs, entity, ch3);
+        sync_optional_component(&mut self.ecs, entity, data.joint3d);
 
         let existing_p2 = self
             .ecs
@@ -2154,6 +2330,10 @@ impl EngineWorld {
             m.color = color;
             changed = true;
         }
+        if let Ok(mut bb) = self.ecs.get::<&mut Billboard3D>(entity) {
+            bb.color = color;
+            changed = true;
+        }
         changed
     }
 
@@ -2183,33 +2363,48 @@ impl EngineWorld {
         let Some(&entity) = self.id_to_entity.get(&id) else {
             return false;
         };
+        let mut changed = false;
         if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity) {
             sp.frame = frame;
-            return true;
+            changed = true;
         }
-        false
+        if let Ok(mut bb) = self.ecs.get::<&mut Billboard3D>(entity) {
+            bb.frame = frame;
+            changed = true;
+        }
+        changed
     }
 
     pub fn set_entity_flip_x(&mut self, id: u64, flip_x: bool) -> bool {
         let Some(&entity) = self.id_to_entity.get(&id) else {
             return false;
         };
+        let mut changed = false;
         if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity) {
             sp.flip_x = flip_x;
-            return true;
+            changed = true;
         }
-        false
+        if let Ok(mut bb) = self.ecs.get::<&mut Billboard3D>(entity) {
+            bb.flip_x = flip_x;
+            changed = true;
+        }
+        changed
     }
 
     pub fn set_entity_flip_y(&mut self, id: u64, flip_y: bool) -> bool {
         let Some(&entity) = self.id_to_entity.get(&id) else {
             return false;
         };
+        let mut changed = false;
         if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity) {
             sp.flip_y = flip_y;
-            return true;
+            changed = true;
         }
-        false
+        if let Ok(mut bb) = self.ecs.get::<&mut Billboard3D>(entity) {
+            bb.flip_y = flip_y;
+            changed = true;
+        }
+        changed
     }
 
     pub fn set_entity_texture(&mut self, id: u64, texture_opt: Option<String>) -> bool {
@@ -2429,11 +2624,16 @@ impl EngineWorld {
         let Some(&entity) = self.id_to_entity.get(&id) else {
             return false;
         };
+        let mut changed = false;
         if let Ok(mut sp) = self.ecs.get::<&mut Sprite2D>(entity) {
             sp.shader_params = params;
-            return true;
+            changed = true;
         }
-        false
+        if let Ok(mut m) = self.ecs.get::<&mut Material3D>(entity) {
+            m.shader_params = params;
+            changed = true;
+        }
+        changed
     }
 
     pub fn set_entity_light(
@@ -2799,6 +2999,47 @@ impl EngineWorld {
         self.set_ui_progress_by_id(target_id, value_v, max_v)
     }
 
+    pub fn set_ui_progress_trail_by_id(
+        &mut self,
+        id: u64,
+        value_v: f32,
+        max_v: f32,
+        trail_v: f32,
+    ) -> bool {
+        let Some(&entity) = self.id_to_entity.get(&id) else {
+            return false;
+        };
+        if let Ok(mut ui) = self.ecs.get::<&mut UiElement>(entity)
+            && let UiKind::ProgressBar {
+                value,
+                max,
+                trail_value,
+                ..
+            } = &mut ui.kind
+        {
+            *value = value_v;
+            if max_v > 0.0 {
+                *max = max_v;
+            }
+            *trail_value = Some(trail_v.clamp(0.0, 1.0));
+            return true;
+        }
+        false
+    }
+
+    pub fn set_ui_progress_trail_by_name(
+        &mut self,
+        name: &str,
+        value_v: f32,
+        max_v: f32,
+        trail_v: f32,
+    ) -> bool {
+        let Some(target_id) = self.find_id_by_name(name) else {
+            return false;
+        };
+        self.set_ui_progress_trail_by_id(target_id, value_v, max_v, trail_v)
+    }
+
     pub fn set_ui_visible_by_id(&mut self, id: u64, visible: bool) -> bool {
         let Some(&entity) = self.id_to_entity.get(&id) else {
             return false;
@@ -2970,12 +3211,23 @@ impl EngineWorld {
         let billboard3d = self.ecs.get::<&Billboard3D>(entity).ok().map(|v| (*v).clone());
         let particles3d = self.ecs.get::<&ParticleEmitter3D>(entity).ok().map(|v| (*v).clone());
         let animator3d = self.ecs.get::<&Animator3D>(entity).ok().map(|v| (*v).clone());
+        let reflection_probe3d = self
+            .ecs
+            .get::<&ReflectionProbe3D>(entity)
+            .ok()
+            .map(|v| (*v).clone());
+        let decal3d = self.ecs.get::<&Decal3D>(entity).ok().map(|v| (*v).clone());
         let velocity = self.ecs.get::<&Velocity>(entity).ok().map(|v| *v);
         let collider2d = self.ecs.get::<&Collider2D>(entity).ok().map(|v| *v);
         let rigidbody2d = self.ecs.get::<&RigidBody2D>(entity).ok().map(|v| *v);
-        let collider3d = self.ecs.get::<&Collider3D>(entity).ok().map(|v| *v);
+        let collider3d = self.ecs.get::<&Collider3D>(entity).ok().map(|v| (*v).clone());
         let rigidbody3d = self.ecs.get::<&RigidBody3D>(entity).ok().map(|v| *v);
         let character3d = self.ecs.get::<&CharacterController3D>(entity).ok().map(|v| *v);
+        let joint3d = self
+            .ecs
+            .get::<&flopr_physics3d::Joint3D>(entity)
+            .ok()
+            .map(|v| (*v).clone());
         let platformer2d = self
             .ecs
             .get::<&PlatformerController2D>(entity)
@@ -3038,12 +3290,15 @@ impl EngineWorld {
             billboard3d,
             particles3d,
             animator3d,
+            reflection_probe3d,
+            decal3d,
             velocity,
             collider2d,
             rigidbody2d,
             collider3d,
             rigidbody3d,
             character3d,
+            joint3d,
             platformer2d,
             topdown2d,
             third_person3d,
@@ -3085,7 +3340,7 @@ impl EngineWorld {
         best
     }
 
-    pub(crate) fn set_camera_world_position(&mut self, id: u64, position: [f32; 3]) {
+    pub fn set_camera_world_position(&mut self, id: u64, position: [f32; 3]) {
         let Some(&ent) = self.id_to_entity.get(&id) else { return };
         let parent = self.ecs.get::<&EntityMeta>(ent).ok().and_then(|m| m.parent);
         let mut local = glam::Vec3::from_array(position);
@@ -3101,51 +3356,118 @@ impl EngineWorld {
         }
     }
 
-    pub fn active_camera(&self) -> Option<(Transform, Camera)> {
+    /// The main view only. Render-to-texture cameras never drive player input or cuts.
+    pub fn active_camera_id(&self) -> Option<u64> {
         for (meta, cam) in self.ecs.query::<(&EntityMeta, &Camera)>().iter() {
-            if cam.active && self.is_entity_active_in_hierarchy(meta.id) {
-                return Some((self.world_transform(meta.id), cam.clone()));
+            if cam.active
+                && cam.normalized_render_target().is_none()
+                && self.is_entity_active_in_hierarchy(meta.id)
+            {
+                return Some(meta.id);
             }
         }
         None
+    }
+
+    pub fn active_camera_3d_id(&self) -> Option<u64> {
+        let id = self.active_camera_id()?;
+        let camera = self.ecs.get::<&Camera>(*self.id_to_entity.get(&id)?).ok()?;
+        (!matches!(camera.mode, CameraMode::Ortho2D { .. })).then_some(id)
+    }
+
+    pub fn active_camera(&self) -> Option<(Transform, Camera)> {
+        let id = self.active_camera_id()?;
+        let camera = self.ecs.get::<&Camera>(*self.id_to_entity.get(&id)?).ok()?;
+        Some((self.world_transform(id), (*camera).clone()))
+    }
+
+    pub fn active_render_target_cameras(&self) -> Vec<(u64, Transform, Camera, String)> {
+        let mut out = Vec::new();
+        for (meta, cam) in self.ecs.query::<(&EntityMeta, &Camera)>().iter() {
+            if cam.active
+                && self.is_entity_active_in_hierarchy(meta.id)
+                && let Some(rt) = cam.normalized_render_target()
+            {
+                out.push((meta.id, self.world_transform(meta.id), cam.clone(), rt));
+            }
+        }
+        out.sort_by_key(|(id, _, _, _)| *id);
+        out
     }
 
     pub fn world_to_screen_3d(&self, pos: [f32; 3], viewport: [u32; 2]) -> ([f32; 2], bool) {
         let w = viewport[0].max(1) as f32;
         let h = viewport[1].max(1) as f32;
         let aspect = (w / h).max(0.01);
-        let (eye, tgt, up, fov, near, far) = if let Some((tr, cam)) = self.active_camera()
-            && let CameraMode::Perspective3D { fov_deg, target } = cam.mode
-        {
-            let e = glam::Vec3::from_array(tr.position);
-            let t = if cam.use_transform_rotation {
-                e + glam::Vec3::from_array(crate::scene3d::transform_forward(&tr))
-            } else {
-                glam::Vec3::from_array(target)
-            };
-            let u = if cam.use_transform_rotation {
-                glam::Vec3::from_array(crate::scene3d::transform_up(&tr))
-            } else {
-                glam::Vec3::Y
-            };
-            let near = cam.near.max(0.02);
-            let far = cam.far.max(near + 1.0);
-            let fov = fov_deg.clamp(15.0, 140.0).to_radians();
-            (e, t, u, fov, near, far)
+        let (eye, tgt, up, fov_opt, ortho_h_opt, near, far) = if let Some((tr, cam)) = self.active_camera() {
+            match cam.mode {
+                CameraMode::Perspective3D { fov_deg, target } => {
+                    let e = glam::Vec3::from_array(tr.position);
+                    let t = if cam.use_transform_rotation {
+                        e + glam::Vec3::from_array(crate::scene3d::transform_forward(&tr))
+                    } else {
+                        glam::Vec3::from_array(target)
+                    };
+                    let u = if cam.use_transform_rotation {
+                        glam::Vec3::from_array(crate::scene3d::transform_up(&tr))
+                    } else {
+                        glam::Vec3::Y
+                    };
+                    let near = cam.near.max(0.02);
+                    let far = cam.far.max(near + 1.0);
+                    let fov = fov_deg.clamp(15.0, 140.0).to_radians();
+                    (e, t, u, Some(fov), None, near, far)
+                }
+                CameraMode::Ortho3D {
+                    ortho_height,
+                    target,
+                } => {
+                    let e = glam::Vec3::from_array(tr.position);
+                    let t = if cam.use_transform_rotation {
+                        e + glam::Vec3::from_array(crate::scene3d::transform_forward(&tr))
+                    } else {
+                        glam::Vec3::from_array(target)
+                    };
+                    let u = if cam.use_transform_rotation {
+                        glam::Vec3::from_array(crate::scene3d::transform_up(&tr))
+                    } else {
+                        glam::Vec3::Y
+                    };
+                    let near = cam.near.max(0.02);
+                    let far = cam.far.max(near + 1.0);
+                    (e, t, u, None, Some(ortho_height.max(0.2)), near, far)
+                }
+                CameraMode::Ortho2D { .. } => (
+                    glam::Vec3::new(6.0, 5.0, 8.0),
+                    glam::Vec3::ZERO,
+                    glam::Vec3::Y,
+                    Some(55.0_f32.to_radians()),
+                    None,
+                    0.1,
+                    500.0,
+                ),
+            }
         } else {
             (
                 glam::Vec3::new(6.0, 5.0, 8.0),
                 glam::Vec3::ZERO,
                 glam::Vec3::Y,
-                55.0_f32.to_radians(),
+                Some(55.0_f32.to_radians()),
+                None,
                 0.1,
                 500.0,
             )
         };
-        let view = glam::camera::rh::view::look_at_mat4(eye, tgt, up);
-        let proj = glam::camera::rh::proj::directx::perspective(fov, aspect, near, far);
+        let view = crate::scene3d::camera_view_3d(eye, tgt, up);
+        let proj = if let Some(oh) = ortho_h_opt {
+            let half_h = oh * 0.5;
+            let half_w = half_h * aspect;
+            glam::camera::rh::proj::directx::orthographic(-half_w, half_w, -half_h, half_h, near, far)
+        } else {
+            glam::camera::rh::proj::directx::perspective(fov_opt.unwrap_or(55.0_f32.to_radians()), aspect, near, far)
+        };
         let clip = proj * view * glam::Vec4::new(pos[0], pos[1], pos[2], 1.0);
-        if clip.w <= 1e-4 {
+        if !clip.is_finite() || clip.w <= 1e-4 {
             return ([-10000.0, -10000.0], false);
         }
         let ndc = glam::Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);

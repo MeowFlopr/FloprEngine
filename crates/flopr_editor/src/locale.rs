@@ -40,20 +40,62 @@ pub fn tr(text: &str) -> &str {
         "Editor Settings" => "Настройки редактора",
         "Editor Settings..." => "Настройки редактора…",
         "Project Settings" => "Настройки проекта",
+        "Project Plugins..." => "Плагины проекта…",
+        "Project Plugins" => "Плагины проекта",
+        "Refresh" => "Обновить",
+        "Load order" => "Порядок загрузки",
+        "Filter plugins or exports..." => "Поиск плагинов, префабов и модулей…",
+        "Place a manifest in your project to add a plugin:" => "Чтобы добавить плагин, создайте манифест в проекте:",
+        "New plugins are disabled by default." => "Новые плагины по умолчанию выключены.",
+        "No matching plugins" => "Плагины не найдены",
+        "Blocked" => "Заблокирован",
+        "Disabled" => "Выключен",
+        "Dependencies" => "Зависимости",
+        "Copy import" => "Копировать импорт",
+        "Add to scene" => "Добавить на сцену",
+        "Stop playback and timeline preview to edit plugins." => "Остановите игру и предпросмотр таймлайна для редактирования плагинов.",
+        "Stop playback and timeline preview to insert a prefab." => "Остановите игру и предпросмотр таймлайна для вставки префаба.",
         "Project Settings..." => "Настройки проекта…",
         "Appearance & Theme" => "Внешний вид",
+        "Workspace" => "Рабочее пространство",
+        "Experience Mode" => "Режим интерфейса",
+        "Vibe Coder" => "Вайбкодер",
+        "Standard" => "Обычный",
+        "Expert" => "Эксперт",
+        "Focused viewport, essential controls & AI-first workflow" => {
+            "Чистый вьюпорт, главные параметры и фокус на ИИ"
+        }
+        "Balanced indie workspace with collapsible advanced settings" => {
+            "Сбалансированный интерфейс со сворачиваемыми настройками"
+        }
+        "Full IDE with all technical panels and low-level parameters" => {
+            "Полная IDE со всеми техническими панелями и параметрами"
+        }
         "Design Style" => "Стиль оформления",
         "Accent Color" => "Цвет акцента",
         "Accent:" => "Акцент",
         "Custom:" => "Свой цвет",
         "Custom" => "Свой цвет",
+        "Material 3 Expressive" => "Material 3 Expressive",
         "Liquid Glass" => "Жидкое стекло",
-        "Tonal surfaces, pill controls & spring shape morphing" => {
-            "Мягкие оттенки, округлые кнопки и пружинные переходы"
+        "Pro Studio" => "Pro Studio",
+        "Tonal surfaces, containment groups & spring morphing" => {
+            "Тональные слои, группы-контейнеры и пружинный морфинг"
         }
-        "Translucent frosted panels, specular rims & floating pills" => {
-            "Матовое стекло, блики по краям и полупрозрачные кнопки"
+        "Solid content layers with refractive floating navigation" => {
+            "Чёткие панели контента и преломляющие плавающие капсулы"
         }
+        "Neutral precision dark ladder with crisp hairline borders" => {
+            "Нейтральная тёмная иерархия и тонкие контрастные границы"
+        }
+        "Command Palette" => "Палитра команд",
+        "Type a command, entity, mode, or asset..." => {
+            "Поиск команды, объекта, режима или темы…"
+        }
+        "No matching commands" => "Команды не найдены",
+        "Export" => "Экспорт",
+        "Advanced" => "Расширенные",
+        "Snap" => "Привязка",
         "UI Scale:" | "UI Scale: " => "Масштаб интерфейса ",
         "Editor Behavior" => "Поведение редактора",
         "Show startup & loading animations" => "Анимации запуска и загрузки",
@@ -118,6 +160,11 @@ pub fn tr(text: &str) -> &str {
         "Create" => "Создать",
         "Open" => "Открыть",
         "Opening" => "Открываем",
+        "Loading project & scene..." => "Загрузка проекта и сцены…",
+        "Compiling scripts..." => "Компиляция скриптов…",
+        "Preparing 2D & UI textures..." => "Подготовка 2D и UI текстур…",
+        "Preparing 3D meshes & materials..." => "Подготовка 3D-моделей и материалов…",
+        "Finalizing editor..." => "Подготовка редактора…",
         "Open Folder" => "Открыть папку",
         "Open Folder..." => "Открыть папку…",
         "Open Path" => "Открыть по пути",
@@ -207,6 +254,9 @@ pub fn tr(text: &str) -> &str {
         "Clear AI activity" => "Очистить действия ИИ",
         "Filter AI actions..." => "Фильтр действий ИИ…",
         "Filter logs…" => "Фильтр сообщений…",
+        "Ctrl+F to search, Enter to select the first result, Esc to clear.\nCombine #42, tag:player, active:false, type:camera.\nTypes: camera, mesh, sprite, folder, ui, tilemap, particles, entity." => "Ctrl+F: поиск, Enter: выбрать первый объект, Esc: сбросить.\nФильтры: #42, tag:player, active:false, type:camera.\nТипы: camera, mesh, sprite, folder, ui, tilemap, particles, entity.",
+        "No entities" => "Объектов нет",
+        "No matching entities" => "Объекты не найдены",
         "Filter entities…" => "Фильтр объектов…",
         "Add Object" => "Добавить объект",
         "All" => "Все",
@@ -338,6 +388,11 @@ pub fn tr(text: &str) -> &str {
         "Show Title" => "Показывать заголовок",
         "Skippable" => "Можно пропустить",
         "Logo:" => "Логотип",
+        "Animation:" => "Анимация:",
+        "Morphing Emblem" => "Морфинг эмблемы",
+        "Minimal Sweep" => "Минимальный штрих",
+        "Cinematic Fade" => "Кинематографичный",
+        "None" => "Нет",
         "Logo Path:" => "Путь к логотипу",
         "Icon Path:" => "Путь к значку",
         "Subtitle:" => "Подзаголовок",

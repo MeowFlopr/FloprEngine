@@ -1,6 +1,8 @@
 use crate::render3d::ibl::HdriIblCache;
 use crate::render3d::local_shadows::LocalShadowPass;
-use crate::render3d::shadow_pass::{ShadowDrawRef, ShadowPass};
+use crate::render3d::shadow_pass::{
+    MaskedShadowDrawRef, ShadowDrawRef, ShadowPass, draw_shadow_pass_items,
+};
 use crate::render3d::types::{Camera3DUniform, Vertex3DGpu};
 use std::num::NonZeroU64;
 
@@ -13,9 +15,13 @@ pub(crate) fn create_scene_bg(
     shadow_u_buffer: &wgpu::Buffer,
     shadow_pass: &ShadowPass,
     gtao_pass: &GtaoPass,
+    sample_ao: bool,
     local_shadow_u_buffer: &wgpu::Buffer,
     local_shadows: &LocalShadowPass,
     ibl_cache: &HdriIblCache,
+    probe_u_buffer: &wgpu::Buffer,
+    probe_env_view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("flopr_3d_scene_bg"),
@@ -43,7 +49,7 @@ pub(crate) fn create_scene_bg(
             },
             wgpu::BindGroupEntry {
                 binding: 5,
-                resource: wgpu::BindingResource::TextureView(gtao_pass.ao_view()),
+                resource: wgpu::BindingResource::TextureView(gtao_pass.ao_view(sample_ao)),
             },
             wgpu::BindGroupEntry {
                 binding: 6,
@@ -65,6 +71,18 @@ pub(crate) fn create_scene_bg(
                 binding: 10,
                 resource: wgpu::BindingResource::Sampler(&ibl_cache.sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: probe_u_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(probe_env_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
         ],
     })
 }
@@ -74,6 +92,8 @@ pub(crate) struct GtaoPass {
     sample_bgl: wgpu::BindGroupLayout,
     prepass_pipe: wgpu::RenderPipeline,
     prepass_ds_pipe: wgpu::RenderPipeline,
+    prepass_masked_pipe: wgpu::RenderPipeline,
+    prepass_masked_ds_pipe: wgpu::RenderPipeline,
     gtao_pipe: wgpu::RenderPipeline,
     blur_h_pipe: wgpu::RenderPipeline,
     blur_v_pipe: wgpu::RenderPipeline,
@@ -137,6 +157,7 @@ impl GtaoPass {
         queue: &wgpu::Queue,
         cam_buffer: &wgpu::Buffer,
         object_bgl: &wgpu::BindGroupLayout,
+        material_bgl: &wgpu::BindGroupLayout,
     ) -> Self {
         let cam_only_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("flopr_gtao_cam_bgl"),
@@ -197,17 +218,33 @@ impl GtaoPass {
             label: Some("flopr_depth_prepass_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders3d/depth_prepass.wgsl").into()),
         });
-        let mk_prepass = |cull: Option<wgpu::Face>, label: &str| {
+        // The masked depth shader expects just a view-projection matrix at camera binding 0.
+        const { assert!(std::mem::offset_of!(Camera3DUniform, view_proj) == 0) };
+        let masked_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flopr_depth_masked_layout"),
+            bind_group_layouts: &[Some(&cam_only_bgl), Some(object_bgl), Some(material_bgl)],
+            immediate_size: 0,
+        });
+        let masked_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("flopr_depth_masked_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders3d/shadow_masked.wgsl").into()),
+        });
+        let mk_prepass = |cull: Option<wgpu::Face>, masked: bool, label: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&prepass_layout),
+                layout: Some(if masked { &masked_layout } else { &prepass_layout }),
                 vertex: wgpu::VertexState {
-                    module: &prepass_shader,
+                    module: if masked { &masked_shader } else { &prepass_shader },
                     entry_point: Some("vs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[Some(Vertex3DGpu::layout())],
                 },
-                fragment: None,
+                fragment: masked.then_some(wgpu::FragmentState {
+                    module: &masked_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[],
+                }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     cull_mode: cull,
@@ -225,8 +262,10 @@ impl GtaoPass {
                 cache: None,
             })
         };
-        let prepass_pipe = mk_prepass(Some(wgpu::Face::Back), "flopr_depth_prepass");
-        let prepass_ds_pipe = mk_prepass(None, "flopr_depth_prepass_ds");
+        let prepass_pipe = mk_prepass(Some(wgpu::Face::Back), false, "flopr_depth_prepass");
+        let prepass_ds_pipe = mk_prepass(None, false, "flopr_depth_prepass_ds");
+        let prepass_masked_pipe = mk_prepass(Some(wgpu::Face::Back), true, "flopr_depth_masked");
+        let prepass_masked_ds_pipe = mk_prepass(None, true, "flopr_depth_masked_ds");
 
         let gtao_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("flopr_gtao_layout"),
@@ -306,6 +345,8 @@ impl GtaoPass {
             sample_bgl,
             prepass_pipe,
             prepass_ds_pipe,
+            prepass_masked_pipe,
+            prepass_masked_ds_pipe,
             gtao_pipe,
             blur_h_pipe,
             blur_v_pipe,
@@ -327,14 +368,22 @@ impl GtaoPass {
         }
     }
 
-    pub fn ao_view(&self) -> &wgpu::TextureView {
-        self.final_ao_view.as_ref().unwrap_or(&self.white_view)
+    fn ao_view(&self, sample_ao: bool) -> &wgpu::TextureView {
+        if sample_ao {
+            self.final_ao_view.as_ref().unwrap_or(&self.white_view)
+        } else {
+            &self.white_view
+        }
     }
 
     pub fn depth_view(&self) -> &wgpu::TextureView {
         self.prepass_depth_view
             .as_ref()
             .unwrap_or(&self.fallback_depth_view)
+    }
+
+    pub fn fallback_depth_view(&self) -> &wgpu::TextureView {
+        &self.fallback_depth_view
     }
 
     pub fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) -> bool {
@@ -421,6 +470,7 @@ impl GtaoPass {
         encoder: &mut wgpu::CommandEncoder,
         object_bg: &wgpu::BindGroup,
         opaque_draws: &[(ShadowDrawRef<'_>, bool)],
+        masked_draws: &[MaskedShadowDrawRef<'_>],
     ) {
         let (
             Some(depth_view),
@@ -443,7 +493,7 @@ impl GtaoPass {
             return;
         };
 
-        if opaque_draws.is_empty() {
+        if opaque_draws.is_empty() && masked_draws.is_empty() {
             {
                 let _depth_clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("flopr_depth_prepass_clear"),
@@ -490,22 +540,17 @@ impl GtaoPass {
                 }),
                 ..Default::default()
             });
-            rpass.set_bind_group(0, &self.cam_bg, &[]);
-            rpass.set_bind_group(1, object_bg, &[]);
-            let mut last_ds: Option<bool> = None;
-            for (d, ds) in opaque_draws {
-                if last_ds != Some(*ds) {
-                    rpass.set_pipeline(if *ds {
-                        &self.prepass_ds_pipe
-                    } else {
-                        &self.prepass_pipe
-                    });
-                    last_ds = Some(*ds);
-                }
-                rpass.set_vertex_buffer(0, d.vertex_buffer.slice(..));
-                rpass.set_index_buffer(d.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..d.index_count, 0, d.instance_range.clone());
-            }
+            draw_shadow_pass_items(
+                &mut rpass,
+                &self.cam_bg,
+                object_bg,
+                &self.prepass_pipe,
+                &self.prepass_ds_pipe,
+                &self.prepass_masked_pipe,
+                &self.prepass_masked_ds_pipe,
+                opaque_draws,
+                masked_draws,
+            );
         }
 
         let mut run_fs = |view: &wgpu::TextureView,

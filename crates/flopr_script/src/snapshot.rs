@@ -1,14 +1,14 @@
 //! Read-only per-tick world snapshot built before Rhai callbacks so script queries never alias ECS mutations.
 
 use flopr_core::{
-    Aabb3D, ActiveInteractableInfo, BodyState3D, BodyType3D, Collider2D, Collider3D,
-    ColliderShape2D, DialogueSnapshot, EngineWorld, EntityMeta, PlatformerController2D,
-    QuestTracker, RigidBody2D, RigidBody3D, Script, ScriptValue, ThirdPersonController3D,
-    TileMap2D, TopDownController2D, UiElement, Velocity, collide_aabb_aabb_2d,
-    collide_circle_aabb_2d, collide_circle_circle_2d, collide_circle_obb_2d, collide_obb_obb_2d,
-    find_path_in_tilemap_raw, intersect_ray_aabb_2d, intersect_ray_circle_2d, intersect_ray_obb_2d,
-    overlap_aabb_aabb_2d, overlap_circle_aabb_2d, overlap_circle_circle_2d, overlap_circle_obb_2d,
-    overlap_obb_aabb_2d, raycast_tilemap_dda,
+    ActiveInteractableInfo, BodyState3D, CharacterController3D, Collider2D,
+    Collider3D, ColliderShape2D, DialogueSnapshot, EngineWorld, EntityMeta, NavGrid3D, PlatformerController2D,
+    QuestTracker, RigidBody2D, Script, ScriptValue, Terrain3D, TriMeshBvh,
+    ThirdPersonController3D, TileMap2D, TopDownController2D, Transform, UiElement, Velocity,
+    collide_aabb_aabb_2d, collide_circle_aabb_2d, collide_circle_circle_2d, collide_circle_obb_2d,
+    collide_obb_obb_2d, find_path_in_tilemap_raw, intersect_ray_aabb_2d, intersect_ray_circle_2d,
+    intersect_ray_obb_2d, overlap_aabb_aabb_2d, overlap_circle_aabb_2d, overlap_circle_circle_2d,
+    overlap_circle_obb_2d, overlap_obb_aabb_2d, raycast_tilemap_dda,
 };
 use rhai::{Array, Dynamic, Map};
 use std::collections::hash_map::DefaultHasher;
@@ -28,6 +28,8 @@ pub(crate) struct EntitySnapshot {
     pub params: BTreeMap<String, ScriptValue>,
     pub anim3d_clip: String,
     pub anim3d_playing: bool,
+    pub char3d_size: Option<(f32, f32)>,
+    pub char3d_mask: u32,
 }
 
 #[derive(Clone)]
@@ -63,6 +65,9 @@ pub(crate) struct SceneSnapshot {
     pub ui_values_by_id: HashMap<u64, ScriptValue>,
     pub focused_ui: Option<String>,
     pub bodies_3d: Vec<BodyState3D>,
+    pub trimeshes_3d: Vec<Arc<TriMeshBvh>>,
+    pub terrains_3d: Vec<(Transform, Terrain3D)>,
+    pub nav_grid_3d: Option<Arc<NavGrid3D>>,
     pub controllers: HashMap<u64, ControllerSnapshot>,
     pub active_interactable: Option<ActiveInteractableInfo>,
     pub dialogue: DialogueSnapshot,
@@ -71,6 +76,7 @@ pub(crate) struct SceneSnapshot {
     pub cam3d_target: [f32; 3],
     pub cam3d_up: [f32; 3],
     pub cam3d_fov_deg: f32,
+    pub cam3d_ortho_height: Option<f32>,
     pub cam3d_near: f32,
     pub cam3d_far: f32,
 }
@@ -100,7 +106,7 @@ fn hash_tilemap_tiles(tiles: &BTreeMap<(i32, i32), u32>) -> u64 {
 }
 
 pub(crate) fn collect_snapshots(
-    world: &EngineWorld,
+    world: &mut EngineWorld,
     tm_cache: &mut TileMapSnapshotCache,
 ) -> Arc<SceneSnapshot> {
     let mut entities = Vec::new();
@@ -108,7 +114,7 @@ pub(crate) fn collect_snapshots(
     let mut seen_tilemaps = BTreeSet::new();
     let mut ui_values = BTreeMap::new();
     let mut ui_values_by_id = HashMap::new();
-    for (meta, vel, col, tm, ui, sc, a3d) in world
+    for (meta, vel, col, tm, ui, sc, a3d, ch3d, col3d) in world
         .ecs
         .query::<(
             &EntityMeta,
@@ -118,6 +124,8 @@ pub(crate) fn collect_snapshots(
             Option<&UiElement>,
             Option<&Script>,
             Option<&flopr_core::Animator3D>,
+            Option<&CharacterController3D>,
+            Option<&Collider3D>,
         )>()
         .iter()
     {
@@ -202,54 +210,19 @@ pub(crate) fn collect_snapshots(
             params,
             anim3d_clip,
             anim3d_playing,
+            char3d_size: ch3d.map(|c3| (c3.half_height, c3.radius)),
+            char3d_mask: col3d.map(|c3| c3.mask).unwrap_or(u32::MAX),
         });
     }
     entities.sort_by_key(|s| s.id);
-    let mut bodies_3d = Vec::new();
-    for (meta, col3, rb3, vel) in world
-        .ecs
-        .query::<(&EntityMeta, &Collider3D, Option<&RigidBody3D>, Option<&Velocity>)>()
-        .iter()
-    {
-        if !world.is_entity_active_in_hierarchy(meta.id) {
-            continue;
+    let (bodies_3d, trimeshes_3d) = flopr_core::collect_world_3d_bodies(world);
+    let mut terrains_3d = Vec::new();
+    for (meta, ter) in world.ecs.query::<(&EntityMeta, &Terrain3D)>().iter() {
+        if ter.collider && world.is_entity_active_in_hierarchy(meta.id) {
+            terrains_3d.push((world.world_transform(meta.id), ter.clone()));
         }
-        let wt = world.world_transform(meta.id);
-        let rot = glam::Quat::from_euler(
-            glam::EulerRot::XYZ,
-            wt.rotation_deg[0].to_radians(),
-            wt.rotation_deg[1].to_radians(),
-            wt.rotation_deg[2].to_radians(),
-        );
-        let pos = glam::Vec3::from_array(wt.position);
-        let scale = glam::Vec3::from_array(wt.scale);
-        let is_dynamic =
-            !col3.is_static && rb3.is_none_or(|rb| rb.body_type == BodyType3D::Dynamic);
-        let is_kinematic = rb3.is_some_and(|rb| rb.body_type == BodyType3D::Kinematic);
-        let rb = rb3.copied().unwrap_or_default();
-        let v = vel.map(|v| glam::Vec3::from_array(v.linear)).unwrap_or(glam::Vec3::ZERO);
-        let mut body = BodyState3D {
-            id: meta.id,
-            pos,
-            rot,
-            scale,
-            vel: v,
-            ang_vel: glam::Vec3::ZERO,
-            collider: *col3,
-            inv_mass: if is_dynamic { 1.0 / rb.mass.max(0.01) } else { 0.0 },
-            gravity_scale: rb.gravity_scale,
-            damping: rb.linear_damping,
-            max_speed: rb.max_speed,
-            lock_rotation: rb.lock_rotation,
-            is_dynamic,
-            is_kinematic,
-            is_grounded: rb.is_grounded,
-            trimesh_idx: None,
-            aabb: Aabb3D::from_center_half(pos, glam::Vec3::splat(0.5)),
-        };
-        body.recompute_aabb(None);
-        bodies_3d.push(body);
     }
+    let nav_grid_3d = world.nav_grid_3d.as_ref().map(|g| Arc::new(g.clone()));
     let mut id_index = HashMap::with_capacity(entities.len());
     let mut name_index = HashMap::with_capacity(entities.len());
     for (idx, ent) in entities.iter().enumerate() {
@@ -259,33 +232,78 @@ pub(crate) fn collect_snapshots(
     tilemaps.sort_by_key(|t| t.id);
     tm_cache.retain(|id, _| seen_tilemaps.contains(id));
     let focused_ui = world.focused_ui_name();
-    let (cam3d_eye, cam3d_target, cam3d_up, cam3d_fov_deg, cam3d_near, cam3d_far) =
-        if let Some((tr, cam)) = world.active_camera()
-            && let flopr_core::CameraMode::Perspective3D { fov_deg, target } = cam.mode
-        {
-            let e = tr.position;
-            let t = if cam.use_transform_rotation {
-                let fwd = flopr_core::transform_forward(&tr);
-                [e[0] + fwd[0], e[1] + fwd[1], e[2] + fwd[2]]
-            } else {
-                target
-            };
-            let u = if cam.use_transform_rotation {
-                flopr_core::transform_up(&tr)
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            (e, t, u, fov_deg, cam.near, cam.far)
-        } else {
-            (
+    let (
+        cam3d_eye,
+        cam3d_target,
+        cam3d_up,
+        cam3d_fov_deg,
+        cam3d_ortho_height,
+        cam3d_near,
+        cam3d_far,
+    ) = if let Some((tr, cam)) = world.active_camera() {
+        match cam.mode {
+            flopr_core::CameraMode::Perspective3D { fov_deg, target } => {
+                let e = tr.position;
+                let t = if cam.use_transform_rotation {
+                    let fwd = flopr_core::transform_forward(&tr);
+                    [e[0] + fwd[0], e[1] + fwd[1], e[2] + fwd[2]]
+                } else {
+                    target
+                };
+                let u = if cam.use_transform_rotation {
+                    flopr_core::transform_up(&tr)
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                (e, t, u, fov_deg, None, cam.near, cam.far)
+            }
+            flopr_core::CameraMode::Ortho3D {
+                ortho_height,
+                target,
+            } => {
+                let e = tr.position;
+                let t = if cam.use_transform_rotation {
+                    let fwd = flopr_core::transform_forward(&tr);
+                    [e[0] + fwd[0], e[1] + fwd[1], e[2] + fwd[2]]
+                } else {
+                    target
+                };
+                let u = if cam.use_transform_rotation {
+                    flopr_core::transform_up(&tr)
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                (
+                    e,
+                    t,
+                    u,
+                    55.0,
+                    Some(ortho_height.max(0.2)),
+                    cam.near,
+                    cam.far,
+                )
+            }
+            flopr_core::CameraMode::Ortho2D { .. } => (
                 [6.0, 5.0, 8.0],
                 [0.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0],
                 55.0,
+                None,
                 0.1,
                 500.0,
-            )
-        };
+            ),
+        }
+    } else {
+        (
+            [6.0, 5.0, 8.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            55.0,
+            None,
+            0.1,
+            500.0,
+        )
+    };
     let mut controllers = HashMap::new();
     for (meta, p2, td2, tp3, rb2) in world
         .ecs
@@ -355,6 +373,9 @@ pub(crate) fn collect_snapshots(
         ui_values_by_id,
         focused_ui,
         bodies_3d,
+        trimeshes_3d,
+        terrains_3d,
+        nav_grid_3d,
         controllers,
         active_interactable,
         dialogue,
@@ -363,6 +384,7 @@ pub(crate) fn collect_snapshots(
         cam3d_target,
         cam3d_up,
         cam3d_fov_deg,
+        cam3d_ortho_height,
         cam3d_near,
         cam3d_far,
     })

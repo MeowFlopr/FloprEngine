@@ -3,46 +3,60 @@ use serde_json::{Value, json};
 pub(crate) fn tool_definition_generate_model3d() -> Value {
     json!({
         "name": "generate_model3d",
-        "description": "Procedurally build a multi-part 3D model and export binary glTF 2.0 (.glb). Works standalone without an open game project (accepts absolute path, optional output_dir, or saves under FloprExports/models). Primary workflow for characters, stylized mascots, creatures, and custom hero assets: pass 'script' or 'script_file' (.model3d.rhai programmable bmesh-style Rhai DSL with variables, loops, loft, shell, ribbon, subdiv_cube.deform, extrude_2d, bevel_box, bevel_cylinder, mesh_vf/mesh_vfu, raycast project_poly/project_stroke, cel_mat/clay_mat/ink_mat/mat, analytical bind_weights, and bone animation). Also supports declarative JSON/RON specs (BevelBox, BevelCylinder, PanelFrame, OpticLens + Bevel for crisp hard-surface props, Surface Nets SDF with MaterialZone/PaintZone, SectionLoft, Lathe, PBR maps, contact AO, decals, skeleton skinning).",
+        "description": "Build 3D .glb from script/script_file or parts/SDF. See get_engine_api('model3d').",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Output .glb path (project-relative, absolute, or filename with optional output_dir)" },
-                "output_dir": { "type": "string", "description": "Optional base directory for relative output paths (works with or without an open project)." },
-                "script": { "type": "string", "description": "Recommended for 3D characters, creatures, and hero assets: Rhai 3D modeling script (.model3d.rhai DSL with v3, math/curves, loft, shell, ribbon, sweep, branch_loft, subdiv_cube, extrude_2d, bevel_box, bevel_cylinder, mesh_vf/mesh_vfu, project_poly, project_stroke, .subdivide/.solidify/.crease_normals/.weld/.bend/.taper, .uv_planar/.uv_cylindrical/.uv_box/.uv_rect, cel_mat/clay_mat/ink_mat/mat with pixel_art, analytical bind_weights, and bone animation)." },
-                "script_file": { "type": "string", "description": "Path to a .model3d.rhai modeling script file (project-relative or absolute)." },
-                "spec_files": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Ordered project-relative RON sources. First file is the base Model3DSpec. Later fragments add materials, skeleton, parts and animations. Use in place of inline model fields or spec_ron." },
-                "role":{"type":"string","enum":["character","key_prop","environment"],"description":"Defaults to a featured prop for new inline recipes. Use character for actors. Check model_quality and inspect_models after placing."},
-                "character": { "type": "boolean", "description": "Set true for playable characters and NPCs. Saves the editable spec by default, marks the exported GLB for audit and reports character_quality." },
-                "spec_ron": { "type": "string", "description": "Optional Model3DSpec in RON format instead of JSON fields" },
-                "name": { "type": "string" },
-                "resolution": { "type": "integer" },
-                "target_triangles": { "type": "integer", "description": "Optional soft budget for exported triangles, including repeats and mirrors." },
-                "smooth_iterations": { "type": "integer" },
-                "bake_ao": { "type": "boolean" },
-                "ao_mode": { "type": "string", "enum": ["Auto", "Fast", "Quality", "Off"], "description": "Cross-part contact AO mode (Auto uses Fast 8-ray contact AO on characters)" },
-                "anchor_to_ground": { "type": "boolean", "description": "Shift root parts so assembled model bottom_y aligns to 0.0" },
-                "world_coords": { "type": "boolean", "description": "Author part positions and pivots in unified model space; automatically converts child positions to parent-relative glTF node translations" },
-                "palette": { "type": "string" },
-                "skeleton": { "type": "array", "description": "Optional skeletal bones [{ name, parent, head: [x,y,z], tail: [x,y,z], radius }] for glTF skinning" },
-                "auto_rig": { "type": "boolean", "description": "When using HumanoidBody without a manual skeleton, auto-generate a standard 19-bone humanoid rig and topological skin_bind" },
-                "materials": { "type": "object", "description": "Map of material key -> { color, metallic, roughness, clearcoat, clearcoat_roughness, subsurface, subsurface_color, sheen, edge_wear, cavity_strength, emissive, emissive_strength, pattern, pattern_color, pattern_scale, pattern_amount, texture_path, decals, unlit, toon_steps, diffuse_wrap, rim_strength, rim_color, shadow_color, outline_width, outline_color, alpha_mode, alpha_cutoff, double_sided }. Decals on the same material can target independent part-local Front, FrontSpherical, Back, Left, Right and Top projections." },
-                "parts": { "type": "array", "description": "Array of parts { name, parent, attach, pivot, position, rotation_deg, scale, material, uv_projection, resolution, detail_weight, modifiers, repeat, mirror_copy, skin_bind, geometry }" },
-                "animations": { "type": "object", "description": "Map of clip name -> { duration, looping, tracks, preset }" },
-                "save_spec": { "type": "boolean" },
-                "preview": { "type": "boolean" },
-                "preview_mode": { "type": "string", "enum": ["turnaround", "single", "closeup", "head_sheet", "character_sheet", "character_sheet_full", "anim_strip", "anim_strip_dual"], "description": "Use character_sheet (2x2), character_sheet_full (3x2 with side head closeup and back view), or head_sheet (front/profile/3-4/back head closeups). Passing reference_path composes a 3x2 sheet with the reference image side-by-side." },
-                "reference_path": { "type": "string", "description": "Optional path to a reference image (PNG/JPEG, project-relative or absolute) composited side-by-side into the preview sheet for direct visual comparison." },
-                "preview_anim": { "type": "string", "description": "Clip name to render as an animation strip. In closeup and character_sheet, uses the clip's first pose." },
-                "preview_dual_angle": { "type": "boolean", "description": "Render 4x2 dual-angle (front 3/4 + side) animation strip" },
-                "preview_tonemap": { "type": "string", "enum": ["agx", "aces", "neutral", "reinhard", "none"], "description": "Optional preview tonemap override (defaults to agx in studio preview)" },
-                "preview_toon_steps": { "type": "integer", "description": "Optional cel-shading toon_steps override during preview render" },
-                "preview_diffuse_wrap": { "type": "number", "description": "Optional soft Clay/Vinyl diffuse_wrap override (0..1) during preview render" },
-                "preview_rim_strength": { "type": "number", "description": "Optional Fresnel rim_strength override during preview render" },
-                "preview_outline_width": { "type": "number", "description": "Optional inverted-hull outline_width override during preview render" },
-                "preview_path": { "type": "string" }
+                "path": { "type": "string" },
+                "output_dir": { "type": "string" },
+                "script": {},
+                "script_file": {},
+                "spec_files": {},
+                "role": {},
+                "character": {},
+                "spec_ron": {},
+                "name": {},
+                "resolution": {},
+                "target_triangles": {},
+                "smooth_iterations": {},
+                "bake_ao": {},
+                "ao_mode": {},
+                "anchor_to_ground": {},
+                "world_coords": {},
+                "palette": {},
+                "skeleton": {},
+                "auto_rig": {},
+                "materials": {},
+                "parts": {},
+                "animations": {},
+                "save_spec": {},
+                "preview": {},
+                "preview_mode": {},
+                "reference_path": {},
+                "preview_anim": {},
+                "preview_dual_angle": {},
+                "preview_tonemap": {},
+                "preview_toon_steps": {},
+                "preview_diffuse_wrap": {},
+                "preview_rim_strength": {},
+                "preview_outline_width": {},
+                "preview_path": {}
             },
             "required": ["path"]
+        }
+    })
+}
+
+pub(crate) fn tool_definition_inspect_materials() -> Value {
+    json!({
+        "name": "inspect_materials",
+        "description": "Inspect resolved PBR materials, GLB slots, UV repeats, and missing files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entity": { "type": "string" },
+                "entity_id": { "type": "integer" }
+            }
         }
     })
 }
@@ -51,11 +65,65 @@ pub(crate) fn mesh_schema(nullable:bool)->Value {
     let mut schema=json!({"type":"object","properties":{
         "kind":{"type":"string","enum":["cube","plane","pyramid","sphere","capsule","cylinder","cone","torus","asset","gltf","glb"]},
         "color":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":4},"unlit":{"type":"boolean"},
-        "asset_path":{"type":["string","null"],"description":"Project-relative GLB. Implies asset kind."},
+        "asset_path":{"type":["string","null"]},
         "submesh":{"type":"integer","minimum":0},"cast_shadows":{"type":"boolean"},"receive_shadows":{"type":"boolean"}
     }});
     if nullable { schema["type"]=json!(["object","null"]); }
     schema
+}
+
+fn material3d_fields_docs() -> Value {
+    let entries: &[(&str, &str)] = &[
+        ("mode", "tint|override|replace|legacy (explicit mode recommended on GLBs; tint multiplies linear color per submaterial, override modifies only specified fields, replace replaces whole material)"),
+        ("slot_index", "optional usize for single GLB slot"),
+        ("slot_name", "optional unambiguous GLB material name"),
+        ("slot_overrides", "[{ slot_index|slot_name, mode, ...fields }]"),
+        ("base_color", "[r, g, b, a]"),
+        ("albedo_texture", "string|null"),
+        ("metallic", "0..1"),
+        ("roughness", "0.04..1"),
+        ("clearcoat", "0..1"),
+        ("clearcoat_roughness", "0.04..1"),
+        ("subsurface", "0..1"),
+        ("subsurface_color", "[r, g, b]"),
+        ("sheen", "0..1"),
+        ("metallic_roughness_texture", "string|null"),
+        ("normal_texture", "string|null"),
+        ("normal_scale", "f32"),
+        ("ao_texture", "string|null"),
+        ("ao_strength", "f32"),
+        ("emissive", "[r, g, b]"),
+        ("emissive_strength", "f32"),
+        ("emissive_texture", "string|null"),
+        ("alpha_mode", "opaque|mask|blend"),
+        ("alpha_cutoff", "f32"),
+        ("double_sided", "bool"),
+        ("unlit", "bool"),
+        ("uv_scale", "[u, v]"),
+        ("uv_offset", "[u, v]"),
+        ("tile_size_m", "[w, h]|f32|null (real metric repeat in meters per tile on architectural surfaces; null preserves asset/explicit UVs)"),
+        ("triplanar", "bool (metric local-space triplanar mapping preserving normals/MR/AO/emissive without swim)"),
+        ("surface_preset", "optional calibrated preset ID (ceramic_tile_dry|ceramic_tile_wet|grout|concrete|plaster|painted_steel|rusted_metal|brushed_metal|wood_oak|wood_damp|brick_aged|fabric_linen|asphalt|terrazzo)"),
+        ("wetness", "f32 (0..1 surface wetness darkening + roughness drop + puddle coat)"),
+        ("variation_seed", "u32 (deterministic local surface detail variation without breaking physical tile_size_m)"),
+        ("pattern", "none|grass|stone|brick|wood|metal|sand|snow|cobble|grid|fabric"),
+        ("pattern_scale", "f32"),
+        ("pattern_strength", "f32 (0..2 normal relief)"),
+        ("toon_steps", "u8 (0=PBR/Clay, 2..16=cel)"),
+        ("diffuse_wrap", "f32 (0..1, soft Clay/Vinyl wrap lighting when toon_steps<=1)"),
+        ("rim_strength", "f32"),
+        ("rim_color", "[r, g, b]"),
+        ("shadow_color", "[r, g, b]|null"),
+        ("outline_width", "f32"),
+        ("outline_color", "[r, g, b]"),
+        ("shader", "optional string|null (builtin:hologram|water|crt|paper or project-relative .wgsl)"),
+        ("shader_params", "[x, y, z, w] uniform passed to custom 3D shader"),
+    ];
+    let map: serde_json::Map<String, Value> = entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), Value::String((*v).to_string())))
+        .collect();
+    Value::Object(map)
 }
 
 pub(crate) fn engine_api_3d_section() -> Value {
@@ -63,15 +131,18 @@ pub(crate) fn engine_api_3d_section() -> Value {
         "spawn_entity_3d_fields": {
             "mesh": { "kind": "cube|plane|pyramid|sphere|capsule|cylinder|cone|torus|asset|gltf|glb", "color": "[r, g, b, a]", "unlit": "bool", "asset_path": "string|null", "submesh": "u32", "cast_shadows": "bool", "receive_shadows": "bool" },
             "terrain3d": { "preset": "flat|rolling_hills|alpine_valley|island|canyon|mesa", "width": "f32", "depth": "f32", "height_scale": "f32", "resolution_x": "u32 (4..192)", "resolution_z": "u32 (4..192)", "seed": "u32", "noise_frequency": "f32", "octaves": "1..8", "uv_tile": "f32", "flatten_zones": "[{ center: [x, z], radius, height, blend }]", "low_color": "[r,g,b]", "mid_color": "[r,g,b]", "slope_color": "[r,g,b]", "high_color": "[r,g,b]", "cast_shadows": "bool", "receive_shadows": "bool", "collider": "bool (auto TriMesh physics collider)" },
-            "material3d": { "base_color": "[r, g, b, a]", "albedo_texture": "string|null", "metallic": "0..1", "roughness": "0.04..1", "clearcoat": "0..1", "clearcoat_roughness": "0.04..1", "subsurface": "0..1", "subsurface_color": "[r, g, b]", "sheen": "0..1", "metallic_roughness_texture": "string|null", "normal_texture": "string|null", "normal_scale": "f32", "ao_texture": "string|null", "ao_strength": "f32", "emissive": "[r, g, b]", "emissive_strength": "f32", "emissive_texture": "string|null", "alpha_mode": "opaque|mask|blend", "alpha_cutoff": "f32", "double_sided": "bool", "unlit": "bool", "uv_scale": "[u, v]", "uv_offset": "[u, v]", "pattern": "none|grass|stone|brick|wood|metal|sand|snow|cobble|grid", "pattern_scale": "f32", "pattern_strength": "f32 (0..2 normal relief)", "toon_steps": "u8 (0=PBR/Clay, 2..16=cel)", "diffuse_wrap": "f32 (0..1, soft Clay/Vinyl wrap lighting when toon_steps<=1)", "rim_strength": "f32", "rim_color": "[r, g, b]", "shadow_color": "[r, g, b]|null", "outline_width": "f32", "outline_color": "[r, g, b]" },
-            "light3d": { "kind": "directional|point|spot|area", "color": "[r, g, b]", "intensity": "f32", "range": "f32", "inner_cone_deg": "f32", "outer_cone_deg": "f32", "width": "f32 (area)", "height": "f32 (area)", "double_sided": "bool (area)", "cast_shadows": "bool (sun, spot, point)", "shadow_bias": "f32", "volumetric": "f32 (spot/sun god-rays)", "enabled": "bool" },
-            "billboard3d": { "size": "[w, h]", "color": "[r, g, b, a]", "texture": "string|null", "pixel_art": "bool", "cylindrical": "bool", "unlit": "bool" },
+            "material3d": material3d_fields_docs(),
+            "light3d": { "kind": "directional|point|spot|area", "color": "[r, g, b]", "intensity": "f32", "range": "f32", "inner_cone_deg": "f32", "outer_cone_deg": "f32", "width": "f32 (area)", "height": "f32 (area)", "double_sided": "bool (area)", "cast_shadows": "bool (sun, spot, point, area)", "shadow_bias": "f32", "volumetric": "f32 (sun/spot/point scattering)", "enabled": "bool" },
+            "billboard3d": { "size": "[w, h]", "pivot": "[x, y] (default [0.5, 0.5]; [0.5, 0.0] places bottom on transform)", "color": "[r, g, b, a]", "texture": "string|null", "pixel_art": "bool", "facing": "spherical|cylindrical|fixed", "cylindrical": "bool", "sheet_grid": "[cols, rows]", "frame": "u32", "flip_x": "bool", "flip_y": "bool", "unlit": "bool", "cast_shadows": "bool", "receive_shadows": "bool", "alpha_cutoff": "f32 (0..1; 0 uses Blend when unmaterialed)" },
             "particles3d": { "emitting": "bool", "one_shot": "bool", "rate": "f32", "max_particles": "u32", "lifetime": "[min, max]", "speed": "[min, max]", "spread_deg": "f32", "direction": "[x,y,z]", "gravity": "[x,y,z]", "size_start": "f32", "size_end": "f32", "color_start": "[r,g,b,a]", "color_end": "[r,g,b,a]", "local_space": "bool" },
             "animator3d": { "current_clip": "string", "playing": "bool", "looping": "bool", "speed": "f32" },
             "collider3d": { "shape": "box|sphere|capsule|cylinder|trimesh", "half_extents": "[hx, hy, hz]", "radius": "f32", "half_height": "f32", "offset": "[x, y, z]", "is_static": "bool", "is_trigger": "bool", "ccd": "bool", "restitution": "f32", "friction": "f32", "layer": "u32", "mask": "u32" },
             "rigidbody3d": { "body_type": "dynamic|static|kinematic", "gravity_scale": "f32", "linear_damping": "f32", "angular_damping": "f32", "mass": "f32", "max_speed": "f32", "lock_rotation": "[bool, bool, bool]" },
             "character3d": { "radius": "f32", "half_height": "f32", "max_slope_deg": "f32", "step_height": "f32", "skin_width": "f32", "ground_snap": "f32", "enabled": "bool" },
-            "camera_3d_extras": { "mode": "perspective3d", "fov_deg": "f32", "target": "[x, y, z]", "near": "f32", "far": "f32", "use_transform_rotation": "bool" },
+            "joint3d": { "body_a": "u64", "body_b": "u64|null", "kind": "Fixed|Ball|Hinge|Slider|Distance|Spring", "local_anchor_a": "[x,y,z]", "local_anchor_b": "[x,y,z]", "local_axis": "[x,y,z]" },
+            "reflection_probe3d": { "box_extents": "[hx, hy, hz]", "intensity": "f32", "blend_distance": "f32", "priority": "i32", "bake_dirty": "bool", "indoor_only": "bool" },
+            "decal3d": { "size": "[sx, sy, sz]", "texture_path": "string", "color": "[r, g, b, a]", "roughness": "f32", "normal_strength": "f32", "opacity": "f32", "layer_order": "i32" },
+            "camera_3d_extras": { "mode": "perspective3d|ortho3d", "fov_deg": "f32 (perspective3d)", "ortho_height": "f32 (ortho3d)", "target": "[x, y, z]", "near": "f32", "far": "f32", "use_transform_rotation": "bool", "render_target": "string|null (live RTT texture bound as rt:<name> on Material3D/Sprite2D)", "render_target_size": "[w, h] (clamped 32..=1024, default [256, 256])" },
             "spatial_spawn_options": { "snap_to_surface": "bool (snap world bottom onto static surface below or y=0)", "surface_offset": "f32", "auto_collider3d": "bool | 'box'|'sphere'|'cylinder'|'capsule'|'trimesh'" }
         },
         "env3d_fields": env3d_fields_docs(),
@@ -81,7 +152,12 @@ pub(crate) fn engine_api_3d_section() -> Value {
 
 fn env3d_fields_docs() -> Value {
     let entries: &[(&str, &str)] = &[
-        ("preset", "optional studio|daylight|stylized|scifi|golden_hour|noir|neon_club (applied before individual overrides)"),
+        ("preset", "optional studio|daylight|daylight_interior|twilight_practical|overcast_exterior|stylized|scifi|golden_hour|noir|neon_club|stormy_night|warm_interior|neon_rain|alpine_day|horror_fluorescent (applied before individual overrides)"),
+        ("lighting_preset", "alias for preset; persists selected mood preset name"),
+        ("ssr_enabled", "bool (half-res Screen-Space Reflections before bloom/tonemap)"),
+        ("ssr_intensity", "f32 (0..2, default 0.75)"),
+        ("contact_shadows", "bool (5-step screen-space contact shadows for primary directional light)"),
+        ("fxaa_enabled", "bool (FXAA 3.11 post-AA after tonemap, default true)"),
         ("sky_mode", "procedural|gradient|solid_color|hdri"),
         ("hdri_path", "optional .hdr (Radiance RGBE) or panorama image path for IBL & sky"),
         ("hdri_rotation_deg", "f32"),
@@ -180,7 +256,10 @@ fn model3d_api_docs() -> Value {
                     "uv_sphere(radius: num, segs: int, rings: int) -> ScriptMesh",
                     "extrude_2d(pts2d: [[x,y]], depth: num) -> ScriptMesh",
                     "mesh_vf(verts: [V3], faces: [[int]]) -> ScriptMesh",
-                    "mesh_vfu(verts: [V3], faces: [[int]], uvs: [[u,v]]) -> ScriptMesh"
+                    "mesh_vfu(verts: [V3], faces: [[int]], uvs: [[u,v]]) -> ScriptMesh",
+                    "join_all(meshes: [ScriptMesh]) -> ScriptMesh (single-pass O(N) batch join)",
+                    "stroke_text_3d(text: string, height: num, tube_radius: num) -> ScriptMesh (centered 3D tube signage)",
+                    "import \"art/helpers\" as h; (resolves project-relative .rhai modules under root, art/, assets/models/)"
                 ],
                 "surface_projection": [
                     "project_poly(target: ScriptMesh, pts2d: [[x,y]], ray_dir: V3, offset: num, rings?: int = 4) -> ScriptMesh",

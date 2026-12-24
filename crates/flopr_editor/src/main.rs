@@ -5,8 +5,10 @@
 mod add_object;
 mod ai_activity;
 mod assets;
+mod command_palette;
 mod config;
 mod console;
+mod cursor_capture;
 mod editor3d;
 mod glass;
 mod glass_gpu;
@@ -14,10 +16,14 @@ mod hierarchy;
 mod hub;
 mod icon;
 mod inspector;
+mod loading;
+mod loading_ui;
 mod locale;
 mod profiler;
 mod project_files;
+mod project_plugins;
 mod script_editor;
+mod selection;
 mod settings_ui;
 mod sfx_editor;
 mod sprite_editor;
@@ -39,9 +45,12 @@ use console::LogFilter;
 use egui::{Color32, RichText, TextureId, Vec2};
 use flopr_core::{Camera, EngineWorld, EntityData, LogLevel, SceneData, ViewMode};
 use flopr_mcp::{EngineRuntime, IpcRequest, IpcResponse};
-use flopr_render::{EditorCameraOverride, OffscreenTarget, RenderOptions, SceneRenderer};
+use flopr_render::{
+    EditorCameraOverride, OffscreenTarget, RenderOptions, SceneRenderer, VideoCaptureTarget,
+};
 use hub::{HubAction, HubState};
 use icon::{Icon, icon_button};
+use loading::{HubPreviewPipeline, ProjectOpenStage, ProjectOpenTask, find_first_sequence_path};
 use settings_ui::{
     ExportModalState, ProjectSettingsState, draw_editor_settings_window, draw_export_window,
     draw_project_settings_window,
@@ -55,8 +64,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -181,6 +190,8 @@ struct GpuState {
     viewport_target: OffscreenTarget,
     viewport_tex_id: TextureId,
     viewport_generation: u64,
+    preview_capture: Option<VideoCaptureTarget>,
+    studio_capture: Option<VideoCaptureTarget>,
 }
 
 pub(crate) struct EntityDrag {
@@ -196,12 +207,6 @@ enum AppScreen {
     Editor,
 }
 
-struct PendingProjectOpen {
-    path: PathBuf,
-    label: String,
-    painted_frames: u8,
-}
-
 pub(crate) struct EditorApp {
     pub(crate) runtime: EngineRuntime,
     gpu: Option<GpuState>,
@@ -212,15 +217,17 @@ pub(crate) struct EditorApp {
     #[cfg(windows)]
     updates: updates::Updates,
     hub: HubState,
+    hub_previews: HubPreviewPipeline,
     window_revealed: bool,
     startup_intro_elapsed: Option<f32>,
     intro_revealed_content: bool,
     displayed_language: Language,
     lang_transition: Option<theme::LangTransition>,
-    pending_project_open: Option<PendingProjectOpen>,
+    pending_project_open: Option<ProjectOpenTask>,
     project_fade_elapsed: Option<f32>,
     scene_dirty: bool,
     show_project_settings: bool,
+    plugin_browser: Option<project_plugins::PluginBrowser>,
     show_editor_settings: bool,
     show_export_modal: bool,
     show_new_scene_modal: bool,
@@ -274,6 +281,8 @@ pub(crate) struct EditorApp {
     pub(crate) profiler: profiler::ProfilerState,
     pub(crate) ai_activity: AiActivityState,
     pub(crate) add_object: add_object::AddObjectState,
+    pub(crate) command_palette: command_palette::CommandPaletteState,
+    last_experience_mode: Option<config::ExperienceMode>,
     last_theme_sig: Option<(UiThemeStyle, [u8; 3], bool)>,
     #[cfg(not(target_arch = "wasm32"))]
     gilrs: Option<gilrs::Gilrs>,
@@ -298,6 +307,7 @@ pub(crate) struct EditorApp {
     accum_dt: f32,
     fps_smooth: f32,
     pub(crate) viewport_size: [u32; 2],
+    pub(crate) cursor_capture: cursor_capture::EditorCursorCapture,
 }
 
 impl EditorApp {
@@ -336,6 +346,19 @@ impl EditorApp {
                 }
             }
         }
+        if screen == AppScreen::Editor {
+            let proj_name = runtime
+                .world
+                .project_config
+                .as_ref()
+                .map(|c| c.name.as_str());
+            let _ = flopr_mcp::registry::update_editor_project(
+                std::process::id(),
+                &ipc_addr,
+                runtime.world.project_root.as_deref(),
+                proj_name,
+            );
+        }
         let show_grid = settings.default_show_grid;
         let show_colliders = settings.default_show_colliders;
         let snap_enabled = settings.default_snap;
@@ -354,6 +377,7 @@ impl EditorApp {
             #[cfg(windows)]
             updates,
             hub,
+            hub_previews: HubPreviewPipeline::new(),
             window_revealed: false,
             startup_intro_elapsed,
             intro_revealed_content: false,
@@ -363,6 +387,7 @@ impl EditorApp {
             project_fade_elapsed: None,
             scene_dirty: false,
             show_project_settings: false,
+            plugin_browser: None,
             show_editor_settings: false,
             show_export_modal: false,
             show_new_scene_modal: false,
@@ -416,6 +441,8 @@ impl EditorApp {
             profiler: profiler::ProfilerState::default(),
             ai_activity: AiActivityState::default(),
             add_object: add_object::AddObjectState::default(),
+            command_palette: command_palette::CommandPaletteState::default(),
+            last_experience_mode: None,
             last_theme_sig: None,
             #[cfg(not(target_arch = "wasm32"))]
             gilrs: gilrs::Gilrs::new().ok(),
@@ -440,11 +467,13 @@ impl EditorApp {
             accum_dt: 0.0,
             fps_smooth: 60.0,
             viewport_size: [800, 500],
+            cursor_capture: cursor_capture::EditorCursorCapture::default(),
         }
     }
 
     fn has_modal_open(&self) -> bool {
         self.show_project_settings
+            || self.plugin_browser.is_some()
             || self.show_editor_settings
             || self.show_export_modal
             || self.show_new_scene_modal
@@ -452,6 +481,7 @@ impl EditorApp {
             || self.sprite_editor.open
             || self.sfx_editor.open
             || self.add_object.open
+            || self.command_palette.open
     }
 
     fn request_open_project(&mut self, path: PathBuf) -> Result<(), String> {
@@ -466,11 +496,15 @@ impl EditorApp {
                         .unwrap_or("Project")
                         .to_string()
                 });
-            self.pending_project_open = Some(PendingProjectOpen {
-                path,
-                label,
-                painted_frames: 0,
-            });
+            self.hub_previews.cancel_gpu_work();
+            if let Some(gpu) = &self.gpu {
+                theme::reset_motion(
+                    &gpu.egui_ctx,
+                    egui::Id::unique("flopr_open_progress"),
+                    0.08,
+                );
+            }
+            self.pending_project_open = Some(ProjectOpenTask::start(path, label));
             Ok(())
         } else {
             self.open_project_into_editor(path)
@@ -478,17 +512,50 @@ impl EditorApp {
     }
 
     fn open_project_into_editor(&mut self, path: PathBuf) -> Result<(), String> {
+        self.hub_previews.cancel_gpu_work();
         self.timeline.exit_preview(&mut self.runtime.world);
         self.runtime.stop_play();
         self.runtime.audio.clear_cache();
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.scene_renderer.clear_all_caches();
+            gpu.preview_capture = None;
         }
         self.runtime.open_project(&path)?;
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.scene_renderer
                 .warmup_world_textures(&gpu.device, &gpu.queue, &self.runtime.world);
         }
+        let first_seq = find_first_sequence_path(&path);
+        self.finish_entering_loaded_project(&path, first_seq);
+        Ok(())
+    }
+
+    fn sync_instance_registry(&self) {
+        let (root, name) = if self.screen == AppScreen::Editor {
+            (
+                self.runtime.world.project_root.as_deref(),
+                self.runtime
+                    .world
+                    .project_config
+                    .as_ref()
+                    .map(|c| c.name.as_str()),
+            )
+        } else {
+            (None, None)
+        };
+        let _ = flopr_mcp::registry::update_editor_project(
+            std::process::id(),
+            &self.ipc_addr,
+            root,
+            name,
+        );
+    }
+
+    fn finish_entering_loaded_project(
+        &mut self,
+        root: &std::path::Path,
+        first_sequence: Option<PathBuf>,
+    ) {
         let name = self
             .runtime
             .world
@@ -496,9 +563,21 @@ impl EditorApp {
             .as_ref()
             .map(|c| c.name.clone())
             .unwrap_or_else(|| String::from("FloprGame"));
-        self.settings.record_recent(name, &path);
+        self.settings.record_recent(name, root);
         self.hub.refresh(&self.settings);
-        self.ai_activity.mark_project_opened(&path);
+        self.ai_activity.mark_project_opened(root);
+        let proj_name = self
+            .runtime
+            .world
+            .project_config
+            .as_ref()
+            .map(|c| c.name.as_str());
+        let _ = flopr_mcp::registry::update_editor_project(
+            std::process::id(),
+            &self.ipc_addr,
+            Some(root),
+            proj_name,
+        );
         self.undo_history.clear();
         self.egui_textures.clear();
         self.scene_dirty = false;
@@ -509,20 +588,12 @@ impl EditorApp {
         self.script_editor = script_editor::ScriptEditorState::default();
         self.export_state = ExportModalState::default();
         self.project_settings_state = ProjectSettingsState::default();
+        self.plugin_browser = None;
+        self.hierarchy_filter.clear();
         self.timeline = timeline::TimelineEditorState::default();
-        if let Some(seq_dir) = self.runtime.world.project_root.as_ref().map(|r| r.join("sequences"))
-            && let Ok(entries) = std::fs::read_dir(seq_dir)
-        {
-            let mut seq_files: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ron"))
-                .collect();
-            seq_files.sort();
-            if let Some(first_seq) = seq_files.into_iter().next() {
-                self.timeline
-                    .load_sequence_from_path(&mut self.runtime.world, first_seq);
-            }
+        if let Some(first_seq) = first_sequence {
+            self.timeline
+                .load_sequence_from_path(&mut self.runtime.world, first_seq);
         }
         let first_id = self.runtime.world.list_entities().first().map(|e| e.id);
         self.select_single(first_id);
@@ -531,7 +602,111 @@ impl EditorApp {
         self.cam_2d_center = [0.0, 0.0];
         self.cam_2d_zoom = 1.0;
         self.screen = AppScreen::Editor;
-        Ok(())
+    }
+
+    fn step_pending_project_open(&mut self, dt: f32) {
+        let Some(mut task) = self.pending_project_open.take() else {
+            return;
+        };
+        let prev_stage = std::mem::replace(
+            &mut task.stage,
+            ProjectOpenStage::Finalize {
+                first_sequence: None,
+            },
+        );
+        match prev_stage {
+            ProjectOpenStage::LoadingWorld(rx) => match rx.try_recv() {
+                Ok(Ok(payload)) => {
+                    self.hub_previews.cancel_gpu_work();
+                    self.timeline.exit_preview(&mut self.runtime.world);
+                    self.runtime.stop_play();
+                    self.runtime.audio.clear_cache();
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.scene_renderer.clear_all_caches();
+                        gpu.preview_capture = None;
+                    }
+                    self.runtime.world = *payload.world;
+                    self.runtime.editor_snapshot = None;
+                    task.stage = ProjectOpenStage::CompileScripts {
+                        first_sequence: payload.first_sequence,
+                    };
+                    task.progress = 0.48;
+                    self.pending_project_open = Some(task);
+                }
+                Ok(Err(err)) => {
+                    if self.screen == AppScreen::Hub {
+                        self.hub.status_error = Some(err);
+                    } else {
+                        self.runtime.world.log(LogLevel::Error, "editor", err);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let err = String::from("Project loader stopped unexpectedly");
+                    if self.screen == AppScreen::Hub {
+                        self.hub.status_error = Some(err);
+                    } else {
+                        self.runtime.world.log(LogLevel::Error, "editor", err);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    task.progress = (task.progress + dt * 0.40).min(0.38);
+                    task.stage = ProjectOpenStage::LoadingWorld(rx);
+                    self.pending_project_open = Some(task);
+                }
+            },
+            ProjectOpenStage::CompileScripts { first_sequence } => {
+                self.runtime.scripts.invalidate_all();
+                self.runtime
+                    .scripts
+                    .reload_if_changed(&mut self.runtime.world);
+                task.stage = ProjectOpenStage::Warmup2D { first_sequence };
+                task.progress = 0.68;
+                self.pending_project_open = Some(task);
+            }
+            ProjectOpenStage::Warmup2D { first_sequence } => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.scene_renderer.warmup_world_2d_and_ui(
+                        &gpu.device,
+                        &gpu.queue,
+                        &self.runtime.world,
+                    );
+                }
+                let has_3d = self.runtime.world.view_mode == ViewMode::Mode3D
+                    || self
+                        .runtime
+                        .world
+                        .ecs
+                        .query::<&flopr_core::Mesh3D>()
+                        .iter()
+                        .next()
+                        .is_some();
+                if has_3d {
+                    task.stage = ProjectOpenStage::Warmup3D { first_sequence };
+                    task.progress = 0.84;
+                } else {
+                    task.stage = ProjectOpenStage::Finalize { first_sequence };
+                    task.progress = 0.96;
+                }
+                self.pending_project_open = Some(task);
+            }
+            ProjectOpenStage::Warmup3D { first_sequence } => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.scene_renderer.warmup_world_3d(
+                        &gpu.device,
+                        &gpu.queue,
+                        &self.runtime.world,
+                    );
+                }
+                task.stage = ProjectOpenStage::Finalize { first_sequence };
+                task.progress = 0.96;
+                self.pending_project_open = Some(task);
+            }
+            ProjectOpenStage::Finalize { first_sequence } => {
+                let path = task.path;
+                self.finish_entering_loaded_project(&path, first_sequence);
+                self.project_fade_elapsed = Some(0.0);
+            }
+        }
     }
 
     fn enter_loaded_mcp_project(&mut self) {
@@ -541,49 +716,10 @@ impl EditorApp {
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.scene_renderer
                 .warmup_world_textures(&gpu.device, &gpu.queue, &self.runtime.world);
+            gpu.preview_capture = None;
         }
-        let name = self
-            .runtime
-            .world
-            .project_config
-            .as_ref()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| String::from("FloprGame"));
-        self.settings.record_recent(name, &root);
-        self.hub.refresh(&self.settings);
-        self.ai_activity.mark_project_opened(&root);
-        self.undo_history.clear();
-        self.egui_textures.clear();
-        self.scene_dirty = false;
-        self.hierarchy_collapsed.clear();
-        self.hierarchy_drag_id = None;
-        self.assets_selected_dir.clear();
-        self.assets_collapsed_dirs.clear();
-        self.script_editor = script_editor::ScriptEditorState::default();
-        self.export_state = ExportModalState::default();
-        self.project_settings_state = ProjectSettingsState::default();
-        self.timeline = timeline::TimelineEditorState::default();
-        if let Some(seq_dir) = self.runtime.world.project_root.as_ref().map(|r| r.join("sequences"))
-            && let Ok(entries) = std::fs::read_dir(seq_dir)
-        {
-            let mut seq_files: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ron"))
-                .collect();
-            seq_files.sort();
-            if let Some(first_seq) = seq_files.into_iter().next() {
-                self.timeline
-                    .load_sequence_from_path(&mut self.runtime.world, first_seq);
-            }
-        }
-        let first_id = self.runtime.world.list_entities().first().map(|e| e.id);
-        self.select_single(first_id);
-        self.viewport_tab = ViewportTab::Scene;
-        self.scene_tool = SceneTool::Move;
-        self.cam_2d_center = [0.0, 0.0];
-        self.cam_2d_zoom = 1.0;
-        self.screen = AppScreen::Editor;
+        let first_seq = find_first_sequence_path(&root);
+        self.finish_entering_loaded_project(&root, first_seq);
         if self.settings.startup_animation {
             self.project_fade_elapsed = Some(0.0);
         }
@@ -664,7 +800,7 @@ impl EditorApp {
         template: templates::ProjectTemplate,
     ) -> Result<(), String> {
         let created = templates::create_project_from_template(&dir, &name, template)?;
-        self.open_project_into_editor(created)
+        self.request_open_project(created)
     }
 
     fn create_and_load_scene(&mut self, raw_name: &str) -> Result<(), String> {
@@ -719,6 +855,7 @@ impl EditorApp {
         }
         if self.undo_history.undo(&mut self.runtime.world) {
             self.runtime.scripts.reset_runtime();
+            self.retain_live_selection();
             self.scene_dirty = true;
         }
     }
@@ -729,6 +866,7 @@ impl EditorApp {
         }
         if self.undo_history.redo(&mut self.runtime.world) {
             self.runtime.scripts.reset_runtime();
+            self.retain_live_selection();
             self.scene_dirty = true;
         }
     }
@@ -778,27 +916,10 @@ impl EditorApp {
         if self.runtime.world.playing {
             return;
         }
-        let ids: Vec<u64> = if !self.selected_ids.is_empty() {
-            self.selected_ids.iter().copied().collect()
-        } else if let Some(sel_id) = self.selected_id {
-            vec![sel_id]
-        } else {
-            Vec::new()
-        };
-        if ids.is_empty() {
+        let roots = self.selected_roots();
+        if roots.is_empty() {
             return;
         }
-        let selected_set: BTreeSet<u64> = ids.iter().copied().collect();
-        let roots: Vec<u64> = ids
-            .into_iter()
-            .filter(|&id| {
-                self.runtime
-                    .world
-                    .get_entity_data(id)
-                    .and_then(|e| e.parent)
-                    .is_none_or(|pid| !selected_set.contains(&pid))
-            })
-            .collect();
         self.push_undo();
         let mut new_selection = BTreeSet::new();
         let mut last_id = None;
@@ -887,8 +1008,11 @@ impl EditorApp {
             egui_wgpu::RendererOptions::default(),
         );
 
-        let scene_renderer =
+        let mut scene_renderer =
             SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+        if self.screen == AppScreen::Editor {
+            scene_renderer.warmup_world_textures(&device, &queue, &self.runtime.world);
+        }
         let viewport_target = scene_renderer.create_offscreen_target(
             &device,
             self.viewport_size[0],
@@ -916,6 +1040,8 @@ impl EditorApp {
             viewport_target,
             viewport_tex_id,
             viewport_generation: 1,
+            preview_capture: None,
+            studio_capture: None,
         });
     }
 
@@ -994,6 +1120,8 @@ impl EditorApp {
                     self.script_editor = script_editor::ScriptEditorState::default();
                     self.export_state = ExportModalState::default();
                     self.project_settings_state = ProjectSettingsState::default();
+                    self.plugin_browser = None;
+                    self.hierarchy_filter.clear();
         self.timeline = timeline::TimelineEditorState::default();
         if let Some(seq_dir) = self.runtime.world.project_root.as_ref().map(|r| r.join("sequences"))
             && let Ok(entries) = std::fs::read_dir(seq_dir)
@@ -1021,6 +1149,7 @@ impl EditorApp {
                         if !known {
                             self.ai_activity.queue_add_recent_toast(root, name);
                         }
+                        self.sync_instance_registry();
                     }
                 }
             }
@@ -1056,14 +1185,14 @@ impl EditorApp {
 
         if let Some(t) = self.startup_intro_elapsed.as_mut() {
             *t += dt;
-            if *t >= 0.54
+            if *t >= loading_ui::STARTUP_REVEAL_AT
                 && !self.intro_revealed_content
                 && let Some(gpu) = &self.gpu
             {
                 self.intro_revealed_content = true;
                 theme::reset_motion(&gpu.egui_ctx, egui::Id::unique("hub_tab_enter"), 0.0);
             }
-            if *t >= 0.95 {
+            if *t >= loading_ui::STARTUP_INTRO_DURATION {
                 self.startup_intro_elapsed = None;
             }
         }
@@ -1110,19 +1239,7 @@ impl EditorApp {
             }
         }
 
-        if let Some(pending) = self.pending_project_open.as_ref()
-            && pending.painted_frames >= 1
-            && let Some(pending) = self.pending_project_open.take()
-        {
-            match self.open_project_into_editor(pending.path) {
-                Ok(()) => {
-                    self.project_fade_elapsed = Some(0.0);
-                }
-                Err(err) => {
-                    self.hub.status_error = Some(err);
-                }
-            }
-        }
+        self.step_pending_project_open(dt);
 
         if self.screen == AppScreen::Editor && !self.runtime.world.playing {
             self.timeline.tick_playback(&mut self.runtime.world, dt);
@@ -1147,6 +1264,10 @@ impl EditorApp {
                 self.runtime.stop_play();
                 self.play_state_changed();
             }
+        }
+        if self.screen == AppScreen::Editor && self.runtime.world.playing {
+            let win_cmds = self.runtime.world.take_window_commands();
+            self.cursor_capture.apply_window_commands(win_cmds);
         }
 
         locale::set_language(self.displayed_language);
@@ -1219,19 +1340,22 @@ impl EditorApp {
         gpu.egui_ctx
             .set_zoom_factor(self.settings.ui_scale.clamp(0.85, 1.5));
 
-        if self.screen == AppScreen::Hub
-            && self.startup_intro_elapsed.is_none()
-            && self.window_revealed
-        {
+        if self.screen == AppScreen::Hub && self.pending_project_open.is_none() {
             if let Some(req) = self.hub.studio.pending_model_preview.take()
                 && let Some(image) = render_studio_model_preview(&mut gpu, &req)
             {
                 self.hub.studio.model3d.finish_preview(&gpu.egui_ctx, image);
             }
-            if let Some(path) = self.hub.next_preview()
-                && let Some(image) = project_preview(&mut gpu, &path)
-            {
-                self.hub.finish_preview(&gpu.egui_ctx, path, image);
+            self.hub_previews.tick(
+                &gpu.device,
+                &gpu.queue,
+                &mut gpu.scene_renderer,
+                &mut gpu.preview_capture,
+                &gpu.egui_ctx,
+                &mut self.hub,
+            );
+            if self.hub_previews.is_busy() {
+                gpu.egui_ctx.request_repaint();
             }
         }
 
@@ -1298,8 +1422,25 @@ impl EditorApp {
             gpu.egui_ctx.request_repaint();
         }
 
+        let can_capture_context = self.screen == AppScreen::Editor
+            && self.runtime.world.playing
+            && !self.play_paused
+            && self.viewport_tab == ViewportTab::Game
+            && !self.has_modal_open()
+            && !gpu.egui_ctx.text_edit_focused();
+        if self.cursor_capture.is_cursor_hidden()
+            && self.cursor_capture.can_engage(can_capture_context)
+        {
+            full_output.platform_output.cursor_icon = egui::CursorIcon::None;
+        }
+
         gpu.egui_winit
             .handle_platform_output(&gpu.window, full_output.platform_output);
+        self.cursor_capture.sync_window(
+            &gpu.window,
+            &mut self.runtime.world.input,
+            can_capture_context,
+        );
 
         let tris = gpu
             .egui_ctx
@@ -1492,9 +1633,31 @@ impl EditorApp {
     }
 
     fn handle_editor_hotkeys(&mut self, ui: &egui::Ui) {
-        if self.screen != AppScreen::Editor
-            || self.runtime.world.playing
-            || self.has_modal_open()
+        if self.screen != AppScreen::Editor || self.runtime.world.playing {
+            return;
+        }
+        let open_palette = ui.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::K,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.command || modifiers.ctrl
+                )
+            })
+        });
+        if open_palette && !self.has_modal_open() {
+            self.command_palette.open();
+            return;
+        }
+        if open_palette && self.command_palette.open {
+            self.command_palette.close();
+            return;
+        }
+        if self.has_modal_open()
             || self.viewport_tab == ViewportTab::Script
             || ui.ctx().text_edit_focused()
         {
@@ -1672,6 +1835,12 @@ impl EditorApp {
             return close_requested;
         }
 
+        if self.last_experience_mode != Some(self.settings.experience_mode) {
+            if self.settings.experience_mode == config::ExperienceMode::VibeCoder {
+                self.dock_open = false;
+            }
+            self.last_experience_mode = Some(self.settings.experience_mode);
+        }
         self.handle_editor_hotkeys(ui);
         self.draw_toolbar(ui);
         self.draw_status(ui);
@@ -1680,6 +1849,7 @@ impl EditorApp {
         self.draw_inspector(ui);
         self.draw_viewport(ui, viewport_tex_id);
         self.draw_modals(ui.ctx());
+        self.draw_command_palette(ui.ctx());
         if let Some(preset_name) = add_object::draw_add_object_popover(ui.ctx(), &mut self.add_object) {
             self.spawn_preset_by_name(preset_name);
             let burst_pos = ui
@@ -1751,185 +1921,111 @@ impl EditorApp {
                     }
                 }
             }
+            AiOfferAction::OpenInNewWindow { path } => {
+                if let Err(err) = open_project_in_new_window(&path) {
+                    self.runtime.world.log(LogLevel::Error, "editor", err);
+                }
+            }
         }
     }
 
     fn draw_startup_and_loading_overlays(&mut self, ui: &mut egui::Ui) {
-        if let Some(tr) = self.lang_transition {
-            let fg_lang = ui.ctx().layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                ui.make_persistent_id("flopr_lang_shimmer_layer"),
-            ));
-            theme::paint_lang_shimmer(&fg_lang, ui.max_rect(), tr.elapsed);
-        }
-        if self.startup_intro_elapsed.is_none()
-            && self.pending_project_open.is_none()
-            && self.project_fade_elapsed.is_none()
-        {
-            return;
-        }
-        let allow_skip = self.startup_intro_elapsed.is_none_or(|t| t > 0.25);
-        if allow_skip
-            && ui.input(|i| {
-                i.pointer.any_pressed()
-                    || i.events
-                        .iter()
-                        .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
-            })
-        {
-            self.startup_intro_elapsed = None;
-            self.project_fade_elapsed = None;
-        }
-        let rect = ui.max_rect();
-        let fg = ui.ctx().layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            ui.make_persistent_id("flopr_editor_overlay"),
-        ));
+        loading_ui::draw_overlays(
+            ui,
+            self.lang_transition,
+            &mut self.startup_intro_elapsed,
+            self.pending_project_open.as_ref(),
+            &mut self.project_fade_elapsed,
+        );
+    }
 
-        let p = theme::palette();
-        if let Some(t) = self.startup_intro_elapsed {
-            let dissolve_t = ((t - 0.56) / 0.39).clamp(0.0, 1.0);
-            let dissolve_e = theme::ease_in_out(dissolve_t);
-            let veil = 1.0 - dissolve_e;
-
-            let bg_a = (veil * 238.0).round() as u8;
-            fg.rect_filled(rect, 0.0, theme::with_alpha(p.shell, bg_a));
-
-            let lift_y = -dissolve_e * 10.0;
-            let logo_size = (rect.width().min(rect.height()) * 0.14).clamp(74.0, 118.0);
-            let logo_center = rect.center() + Vec2::new(0.0, -24.0 + lift_y);
-
-            let cool = theme::lerp_color(p.accent, Color32::from_rgb(100, 155, 255), 0.65);
-            fg.circle_filled(
-                logo_center + Vec2::new(-logo_size * 0.32, -logo_size * 0.18),
-                logo_size * 1.15,
-                theme::with_alpha(p.accent, (24.0 * veil).round() as u8),
-            );
-            fg.circle_filled(
-                logo_center + Vec2::new(logo_size * 0.34, logo_size * 0.22),
-                logo_size * 1.05,
-                theme::with_alpha(cool, (18.0 * veil).round() as u8),
-            );
-
-            let ring_t = (t / 0.62).clamp(0.0, 1.0);
-            let ring_e = 1.0 - (1.0 - ring_t).powi(3);
-            let ring_alpha = ((1.0 - ring_t).powf(1.4) * veil * 78.0).round() as u8;
-            if ring_alpha > 1 {
-                fg.circle_stroke(
-                    logo_center,
-                    logo_size * (0.58 + ring_e * 0.90),
-                    egui::Stroke::new(1.5, theme::with_alpha(p.accent, ring_alpha)),
-                );
-            }
-            fg.circle_filled(
-                logo_center,
-                logo_size * (0.68 + 0.16 * veil),
-                theme::with_alpha(p.accent, (36.0 * veil).round() as u8),
-            );
-
-            let asm_u = ((t - 0.04) / 0.42).clamp(0.0, 1.0);
-            let logo_progress = 1.0 - (1.0 - asm_u).powi(3);
-            let overshoot = if asm_u < 1.0 {
-                (asm_u * std::f32::consts::PI).sin() * 0.035
-            } else {
-                0.0
-            };
-            let bounce = (0.84 + 0.16 * logo_progress + overshoot) * (1.0 + dissolve_e * 0.035);
-            let spin = -0.14 * (1.0 - logo_progress);
-            let logo_rect = egui::Rect::from_center_size(logo_center, Vec2::splat(logo_size));
-            icon::paint_flopr_logo_styled_alpha(
-                &fg,
-                logo_rect,
-                logo_progress,
-                spin,
-                bounce,
-                p.accent,
-                veil,
-            );
-
-            let text_u = ((t - 0.15) / 0.32).clamp(0.0, 1.0);
-            let text_e = 1.0 - (1.0 - text_u).powi(3);
-            let text_a = (text_e * veil * 255.0).round() as u8;
-            let title_pos = logo_rect.center_bottom() + Vec2::new(0.0, 14.0 + (1.0 - text_e) * 10.0);
-            fg.text(
-                title_pos,
-                egui::Align2::CENTER_TOP,
-                "Flopr",
-                egui::FontId::new(28.0, egui::FontFamily::Name("editor heading".into())),
-                theme::with_alpha(p.text, text_a),
-            );
-
-            let rule_u = ((t - 0.19) / 0.34).clamp(0.0, 1.0);
-            let rule_e = 1.0 - (1.0 - rule_u).powi(3);
-            let rule_w = 112.0 * rule_e;
-            if rule_w > 2.0 {
-                let rule_y = title_pos.y + 38.0;
-                fg.line_segment(
-                    [
-                        egui::pos2(rect.center().x - rule_w * 0.5, rule_y),
-                        egui::pos2(rect.center().x + rule_w * 0.5, rule_y),
-                    ],
-                    egui::Stroke::new(2.0, theme::with_alpha(p.accent, (veil * rule_e * 175.0).round() as u8)),
-                );
-            }
-
-            let sub_u = ((t - 0.23) / 0.29).clamp(0.0, 1.0);
-            let sub_e = 1.0 - (1.0 - sub_u).powi(3);
-            let sub_a = (sub_e * veil * 235.0).round() as u8;
-            fg.text(
-                title_pos + Vec2::new(0.0, 46.0 + (1.0 - sub_e) * 6.0),
-                egui::Align2::CENTER_TOP,
-                tr("2D / 3D Engine"),
-                egui::FontId::proportional(13.0),
-                theme::with_alpha(p.muted, sub_a),
-            );
-
-            ui.ctx().request_repaint();
-            return;
-        }
-
-        if let Some(pending) = self.pending_project_open.as_mut() {
-            pending.painted_frames = pending.painted_frames.saturating_add(1);
-            fg.rect_filled(rect, 0.0, theme::with_alpha(p.shell, 232));
-            let card = egui::Rect::from_center_size(rect.center(), Vec2::new(330.0, 184.0));
-            fg.rect_filled(card, 18.0, p.panel);
-            fg.rect_stroke(
-                card,
-                18.0,
-                egui::Stroke::new(1.0, if p.is_glass() { p.glass_rim } else { p.border }),
-                egui::StrokeKind::Inside,
-            );
-            theme::paint_glass_sheen(&fg, card, 18);
-            let logo_rect =
-                egui::Rect::from_center_size(card.center_top() + Vec2::new(0.0, 50.0), Vec2::splat(58.0));
-            icon::paint_flopr_logo(&fg, logo_rect, 1.0);
-            fg.text(
-                card.center_top() + Vec2::new(0.0, 94.0),
-                egui::Align2::CENTER_TOP,
-                format!("{} {}", tr("Opening"), pending.label),
-                egui::FontId::new(16.0, egui::FontFamily::Name("editor heading".into())),
-                p.text,
-            );
-            let bar = egui::Rect::from_center_size(
-                card.center_top() + Vec2::new(0.0, 138.0),
-                Vec2::new(220.0, 6.0),
-            );
-            fg.rect_filled(bar, 3.0, p.header);
-            let fill = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * 0.68, bar.height()));
-            fg.rect_filled(fill, 3.0, p.accent);
-            ui.ctx().request_repaint();
-        } else if let Some(t) = self.project_fade_elapsed {
-            let fade = 1.0 - theme::ease_in_out(t / 0.18);
-            fg.rect_filled(
-                rect,
+    fn draw_command_palette(&mut self, ctx: &egui::Context) {
+        if !self.command_palette.open {
+            let open_t = theme::spring_scalar(
+                ctx,
+                egui::Id::unique("cmd_palette_open_t"),
                 0.0,
-                theme::with_alpha(p.shell, (fade * 210.0) as u8),
+                theme::SpringConfig::SPATIAL.stiffness,
+                theme::SpringConfig::SPATIAL.damping,
             );
-            ui.ctx().request_repaint();
+            if open_t <= 0.02 {
+                return;
+            }
+        }
+        let entities: Vec<(u64, String, String)> = self
+            .runtime
+            .world
+            .list_entities()
+            .into_iter()
+            .map(|e| (e.id, e.name, e.tag))
+            .collect();
+        let items = command_palette::build_items(
+            &entities,
+            self.runtime.world.view_mode,
+            self.runtime.world.playing,
+            self.runtime.world.project_root.is_some(),
+        );
+        if let Some(action) = command_palette::draw_command_palette(ctx, &mut self.command_palette, &items) {
+            match action {
+                command_palette::PaletteAction::SelectEntity(id) => {
+                    self.select_single(Some(id));
+                    if let Some(ent) = self.runtime.world.get_entity_data(id) {
+                        let [x, y, z] = ent.transform.position;
+                        self.cam_2d_center = [x, y];
+                        self.cam_3d_target = [x, y, z];
+                    }
+                }
+                command_palette::PaletteAction::SaveScene => self.save_current_scene(),
+                command_palette::PaletteAction::TogglePlay => {
+                    if self.runtime.world.playing {
+                        self.runtime.stop_play();
+                        self.play_state_changed();
+                    } else {
+                        if self.settings.auto_save_on_play && self.scene_dirty {
+                            self.save_current_scene();
+                        }
+                        self.timeline.exit_preview(&mut self.runtime.world);
+                        self.runtime.start_play();
+                        self.play_state_changed();
+                        self.select_viewport(ViewportTab::Game);
+                    }
+                }
+                command_palette::PaletteAction::ToggleGrid => self.show_grid = !self.show_grid,
+                command_palette::PaletteAction::ToggleColliders => {
+                    self.show_colliders = !self.show_colliders;
+                }
+                command_palette::PaletteAction::OpenSettings => self.show_editor_settings = true,
+                command_palette::PaletteAction::OpenExport => self.show_export_modal = true,
+                command_palette::PaletteAction::OpenHub => {
+                    self.hub.tab = hub::HubTab::Projects;
+                    self.hub.refresh(&self.settings);
+                    self.screen = AppScreen::Hub;
+                    self.sync_instance_registry();
+                }
+                command_palette::PaletteAction::OpenProjectNewWindow => {
+                    if let Some(root) = self.runtime.world.project_root.clone() {
+                        if let Err(err) = open_project_in_new_window(&root) {
+                            self.runtime.world.log(LogLevel::Error, "editor", err);
+                        }
+                    }
+                }
+                command_palette::PaletteAction::SetExperienceMode(mode) => {
+                    self.settings.experience_mode = mode;
+                    self.settings.save();
+                }
+                command_palette::PaletteAction::SetTheme(style) => {
+                    self.settings.ui_theme = style;
+                    self.settings.save();
+                }
+                command_palette::PaletteAction::SpawnPreset(name) => {
+                    self.spawn_preset_by_name(name);
+                }
+            }
         }
     }
 
     fn draw_modals(&mut self, ctx: &egui::Context) {
+        self.draw_project_plugins(ctx);
         if self.show_project_settings {
             let (scenes, _, _, _, _) = self.collect_project_assets();
             draw_project_settings_window(
@@ -2053,6 +2149,13 @@ impl EditorApp {
             self.tile_rect_start = None;
             self.runtime.world.input.pressed_keys.clear();
             self.runtime.world.input.mouse_buttons.clear();
+            if tab != ViewportTab::Game {
+                self.cursor_capture.force_release(
+                    self.gpu.as_ref().map(|g| &*g.window),
+                    &mut self.runtime.world.input,
+                    false,
+                );
+            }
         }
     }
 
@@ -2061,6 +2164,12 @@ impl EditorApp {
         self.accum_dt = 0.0;
         self.runtime.world.input.pressed_keys.clear();
         self.runtime.world.input.mouse_buttons.clear();
+        if !self.runtime.world.playing {
+            self.cursor_capture.reset_all(
+                self.gpu.as_ref().map(|g| &*g.window),
+                &mut self.runtime.world.input,
+            );
+        }
         if let Some(gpu) = self.gpu.as_ref() {
             gpu.egui_ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
@@ -2076,25 +2185,19 @@ impl EditorApp {
     }
 
     pub(crate) fn delete_entity(&mut self, id: u64) {
+        if self.runtime.world.playing || !self.runtime.world.id_to_entity.contains_key(&id) {
+            return;
+        }
         self.push_undo();
         let _ = self.runtime.world.despawn(id);
-        self.selected_ids.remove(&id);
-        if self.selected_id == Some(id) {
-            self.selected_id = self.selected_ids.iter().next().copied();
-        }
+        self.retain_live_selection();
     }
 
     pub(crate) fn delete_selected(&mut self) {
         if self.runtime.world.playing {
             return;
         }
-        let ids: Vec<u64> = if !self.selected_ids.is_empty() {
-            self.selected_ids.iter().copied().collect()
-        } else if let Some(id) = self.selected_id {
-            vec![id]
-        } else {
-            Vec::new()
-        };
+        let ids = self.selected_roots();
         if ids.is_empty() {
             return;
         }
@@ -2107,51 +2210,69 @@ impl EditorApp {
 
     fn draw_toolbar(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette();
-        let top_frame = if p.is_glass() {
+        let is_vibe = self.settings.experience_mode == config::ExperienceMode::VibeCoder;
+        let top_frame = if p.is_pro_studio() {
             egui::Frame::new()
-                .fill(egui::Color32::TRANSPARENT)
+                .fill(p.content_surface)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(6)
+                .outer_margin(egui::Margin::symmetric(3, 3))
+                .inner_margin(egui::Margin::symmetric(10, 5))
+        } else if p.is_glass() {
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
                 .stroke(egui::Stroke::NONE)
                 .corner_radius(16)
                 .outer_margin(egui::Margin::symmetric(5, 4))
-                .inner_margin(egui::Margin::symmetric(12, 6))
+                .inner_margin(egui::Margin::symmetric(8, 4))
         } else {
             egui::Frame::new()
-                .fill(p.panel)
+                .fill(p.content_surface)
                 .stroke(egui::Stroke::new(1.0, theme::with_alpha(p.border, 100)))
                 .corner_radius(14)
                 .outer_margin(egui::Margin::symmetric(4, 3))
                 .inner_margin(egui::Margin::symmetric(12, 6))
         };
         let toolbar = egui::Panel::top("toolbar").show_separator_line(false);
-        theme::show_dock_panel(toolbar, top_frame, ui, |ui| {
-                let playing = self.runtime.world.playing;
-                let center_x = ui.max_rect().center().x;
-                let show_wordmark = ui.available_width() >= 1050.0;
-                let scene_path = self.runtime.world.project_config.as_ref().map_or_else(
-                    || tr("No project").to_owned(),
-                    |project| {
-                        let scene = &self.runtime.world.scene_name;
-                        if scene.is_empty() {
-                            project.name.clone()
-                        } else {
-                            let dirty = if self.scene_dirty { " *" } else { "" };
-                            format!("{}  /  {scene}{dirty}", project.name)
-                        }
-                    },
-                );
-                egui::Sides::new()
-                    .height(30.0)
-                    .shrink_right()
-                    .truncate()
-                    .show(
-                        ui,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            theme::draw_interactive_logo(ui, 22.0, "editor_topbar_logo");
+        let draw_bar = |ui: &mut egui::Ui| {
+            let playing = self.runtime.world.playing;
+            let show_wordmark = ui.available_width() >= 1120.0;
+            let scene_path = self.runtime.world.project_config.as_ref().map_or_else(
+                || tr("No project").to_owned(),
+                |project| {
+                    let scene = &self.runtime.world.scene_name;
+                    if scene.is_empty() {
+                        project.name.clone()
+                    } else {
+                        let dirty = if self.scene_dirty { " *" } else { "" };
+                        format!("{}  /  {scene}{dirty}", project.name)
+                    }
+                },
+            );
+            let mode_items = config::ExperienceMode::ALL.map(|m| (m, m.label()));
+            let ai_count = self
+                .ai_activity
+                .visible_count(self.runtime.world.project_root.as_deref());
+            let cur_theme = self.settings.ui_theme;
+            let mut mode_changed = false;
+            let mut open_ai_dock = false;
+            let mut cycle_theme = false;
+            let mut open_export = false;
+            let mut open_palette = false;
+            egui::Sides::new()
+                .height(30.0)
+                .shrink_right()
+                .truncate()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        theme::draw_interactive_logo(ui, 22.0, "editor_topbar_logo");
 
-                            if show_wordmark {
-                                ui.label(heading("Flopr", 18.0));
-                            }
+                        if show_wordmark {
+                            ui.label(heading("Flopr", 18.0));
+                        }
+                        if !is_vibe {
                             ui.separator();
                             self.draw_editor_menus(ui, playing);
                             ui.separator();
@@ -2183,14 +2304,57 @@ impl EditorApp {
                             {
                                 self.redo();
                             }
+                        } else {
+                            ui.add_space(6.0);
+                        }
 
-                            ui.add_space((center_x - 80.0 - ui.cursor().min.x).max(6.0));
-                            self.draw_play_controls(ui, playing);
-                        },
-                        |ui| {
+                        self.draw_play_controls(ui, playing);
+                        ui.add_space(4.0);
+                        mode_changed |= theme::draw_segmented_group(
+                            ui,
+                            "topbar_experience_mode",
+                            &mut self.settings.experience_mode,
+                            &mode_items,
+                        );
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if is_vibe {
+                            let ai_lbl = if ai_count > 0 {
+                                format!("AI ({ai_count})")
+                            } else {
+                                String::from("AI")
+                            };
+                            if theme::draw_tonal_button(
+                                ui,
+                                Some(Icon::Agent),
+                                &ai_lbl,
+                                Vec2::new(62.0, 26.0),
+                            )
+                            .clicked()
+                            {
+                                open_ai_dock = true;
+                            }
+                            if icon_button(ui, Icon::Frame, cur_theme.label(), true, false)
+                                .on_hover_text(cur_theme.label())
+                                .clicked()
+                            {
+                                cycle_theme = true;
+                            }
+                            if theme::draw_tonal_button(
+                                ui,
+                                Some(Icon::Save),
+                                tr("Export"),
+                                Vec2::new(76.0, 26.0),
+                            )
+                            .clicked()
+                            {
+                                open_export = true;
+                            }
+                        } else if ui.available_width() >= 220.0 {
                             egui::Frame::new()
                                 .fill(p.header)
-                                .corner_radius(12)
+                                .corner_radius(if p.is_pro_studio() { 5 } else { 12 })
                                 .inner_margin(egui::Margin::symmetric(10, 3))
                                 .show(ui, |ui| {
                                     ui.add(
@@ -2199,9 +2363,43 @@ impl EditorApp {
                                     )
                                     .on_hover_text(&scene_path);
                                 });
-                        },
-                    );
+                        }
+                        if icon_button(ui, Icon::Search, "Command Palette · Ctrl+K", !playing, false)
+                            .clicked()
+                        {
+                            open_palette = true;
+                        }
+                    },
+                );
+            if open_ai_dock {
+                self.bottom_tab = BottomTab::AiActivity;
+                self.dock_open = true;
+            }
+            if cycle_theme {
+                self.settings.ui_theme = match cur_theme {
+                    UiThemeStyle::Material3Expressive => UiThemeStyle::LiquidGlass,
+                    UiThemeStyle::LiquidGlass => UiThemeStyle::ProStudio,
+                    UiThemeStyle::ProStudio => UiThemeStyle::Material3Expressive,
+                };
+                self.settings.save();
+            }
+            if open_export {
+                self.show_export_modal = true;
+            }
+            if open_palette {
+                self.command_palette.open();
+            }
+            if mode_changed {
+                self.settings.save();
+            }
+        };
+        if p.is_glass() {
+            toolbar.frame(top_frame).show(ui, |ui| {
+                theme::show_floating_pill(ui, None, draw_bar);
             });
+        } else {
+            theme::show_dock_panel(toolbar, top_frame, ui, draw_bar);
+        }
     }
 
     fn draw_editor_menus(&mut self, ui: &mut egui::Ui, playing: bool) {
@@ -2252,6 +2450,7 @@ impl EditorApp {
                     self.hub.tab = hub::HubTab::Projects;
                     self.hub.refresh(&self.settings);
                     self.screen = AppScreen::Hub;
+                    self.sync_instance_registry();
                     ui.close();
                 }
                 if ui.button(tr("Quit")).clicked() {
@@ -2301,6 +2500,12 @@ impl EditorApp {
             ui.menu_button(tr("Project"), |ui| {
                 if ui.button(tr("Project Settings...")).clicked() {
                     self.show_project_settings = true;
+                    ui.close();
+                }
+                if ui.button(tr("Project Plugins...")).clicked() {
+                    if let Some(root) = self.runtime.world.project_root.as_deref() {
+                        self.plugin_browser = Some(project_plugins::PluginBrowser::new(root));
+                    }
                     ui.close();
                 }
                 if ui.button(tr("Export Game...")).clicked() {
@@ -2615,12 +2820,18 @@ impl EditorApp {
                     }
                 }
                 BottomTab::AiActivity => {
-                    if self.ai_activity.draw_ai_activity_panel(
+                    let outcome = self.ai_activity.draw_ai_activity_panel(
                         ui,
                         self.runtime.world.project_root.as_deref(),
                         &self.ipc_addr,
-                    ) {
+                    );
+                    if outcome.reload_requested {
                         self.reload_active_scene_from_disk();
+                    }
+                    if let Some(path) = outcome.open_in_new_window
+                        && let Err(err) = open_project_in_new_window(&path)
+                    {
+                        self.runtime.world.log(LogLevel::Error, "editor", err);
                     }
                 }
             }
@@ -2630,9 +2841,22 @@ impl EditorApp {
 
 impl ApplicationHandler for EditorApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.listen_device_events(DeviceEvents::WhenFocused);
         if self.gpu.is_none() {
             self.init_gpu(event_loop);
             self.render_frame();
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            self.cursor_capture
+                .on_device_motion(&mut self.runtime.world.input, delta);
         }
     }
 
@@ -2673,6 +2897,18 @@ impl ApplicationHandler for EditorApp {
             ..
         } = &event
         {
+            if *code == KeyCode::Escape
+                && *state == ElementState::Pressed
+                && self.cursor_capture.is_locked_active()
+                && self.runtime.world.input.is_key_down("shift")
+            {
+                self.cursor_capture.force_release(
+                    self.gpu.as_ref().map(|g| &*g.window),
+                    &mut self.runtime.world.input,
+                    true,
+                );
+                return;
+            }
             let game_has_input = route_key_to_game
                 || (self.runtime.world.playing
                     && self.viewport_tab == ViewportTab::Game
@@ -2695,13 +2931,21 @@ impl ApplicationHandler for EditorApp {
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Focused(false) => {
-                self.runtime.world.input.pressed_keys.clear();
-                self.runtime.world.input.mouse_buttons.clear();
-                self.dragging_entity = None;
-                self.gizmo_drag = None;
-                self.marquee_start = None;
-                self.tile_rect_start = None;
+            WindowEvent::Focused(focused) => {
+                self.runtime.world.input.set_window_focused(focused);
+                self.cursor_capture.set_window_focused(
+                    self.gpu.as_ref().map(|g| &*g.window),
+                    &mut self.runtime.world.input,
+                    focused,
+                );
+                if !focused {
+                    self.runtime.world.input.pressed_keys.clear();
+                    self.runtime.world.input.mouse_buttons.clear();
+                    self.dragging_entity = None;
+                    self.gizmo_drag = None;
+                    self.marquee_start = None;
+                    self.tile_rect_start = None;
+                }
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
@@ -2914,11 +3158,29 @@ fn editor_gilrs_button_name(btn: gilrs::Button) -> Option<&'static str> {
     }
 }
 
-fn spawn_ipc_server(addr: String, tx: Sender<PendingIpc>) {
+impl Drop for EditorApp {
+    fn drop(&mut self) {
+        flopr_mcp::registry::unregister_editor_instance(std::process::id());
+    }
+}
+
+fn open_project_in_new_window(path: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Failed to locate editor exe: {e}"))?;
+    std::process::Command::new(exe)
+        .arg("--project")
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("Failed to open new editor window: {e}"))?;
+    Ok(())
+}
+
+fn spawn_ipc_server(addr: String, tx: Sender<PendingIpc>) -> Result<String, String> {
+    let listener = TcpListener::bind(&addr).map_err(|e| e.to_string())?;
+    let bound_addr = listener
+        .local_addr()
+        .map(|s| s.to_string())
+        .unwrap_or(addr);
     std::thread::spawn(move || {
-        let Ok(listener) = TcpListener::bind(&addr) else {
-            return;
-        };
         for stream in listener.incoming().flatten() {
             let tx_clone = tx.clone();
             std::thread::spawn(move || {
@@ -2954,35 +3216,7 @@ fn spawn_ipc_server(addr: String, tx: Sender<PendingIpc>) {
             });
         }
     });
-}
-
-fn project_preview(gpu: &mut GpuState, path: &std::path::Path) -> Option<egui::ColorImage> {
-    let mut world = EngineWorld::new();
-    world.open_project(path).ok()?;
-    let [width, height] = [640, 360];
-    world.viewport_size = [width, height];
-    let png = gpu
-        .scene_renderer
-        .render_to_png(
-            &gpu.device,
-            &gpu.queue,
-            &world,
-            width,
-            height,
-            RenderOptions::default(),
-        )
-        .ok()?;
-    let rgba = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    let first_pixel = *rgba.get_pixel(0, 0);
-    if rgba.pixels().all(|pixel| *pixel == first_pixel) {
-        return None;
-    }
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        rgba.as_raw(),
-    ))
+    Ok(bound_addr)
 }
 
 fn render_studio_model_preview(
@@ -3062,30 +3296,31 @@ fn render_studio_model_preview(
 
     let [width, height] = [512, 512];
     world.viewport_size = [width, height];
-    let png = gpu
-        .scene_renderer
-        .render_to_png(
+    let capture = gpu.studio_capture.get_or_insert_with(|| {
+        gpu.scene_renderer
+            .create_video_capture_target(&gpu.device, width, height)
+    });
+    let mut rgba = Vec::new();
+    gpu.scene_renderer
+        .render_to_rgba_into(
             &gpu.device,
             &gpu.queue,
             &world,
-            width,
-            height,
+            capture,
             RenderOptions::default(),
+            &mut rgba,
         )
         .ok()?;
-    let rgba = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
-        rgba.as_raw(),
+        &rgba,
     ))
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut project_path: Option<PathBuf> = None;
-    let mut ipc_addr = String::from("127.0.0.1:7744");
+    let mut ipc_addr = String::from("127.0.0.1:0");
 
     let mut i = 1;
     while i < args.len() {
@@ -3103,10 +3338,13 @@ fn main() {
     }
 
     let (ipc_tx, ipc_rx) = mpsc::channel();
-    spawn_ipc_server(ipc_addr.clone(), ipc_tx);
+    let bound_addr = spawn_ipc_server(ipc_addr.clone(), ipc_tx).unwrap_or(ipc_addr);
+    let _ = flopr_mcp::registry::register_editor_instance(std::process::id(), &bound_addr);
 
-    let mut app = EditorApp::new(project_path, ipc_addr, ipc_rx);
+    let mut app = EditorApp::new(project_path, bound_addr, ipc_rx);
     let event_loop = EventLoop::new().unwrap();
     event_loop.set_control_flow(ControlFlow::Poll);
     let _ = event_loop.run_app(&mut app);
+    drop(app);
+    flopr_mcp::registry::unregister_editor_instance(std::process::id());
 }

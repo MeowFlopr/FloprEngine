@@ -112,17 +112,61 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(
+                process: *mut std::ffi::c_void,
+                exit_code: *mut u32,
+            ) -> i32;
+            fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: OpenProcess returns null on failure; handle is closed before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            let _ = CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        // SAFETY: signal 0 only checks process existence without delivering a signal.
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        true
+    }
+}
+
 pub fn default_sessions_dir() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata).join("Flopr").join("mcp_sessions");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("flopr")
-            .join("mcp_sessions");
-    }
-    PathBuf::from(".flopr_mcp_sessions")
+    crate::registry::user_data_root().join("mcp_sessions")
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -342,8 +386,10 @@ pub fn summarize_mcp_tool(tool: &str, args: &Value, resp: &IpcResponse) -> ToolS
                 mutated_asset_path: Some(path.to_string()),
             }
         }
-        "spawn_prefab" => {
-            let path = arg_str(args, "path").unwrap_or("prefab");
+        "spawn_prefab" | "spawn_plugin_prefab" => {
+            let path = arg_str(&resp.result, "path")
+                .or_else(|| arg_str(args, "path"))
+                .unwrap_or("prefab");
             let name = arg_str(args, "name");
             ToolSummary {
                 category: McpActionCategory::Entity,
@@ -525,6 +571,15 @@ pub fn summarize_mcp_tool(tool: &str, args: &Value, resp: &IpcResponse) -> ToolS
                 mutated_asset_path: None,
             }
         }
+        "list_plugins" => ToolSummary {
+            category: McpActionCategory::Inspect,
+            summary: String::from("Inspected project plugins"),
+            detail: resp.result["load_order"]
+                .as_array()
+                .map(|order| format!("{} active", order.len())),
+            mutates_disk: false,
+            mutated_asset_path: None,
+        },
         "list_files" | "list_assets" => ToolSummary {
             category: McpActionCategory::Inspect,
             summary: String::from("Listed project files"),
@@ -1047,7 +1102,9 @@ fn prune_stale_sessions(dir: &Path, max_age_ms: u64) {
         let Ok(snapshot) = serde_json::from_str::<McpSessionSnapshot>(&raw) else {
             continue;
         };
-        if !snapshot.active && now.saturating_sub(snapshot.updated_at_ms) > max_age_ms {
+        if !is_pid_alive(snapshot.pid)
+            || (!snapshot.active && now.saturating_sub(snapshot.updated_at_ms) > max_age_ms)
+        {
             let _ = fs::remove_file(&path);
         }
     }
@@ -1198,6 +1255,40 @@ mod tests {
             Some("Main"),
         );
         assert!(!writer.snapshot().project_created);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_immediately_removes_dead_pid_session_file() {
+        let dir = temp_sessions_dir("dead_pid");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(is_pid_alive(std::process::id()));
+        let dead_pid = u32::MAX - 1;
+        assert!(!is_pid_alive(dead_pid));
+
+        let now = now_epoch_ms();
+        let dead_path = dir.join(format!("session_{dead_pid}.json"));
+        let dead_snap = McpSessionSnapshot {
+            session_id: format!("{dead_pid}_{now}"),
+            pid: dead_pid,
+            mode: McpSessionMode::Headless,
+            ipc_addr: None,
+            started_at_ms: now,
+            updated_at_ms: now,
+            active: true,
+            busy_tool: None,
+            project_root: None,
+            project_name: None,
+            scene_name: None,
+            project_created: false,
+            total_actions: 0,
+            recent_actions: Vec::new(),
+        };
+        fs::write(&dead_path, serde_json::to_string(&dead_snap).unwrap()).unwrap();
+        assert!(dead_path.is_file());
+
+        prune_stale_sessions(&dir, STALE_SESSION_PRUNE_MS);
+        assert!(!dead_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

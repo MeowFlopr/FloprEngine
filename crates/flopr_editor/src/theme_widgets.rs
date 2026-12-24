@@ -95,40 +95,29 @@ pub(crate) fn paint_lang_shimmer(painter: &egui::Painter, rect: Rect, elapsed: f
 }
 
 #[derive(Clone, Copy)]
-struct SparkleParticle {
+struct PressRipple {
     pos: Pos2,
-    vel: Vec2,
     life: f32,
     max_life: f32,
-    size: f32,
-    tint_mix: f32,
+    max_radius: f32,
 }
 
-pub(crate) fn trigger_sparkle_burst(ctx: &egui::Context, origin: Pos2, count: usize) {
+pub(crate) fn trigger_sparkle_burst(ctx: &egui::Context, origin: Pos2, _count: usize) {
     let p = palette();
-    if !p.playful_motion {
+    if !p.playful_motion || p.is_pro_studio() {
         return;
     }
-    let id = egui::Id::unique("flopr_sparkles");
-    let seed_base = (ctx.input(|i| i.time) * 1000.0) as u64;
+    let id = egui::Id::unique("flopr_press_ripples");
     ctx.data_mut(|d| {
-        let list: &mut Vec<SparkleParticle> = d.get_temp_mut_or_default(id);
-        for idx in 0..count {
-            let angle = (idx as f32 / count.max(1) as f32) * std::f32::consts::TAU
-                + ((seed_base.wrapping_add(idx as u64 * 37) % 100) as f32 * 0.01);
-            let speed =
-                55.0 + ((seed_base.wrapping_mul(13).wrapping_add(idx as u64 * 71)) % 75) as f32;
-            list.push(SparkleParticle {
-                pos: origin,
-                vel: Vec2::new(angle.cos() * speed, angle.sin() * speed - 22.0),
-                life: 0.0,
-                max_life: 0.42 + (idx % 3) as f32 * 0.1,
-                size: 2.6 + (idx % 3) as f32 * 1.1,
-                tint_mix: (idx % 4) as f32 * 0.25,
-            });
-        }
-        if list.len() > 72 {
-            let excess = list.len() - 72;
+        let list: &mut Vec<PressRipple> = d.get_temp_mut_or_default(id);
+        list.push(PressRipple {
+            pos: origin,
+            life: 0.0,
+            max_life: 0.30,
+            max_radius: 26.0,
+        });
+        if list.len() > 8 {
+            let excess = list.len() - 8;
             list.drain(0..excess);
         }
     });
@@ -136,41 +125,34 @@ pub(crate) fn trigger_sparkle_burst(ctx: &egui::Context, origin: Pos2, count: us
 }
 
 pub(crate) fn paint_sparkles(ctx: &egui::Context, painter: &egui::Painter) {
-    let id = egui::Id::unique("flopr_sparkles");
+    let id = egui::Id::unique("flopr_press_ripples");
     let dt = frame_dt(ctx);
     let p = palette();
-    if !p.playful_motion {
-        ctx.data_mut(|data| data.remove::<Vec<SparkleParticle>>(id));
+    if !p.playful_motion || p.is_pro_studio() {
+        ctx.data_mut(|data| data.remove::<Vec<PressRipple>>(id));
         return;
     }
     let mut alive = false;
     let mut shapes = Vec::new();
     ctx.data_mut(|d| {
-        let list: &mut Vec<SparkleParticle> = d.get_temp_mut_or_default(id);
+        let list: &mut Vec<PressRipple> = d.get_temp_mut_or_default(id);
         if list.is_empty() {
             return;
         }
-        list.retain_mut(|sp| {
-            sp.life += dt;
-            if sp.life >= sp.max_life {
+        list.retain_mut(|rp| {
+            rp.life += dt;
+            if rp.life >= rp.max_life {
                 return false;
             }
-            sp.vel.y += 140.0 * dt;
-            sp.vel *= 1.0 - (3.2 * dt).min(0.4);
-            sp.pos += sp.vel * dt;
-            let t: f32 = 1.0 - (sp.life / sp.max_life);
-            let col = with_alpha(
-                lerp_color(p.accent, Color32::WHITE, sp.tint_mix),
-                (t * 235.0_f32).round() as u8,
-            );
-            let r = sp.size * (0.45 + 0.55 * t);
-            let pts = vec![
-                sp.pos + Vec2::new(0.0, -r),
-                sp.pos + Vec2::new(r * 0.72, 0.0),
-                sp.pos + Vec2::new(0.0, r),
-                sp.pos + Vec2::new(-r * 0.72, 0.0),
-            ];
-            shapes.push(Shape::convex_polygon(pts, col, Stroke::NONE));
+            let u = (rp.life / rp.max_life).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - u).powi(3);
+            let fade = 1.0 - u;
+            let radius = 6.0 + (rp.max_radius - 6.0) * e;
+            shapes.push(Shape::circle_stroke(
+                rp.pos,
+                radius,
+                Stroke::new(1.5 * fade, with_alpha(p.accent, (fade * 120.0).round() as u8)),
+            ));
             true
         });
         alive = !list.is_empty();
@@ -195,7 +177,7 @@ pub(crate) fn draw_ambient_backdrop(
         return;
     }
     painter.rect_filled(rect, 0.0, p.shell);
-    if !p.playful_motion {
+    if !p.playful_motion || p.is_pro_studio() {
         return;
     }
 
@@ -390,10 +372,12 @@ pub(crate) fn draw_primary_button(
 
         let full_r = (paint_rect.height() * 0.5).round();
         let pressed_r = (paint_rect.height() * 0.30).round();
-        let r = if p.is_glass() {
+        let r = if p.is_pro_studio() {
+            6
+        } else if p.is_glass() {
             (full_r - press_t * 2.0).clamp(8.0, 22.0) as u8
         } else {
-            (full_r + (pressed_r - full_r) * press_t).clamp(8.0, 22.0) as u8
+            crate::theme::morph_corner_radius(press_t, full_r, pressed_r)
         };
 
         if !p.is_glass() && hover_t > 0.05 {
@@ -501,7 +485,11 @@ pub(crate) fn draw_tonal_button(
         } else {
             lerp_color(with_alpha(p.border, 120), p.accent, hover_t * 0.65)
         };
-        let r = ((paint_rect.height() * 0.5) - press_t * 3.0).clamp(8.0, 22.0) as u8;
+        let r = if p.is_pro_studio() {
+            5
+        } else {
+            crate::theme::morph_corner_radius(press_t, paint_rect.height() * 0.5, paint_rect.height() * 0.30)
+        };
         ui.painter().rect(
             paint_rect,
             CornerRadius::same(r),
@@ -795,6 +783,134 @@ pub(crate) fn draw_wavy_progress(ui: &mut Ui, width: f32, active: bool) {
     ui.painter()
         .add(Shape::line(pts, Stroke::new(2.2, p.accent)));
     ui.ctx().request_repaint();
+}
+
+pub(crate) fn draw_split_button(
+    ui: &mut Ui,
+    id_salt: &str,
+    icon: Option<Icon>,
+    label: &str,
+    menu_open: &mut bool,
+    min_size: Vec2,
+    menu_contents: impl FnOnce(&mut Ui),
+) -> (Response, bool) {
+    let p = palette();
+    let font = egui::FontId::new(13.0, egui::FontFamily::Name("editor heading".into()));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(tr(label).to_owned(), font.clone(), p.text);
+    let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
+    let h = min_size.y.max(28.0);
+    let main_w = (galley.size().x + icon_w + 20.0).max(min_size.x - 28.0);
+    let chev_w = 26.0;
+    let gap = 2.0;
+
+    let mut menu_toggled = false;
+    let mut main_resp_opt = None;
+    let chev_rect_cell = std::cell::Cell::new(Rect::NOTHING);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let (main_rect, main_resp) = ui.allocate_exact_size(Vec2::new(main_w, h), egui::Sense::click());
+        let (chev_rect, chev_resp) = ui.allocate_exact_size(Vec2::new(chev_w, h), egui::Sense::click());
+        chev_rect_cell.set(chev_rect);
+        if chev_resp.clicked() {
+            *menu_open = !*menu_open;
+            menu_toggled = true;
+        }
+
+        let base_id = ui.scope_id().with(id_salt);
+        let open_t = spring_scalar(
+            ui.ctx(),
+            base_id.with("split_open"),
+            if *menu_open { 1.0 } else { 0.0 },
+            SpringConfig::SPATIAL.stiffness,
+            SpringConfig::SPATIAL.damping,
+        )
+        .clamp(0.0, 1.0);
+        let main_hov = spring_scalar(
+            ui.ctx(),
+            base_id.with("split_mh"),
+            if main_resp.hovered() { 1.0 } else { 0.0 },
+            SpringConfig::EFFECTS.stiffness,
+            SpringConfig::EFFECTS.damping,
+        )
+        .clamp(0.0, 1.0);
+        let chev_hov = spring_scalar(
+            ui.ctx(),
+            base_id.with("split_ch"),
+            if chev_resp.hovered() || *menu_open { 1.0 } else { 0.0 },
+            SpringConfig::EFFECTS.stiffness,
+            SpringConfig::EFFECTS.damping,
+        )
+        .clamp(0.0, 1.0);
+
+        let outer_r = if p.is_pro_studio() { 5u8 } else { (h * 0.5).round() as u8 };
+        let inner_r = if p.is_pro_studio() { 2u8 } else { crate::theme::morph_corner_radius(open_t, 5.0, outer_r as f32) };
+        let main_cr = CornerRadius { nw: outer_r, sw: outer_r, ne: inner_r, se: inner_r };
+        let chev_cr = CornerRadius { nw: inner_r, sw: inner_r, ne: outer_r, se: outer_r };
+
+        let base_fill = if p.is_glass() { p.glass_pill } else { p.surface_high };
+        let main_fill = lerp_color(base_fill, p.elevated, main_hov);
+        let chev_fill = lerp_color(base_fill, p.selected, chev_hov.max(open_t * 0.8));
+        let stroke = Stroke::new(1.0, if p.is_glass() { p.glass_rim } else { p.border });
+
+        ui.painter().rect(main_rect, main_cr, main_fill, stroke, StrokeKind::Inside);
+        ui.painter().rect(chev_rect, chev_cr, chev_fill, stroke, StrokeKind::Inside);
+
+        let mut cx = main_rect.left() + 10.0;
+        if let Some(ic) = icon {
+            let ic_rect = Rect::from_center_size(egui::pos2(cx + 7.0, main_rect.center().y), Vec2::splat(14.0));
+            ic.paint(ui, ic_rect, lerp_color(p.muted, p.accent, main_hov));
+            cx += 18.0;
+        }
+        ui.painter().text(
+            egui::pos2(cx, main_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            tr(label),
+            font,
+            p.text,
+        );
+
+        let c = chev_rect.center();
+        let dir = 1.0 - 2.0 * open_t;
+        let chev_col = lerp_color(p.muted, p.text, chev_hov);
+        ui.painter().add(Shape::line(
+            vec![
+                egui::pos2(c.x - 4.0, c.y - 1.8 * dir),
+                egui::pos2(c.x, c.y + 2.2 * dir),
+                egui::pos2(c.x + 4.0, c.y - 1.8 * dir),
+            ],
+            Stroke::new(1.4, chev_col),
+        ));
+
+        main_resp_opt = Some(main_resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        let _ = chev_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    });
+
+    if *menu_open {
+        let anchor = chev_rect_cell.get();
+        let area_resp = egui::Area::new(ui.scope_id().with(id_salt).with("split_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(anchor.right(), anchor.bottom() + 4.0))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .show(ui.ctx(), |ui| {
+                crate::theme::modal_card_frame()
+                    .inner_margin(8)
+                    .show(ui, menu_contents);
+            });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || (!menu_toggled
+                && ui.input(|i| i.pointer.any_pressed())
+                && ui
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|pos| !area_resp.response.rect.contains(pos) && !anchor.contains(pos)))
+        {
+            *menu_open = false;
+        }
+    }
+
+    (main_resp_opt.unwrap(), menu_toggled)
 }
 
 pub(crate) fn draw_interactive_logo(ui: &mut Ui, size: f32, id_salt: &str) -> Response {

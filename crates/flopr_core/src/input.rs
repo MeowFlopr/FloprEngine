@@ -9,15 +9,19 @@ pub struct TouchPoint {
     pub delta: [f32; 2],
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InputState {
     pub pressed_keys: BTreeSet<String>,
     pub just_pressed_keys: BTreeSet<String>,
     pub just_released_keys: BTreeSet<String>,
     pub injected_keys: BTreeSet<String>,
     pub mouse_pos: [f32; 2],
+    pub mouse_delta: [f32; 2],
     pub mouse_world: [f32; 2],
     pub mouse_wheel: f32,
+    pub window_focused: bool,
+    pub focus_just_lost: bool,
+    pub focus_just_gained: bool,
     pub mouse_buttons: BTreeSet<String>,
     pub just_pressed_mouse: BTreeSet<String>,
     pub just_released_mouse: BTreeSet<String>,
@@ -33,7 +37,59 @@ pub struct InputState {
     pub just_ended_touches: Vec<TouchPoint>,
 }
 
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            pressed_keys: BTreeSet::new(),
+            just_pressed_keys: BTreeSet::new(),
+            just_released_keys: BTreeSet::new(),
+            injected_keys: BTreeSet::new(),
+            mouse_pos: [0.0, 0.0],
+            mouse_delta: [0.0, 0.0],
+            mouse_world: [0.0, 0.0],
+            mouse_wheel: 0.0,
+            window_focused: true,
+            focus_just_lost: false,
+            focus_just_gained: false,
+            mouse_buttons: BTreeSet::new(),
+            just_pressed_mouse: BTreeSet::new(),
+            just_released_mouse: BTreeSet::new(),
+            injected_mouse: BTreeSet::new(),
+            typed_chars: Vec::new(),
+            gamepad_axes: BTreeMap::new(),
+            gamepad_buttons: BTreeMap::new(),
+            gamepad_just_pressed: BTreeMap::new(),
+            gamepad_just_released: BTreeMap::new(),
+            gamepad_axes_by_id: BTreeMap::new(),
+            touches: BTreeMap::new(),
+            just_started_touches: Vec::new(),
+            just_ended_touches: Vec::new(),
+        }
+    }
+}
+
 impl InputState {
+    pub fn add_mouse_delta(&mut self, dx: f32, dy: f32) {
+        if dx.is_finite() {
+            self.mouse_delta[0] += dx;
+        }
+        if dy.is_finite() {
+            self.mouse_delta[1] += dy;
+        }
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        if focused == self.window_focused {
+            return;
+        }
+        self.window_focused = focused;
+        if focused {
+            self.focus_just_gained = true;
+        } else {
+            self.focus_just_lost = true;
+        }
+    }
+
     pub fn push_typed_char(&mut self, ch: char) {
         if !ch.is_control() {
             self.typed_chars.push(ch);
@@ -280,7 +336,10 @@ impl InputState {
         for touch in self.touches.values_mut() {
             touch.delta = [0.0, 0.0];
         }
+        self.mouse_delta = [0.0, 0.0];
         self.mouse_wheel = 0.0;
+        self.focus_just_lost = false;
+        self.focus_just_gained = false;
         self.typed_chars.clear();
     }
 

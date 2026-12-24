@@ -116,7 +116,7 @@ pub fn collider3d_local_aabb(
     mesh_opt: Option<&Mesh3D>,
     world: &EngineWorld,
 ) -> ([f32; 3], [f32; 3]) {
-    let (lmin, lmax) = match col.shape {
+    let (lmin, lmax) = match &col.shape {
         ColliderShape3D::Box { half_extents } => (
             [
                 -half_extents[0].abs(),
@@ -152,6 +152,15 @@ pub fn collider3d_local_aabb(
         ColliderShape3D::TriMesh => mesh_opt
             .map(|m| entity_mesh_local_aabb(world, m))
             .unwrap_or(([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5])),
+        ColliderShape3D::ConvexHull(_) | ColliderShape3D::Compound(_) => {
+            let aabb = flopr_physics3d::shapes::shape_world_aabb(
+                &col.shape,
+                glam::Vec3::ZERO,
+                glam::Quat::IDENTITY,
+                0,
+            );
+            (aabb.min.to_array(), aabb.max.to_array())
+        }
     };
     let off = col.offset;
     (
@@ -229,12 +238,12 @@ impl EngineWorld {
         let &ent = self.id_to_entity.get(&id)?;
         let mesh = (*self.ecs.get::<&Mesh3D>(ent).ok()?).clone();
         let (lmin, lmax) = entity_mesh_local_aabb(self, &mesh);
-        let existing = self.ecs.get::<&Collider3D>(ent).ok().map(|c| *c);
+        let existing = self.ecs.get::<&Collider3D>(ent).ok().map(|c| (*c).clone());
         let kind_owned;
         let kind = match shape_kind {
             Some(k) => k,
             None => {
-                kind_owned = match existing.map(|c| c.shape) {
+                kind_owned = match existing.as_ref().map(|c| &c.shape) {
                     Some(ColliderShape3D::Sphere { .. }) => "sphere",
                     Some(ColliderShape3D::Cylinder { .. }) => "cylinder",
                     Some(ColliderShape3D::Capsule { .. }) => "capsule",
@@ -261,7 +270,7 @@ impl EngineWorld {
             kind,
             existing.unwrap_or_else(default_base),
         );
-        let _ = self.ecs.insert_one(ent, fitted);
+        let _ = self.ecs.insert_one(ent, fitted.clone());
         Some(fitted)
     }
 

@@ -49,4 +49,35 @@ impl Frustum3D {
         }
         true
     }
+
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        let r = radius.max(0.0);
+        for p in &self.planes {
+            let n = p.truncate();
+            let dist = n.dot(center) + p.w;
+            if dist + r < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Frustum3D;
+    use glam::{
+        Vec3,
+        camera::rh::{proj::directx::perspective, view::look_at_mat4},
+    };
+
+    #[test]
+    fn frustum_intersects_sphere_culls_behind_and_far() {
+        let view = look_at_mat4(Vec3::new(0.0, 2.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let proj = perspective(60.0_f32.to_radians(), 1.33, 0.1, 30.0);
+        let f = Frustum3D::from_view_proj(proj * view);
+        assert!(f.intersects_sphere(Vec3::ZERO, 0.5));
+        assert!(!f.intersects_sphere(Vec3::new(0.0, 2.0, 15.0), 1.0));
+        assert!(!f.intersects_sphere(Vec3::new(50.0, 0.0, 0.0), 2.0));
+    }
 }

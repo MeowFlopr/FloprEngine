@@ -1,5 +1,5 @@
 use flopr_core::{
-    AlphaMode3D, Animator3D, Billboard3D, BodyType3D, CharacterController3D, Collider3D,
+    Animator3D, Billboard3D, BillboardFacing3D, BodyType3D, CharacterController3D, Collider3D,
     ColliderShape3D, EngineWorld, EntityData, LightKind3D, MeshKind, ParticleEmitter3D,
     RigidBody3D, SkyMode3D, TonemapMode3D,
 };
@@ -9,51 +9,31 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 
+pub(crate) mod lighting_compare;
+mod material3d_patch;
 mod model_sources;
 mod schema;
+pub(crate) mod stage3_catalog;
 
-pub(crate) use schema::{mesh_schema, engine_api_3d_section, tool_definition_generate_model3d};
+pub(crate) use schema::{
+    engine_api_3d_section, mesh_schema, tool_definition_generate_model3d,
+    tool_definition_inspect_materials,
+};
 
-fn v2(val: &Value) -> Option<[f32; 2]> {
-    let arr = val.as_array()?;
-    if arr.len() < 2 {
-        return None;
-    }
-    Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32])
+pub(crate) fn execute_inspect_materials(
+    world: &flopr_core::EngineWorld,
+    args: &Value,
+) -> Result<(Value, Option<String>), String> {
+    let entity_name = args.get("entity").and_then(|v| v.as_str());
+    let entity_id = args.get("entity_id").and_then(|v| v.as_u64());
+    let report = flopr_core::inspect_scene_materials(world, entity_name, entity_id);
+    Ok((
+        serde_json::to_value(report).map_err(|e| e.to_string())?,
+        None,
+    ))
 }
 
-fn v3(val: &Value) -> Option<[f32; 3]> {
-    let arr = val.as_array()?;
-    if arr.len() < 3 {
-        return None;
-    }
-    Some([
-        arr[0].as_f64()? as f32,
-        arr[1].as_f64()? as f32,
-        arr[2].as_f64()? as f32,
-    ])
-}
-
-fn c4(val: &Value) -> Option<[f32; 4]> {
-    let arr = val.as_array()?;
-    if arr.len() >= 4 {
-        Some([
-            arr[0].as_f64()? as f32,
-            arr[1].as_f64()? as f32,
-            arr[2].as_f64()? as f32,
-            arr[3].as_f64()? as f32,
-        ])
-    } else if arr.len() == 3 {
-        Some([
-            arr[0].as_f64()? as f32,
-            arr[1].as_f64()? as f32,
-            arr[2].as_f64()? as f32,
-            1.0,
-        ])
-    } else {
-        None
-    }
-}
+use crate::{parse_color as c4, parse_vec2 as v2, parse_vec3 as v3};
 
 fn opt_str(val: &Value) -> Option<String> {
     if val.is_null() {
@@ -64,7 +44,12 @@ fn opt_str(val: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Result<(), String> {
+pub(crate) fn apply_entity_patch_3d(
+    world: &EngineWorld,
+    data: &mut EntityData,
+    args: &Value,
+) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
     if args.get("mesh").is_some_and(Value::is_null) {
         data.mesh = None;
     } else if let Some(m_val) = args.get("mesh") {
@@ -198,121 +183,7 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
     }
 
     if let Some(mv) = args.get("material3d") {
-        if mv.is_null() {
-            data.material3d = None;
-        } else {
-            let mut mat = data.material3d.clone().unwrap_or_default();
-            if let Some(c) = mv.get("base_color").and_then(c4) {
-                mat.base_color = c;
-            }
-            if let Some(v) = mv.get("albedo_texture") {
-                mat.albedo_texture = opt_str(v);
-            }
-            if let Some(m) = mv.get("metallic").and_then(|v| v.as_f64()) {
-                mat.metallic = (m as f32).clamp(0.0, 1.0);
-            }
-            if let Some(r) = mv.get("roughness").and_then(|v| v.as_f64()) {
-                mat.roughness = (r as f32).clamp(0.04, 1.0);
-            }
-            if let Some(v) = mv.get("metallic_roughness_texture") {
-                mat.metallic_roughness_texture = opt_str(v);
-            }
-            if let Some(v) = mv.get("normal_texture") {
-                mat.normal_texture = opt_str(v);
-            }
-            if let Some(v) = mv.get("normal_scale").and_then(|v| v.as_f64()) {
-                mat.normal_scale = v as f32;
-            }
-            if let Some(v) = mv.get("ao_texture") {
-                mat.ao_texture = opt_str(v);
-            }
-            if let Some(v) = mv.get("ao_strength").and_then(|v| v.as_f64()) {
-                mat.ao_strength = (v as f32).clamp(0.0, 2.0);
-            }
-            if let Some(e) = mv.get("emissive").and_then(v3) {
-                mat.emissive = e;
-            }
-            if let Some(es) = mv.get("emissive_strength").and_then(|v| v.as_f64()) {
-                mat.emissive_strength = (es as f32).max(0.0);
-            }
-            if let Some(v) = mv.get("emissive_texture") {
-                mat.emissive_texture = opt_str(v);
-            }
-            if let Some(am) = mv.get("alpha_mode").and_then(|v| v.as_str()) {
-                let cutoff = mv
-                    .get("alpha_cutoff")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.5) as f32;
-                mat.alpha_mode = match am.trim().to_ascii_lowercase().as_str() {
-                    "blend" => AlphaMode3D::Blend,
-                    "mask" => AlphaMode3D::Mask { cutoff },
-                    _ => AlphaMode3D::Opaque,
-                };
-            }
-            if let Some(ds) = mv.get("double_sided").and_then(|v| v.as_bool()) {
-                mat.double_sided = ds;
-            }
-            if let Some(u) = mv.get("unlit").and_then(|v| v.as_bool()) {
-                mat.unlit = u;
-            }
-            if let Some(s) = mv.get("uv_scale").and_then(v2) {
-                mat.uv_scale = s;
-            }
-            if let Some(o) = mv.get("uv_offset").and_then(v2) {
-                mat.uv_offset = o;
-            }
-            if let Some(ts) = mv.get("toon_steps").and_then(|v| v.as_u64()) {
-                mat.toon_steps = ts.min(16) as u8;
-            }
-            if let Some(dw) = mv.get("diffuse_wrap").and_then(|v| v.as_f64()) {
-                mat.diffuse_wrap = (dw as f32).clamp(0.0, 1.0);
-            }
-            if let Some(rs) = mv.get("rim_strength").and_then(|v| v.as_f64()) {
-                mat.rim_strength = (rs as f32).clamp(0.0, 20.0);
-            }
-            if let Some(rc) = mv.get("rim_color").and_then(v3) {
-                mat.rim_color = rc;
-            }
-            if let Some(sc) = mv.get("shadow_color") {
-                mat.shadow_color = if sc.is_null() { None } else { v3(sc) };
-            }
-            if let Some(ow) = mv.get("outline_width").and_then(|v| v.as_f64()) {
-                mat.outline_width = (ow as f32).clamp(0.0, 0.25);
-            }
-            if let Some(oc) = mv.get("outline_color").and_then(v3) {
-                mat.outline_color = oc;
-            }
-            if let Some(cc) = mv.get("clearcoat").and_then(|v| v.as_f64()) {
-                mat.clearcoat = (cc as f32).clamp(0.0, 1.0);
-            }
-            if let Some(cr) = mv.get("clearcoat_roughness").and_then(|v| v.as_f64()) {
-                mat.clearcoat_roughness = (cr as f32).clamp(0.04, 1.0);
-            }
-            if let Some(sss) = mv.get("subsurface").and_then(|v| v.as_f64()) {
-                mat.subsurface = (sss as f32).clamp(0.0, 1.0);
-            }
-            if let Some(sc) = mv.get("subsurface_color").and_then(v3) {
-                mat.subsurface_color = sc;
-            }
-            if let Some(sh) = mv.get("sheen").and_then(|v| v.as_f64()) {
-                mat.sheen = (sh as f32).clamp(0.0, 1.0);
-            }
-            if let Some(pa) = mv.get("pixel_art").and_then(|v| v.as_bool()) {
-                mat.pixel_art = pa;
-            }
-            if let Some(pat_str) = mv.get("pattern").and_then(|v| v.as_str())
-                && let Some(pat) = flopr_core::MaterialPattern3D::from_str_loose(pat_str)
-            {
-                mat.pattern = pat;
-            }
-            if let Some(ps) = mv.get("pattern_scale").and_then(|v| v.as_f64()) {
-                mat.pattern_scale = (ps as f32).clamp(0.05, 64.0);
-            }
-            if let Some(pstr) = mv.get("pattern_strength").and_then(|v| v.as_f64()) {
-                mat.pattern_strength = (pstr as f32).clamp(0.0, 2.0);
-            }
-            data.material3d = Some(mat);
-        }
+        warnings.extend(material3d_patch::apply_material3d_patch(world, data, mv)?);
     }
 
     if let Some(lv) = args.get("light3d") {
@@ -409,6 +280,9 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
             if let Some(sz) = bv.get("size").and_then(v2) {
                 bb.size = sz;
             }
+            if let Some(pv) = bv.get("pivot").and_then(v2) {
+                bb.pivot = pv;
+            }
             if let Some(c) = bv.get("color").and_then(c4) {
                 bb.color = c;
             }
@@ -418,11 +292,51 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
             if let Some(pa) = bv.get("pixel_art").and_then(|v| v.as_bool()) {
                 bb.pixel_art = pa;
             }
-            if let Some(cyl) = bv.get("cylindrical").and_then(|v| v.as_bool()) {
+            if let Some(f) = bv.get("facing").and_then(|v| v.as_str()) {
+                let parsed = match f.to_ascii_lowercase().as_str() {
+                    "cylindrical" => Some(BillboardFacing3D::Cylindrical),
+                    "fixed" => Some(BillboardFacing3D::Fixed),
+                    "spherical" => Some(BillboardFacing3D::Spherical),
+                    _ => None,
+                };
+                if let Some(mode) = parsed {
+                    bb.facing = Some(mode);
+                    bb.cylindrical = mode == BillboardFacing3D::Cylindrical;
+                }
+            } else if let Some(cyl) = bv.get("cylindrical").and_then(|v| v.as_bool()) {
                 bb.cylindrical = cyl;
+                bb.facing = Some(if cyl {
+                    BillboardFacing3D::Cylindrical
+                } else {
+                    BillboardFacing3D::Spherical
+                });
+            }
+            if let Some(arr) = bv.get("sheet_grid").and_then(|v| v.as_array())
+                && arr.len() >= 2
+                && let (Some(c), Some(r)) = (arr[0].as_u64(), arr[1].as_u64())
+            {
+                bb.sheet_grid = [c.clamp(1, 256) as u32, r.clamp(1, 256) as u32];
+            }
+            if let Some(fr) = bv.get("frame").and_then(|v| v.as_u64()) {
+                bb.frame = fr as u32;
+            }
+            if let Some(fx) = bv.get("flip_x").and_then(|v| v.as_bool()) {
+                bb.flip_x = fx;
+            }
+            if let Some(fy) = bv.get("flip_y").and_then(|v| v.as_bool()) {
+                bb.flip_y = fy;
             }
             if let Some(u) = bv.get("unlit").and_then(|v| v.as_bool()) {
                 bb.unlit = u;
+            }
+            if let Some(cs) = bv.get("cast_shadows").and_then(|v| v.as_bool()) {
+                bb.cast_shadows = cs;
+            }
+            if let Some(rs) = bv.get("receive_shadows").and_then(|v| v.as_bool()) {
+                bb.receive_shadows = rs;
+            }
+            if let Some(ac) = bv.get("alpha_cutoff").and_then(|v| v.as_f64()) {
+                bb.alpha_cutoff = (ac as f32).clamp(0.0, 1.0);
             }
             data.billboard3d = Some(bb);
         }
@@ -487,7 +401,7 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
         if cv.is_null() {
             data.collider3d = None;
         } else {
-            let mut col = data.collider3d.unwrap_or_else(Collider3D::default);
+            let mut col = data.collider3d.clone().unwrap_or_else(Collider3D::default);
             if let Some(sh) = cv.get("shape").and_then(|v| v.as_str()) {
                 col.shape = match sh.trim().to_ascii_lowercase().as_str() {
                     "sphere" => ColliderShape3D::Sphere {
@@ -627,7 +541,64 @@ pub(crate) fn apply_entity_patch_3d(data: &mut EntityData, args: &Value) -> Resu
         }
     }
 
-    Ok(())
+    if let Some(pv) = args.get("reflection_probe3d") {
+        if pv.is_null() {
+            data.reflection_probe3d = None;
+        } else {
+            let mut probe = data.reflection_probe3d.clone().unwrap_or_default();
+            if let Some(ext) = pv.get("box_extents").and_then(v3) {
+                probe.box_extents = [ext[0].max(0.25), ext[1].max(0.25), ext[2].max(0.25)];
+            }
+            if let Some(v) = pv.get("intensity").and_then(|v| v.as_f64()) {
+                probe.intensity = (v as f32).max(0.0);
+            }
+            if let Some(v) = pv.get("blend_distance").and_then(|v| v.as_f64()) {
+                probe.blend_distance = (v as f32).max(0.01);
+            }
+            if let Some(v) = pv.get("priority").and_then(|v| v.as_i64()) {
+                probe.priority = v as i32;
+            }
+            if let Some(v) = pv.get("bake_dirty").and_then(|v| v.as_bool()) {
+                probe.bake_dirty = v;
+            }
+            if let Some(v) = pv.get("indoor_only").and_then(|v| v.as_bool()) {
+                probe.indoor_only = v;
+            }
+            data.reflection_probe3d = Some(probe);
+        }
+    }
+
+    if let Some(dv) = args.get("decal3d") {
+        if dv.is_null() {
+            data.decal3d = None;
+        } else {
+            let mut decal = data.decal3d.clone().unwrap_or_default();
+            if let Some(sz) = dv.get("size").and_then(v3) {
+                decal.size = [sz[0].max(0.05), sz[1].max(0.05), sz[2].max(0.05)];
+            }
+            if let Some(tp) = dv.get("texture_path").and_then(|v| v.as_str()) {
+                decal.texture_path = tp.to_string();
+            }
+            if let Some(col) = dv.get("color").and_then(crate::parse_helpers::parse_color) {
+                decal.color = col;
+            }
+            if let Some(v) = dv.get("roughness").and_then(|v| v.as_f64()) {
+                decal.roughness = (v as f32).clamp(0.04, 1.0);
+            }
+            if let Some(v) = dv.get("normal_strength").and_then(|v| v.as_f64()) {
+                decal.normal_strength = (v as f32).clamp(0.0, 2.0);
+            }
+            if let Some(v) = dv.get("opacity").and_then(|v| v.as_f64()) {
+                decal.opacity = (v as f32).clamp(0.0, 1.0);
+            }
+            if let Some(v) = dv.get("layer_order").and_then(|v| v.as_i64()) {
+                decal.layer_order = v as i32;
+            }
+            data.decal3d = Some(decal);
+        }
+    }
+
+    Ok(warnings)
 }
 
 pub(crate) fn apply_scene_settings_3d(world: &mut EngineWorld, args: &Value) {
@@ -639,7 +610,10 @@ pub(crate) fn apply_scene_settings_3d(world: &mut EngineWorld, args: &Value) {
         return;
     }
     let e = &mut world.env3d;
-    if let Some(preset_name) = ev.get("preset").and_then(|v| v.as_str())
+    if let Some(preset_name) = ev
+        .get("preset")
+        .or_else(|| ev.get("lighting_preset"))
+        .and_then(|v| v.as_str())
         && let Some(preset_env) = flopr_core::Environment3D::from_preset(preset_name)
     {
         *e = preset_env;
@@ -782,6 +756,18 @@ pub(crate) fn apply_scene_settings_3d(world: &mut EngineWorld, args: &Value) {
     if let Some(v) = ev.get("film_grain").and_then(|v| v.as_f64()) {
         e.film_grain = (v as f32).clamp(0.0, 0.4);
     }
+    if let Some(v) = ev.get("ssr_enabled").and_then(|v| v.as_bool()) {
+        e.ssr_enabled = v;
+    }
+    if let Some(v) = ev.get("ssr_intensity").and_then(|v| v.as_f64()) {
+        e.ssr_intensity = (v as f32).clamp(0.0, 2.0);
+    }
+    if let Some(v) = ev.get("contact_shadows").and_then(|v| v.as_bool()) {
+        e.contact_shadows = v;
+    }
+    if let Some(v) = ev.get("fxaa_enabled").and_then(|v| v.as_bool()) {
+        e.fxaa_enabled = v;
+    }
 }
 
 fn normalize_model3d_args(args: &Value, rel: &str) -> Value {
@@ -827,6 +813,10 @@ pub(crate) fn execute_generate_model3d(
         .filter(|&n| n > 0);
     let actor = args["role"] == "character";
     let character_ov = args.get("character").and_then(Value::as_bool).or(actor.then_some(true));
+    let out_parent = full_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf);
     let (mut spec, mut compiled, source_paths, is_rhai_script) =
         if let Some(sf_val) = args.get("script_file").and_then(|v| v.as_str()) {
             let sf = sf_val.trim();
@@ -834,35 +824,52 @@ pub(crate) fn execute_generate_model3d(
                 return Err(String::from("script_file must not be empty"));
             }
             let p = std::path::Path::new(sf);
+            let resolved_script = if p.is_absolute() {
+                Some(p.to_path_buf())
+            } else if let Some(root) = &world.project_root {
+                Some(root.join(p))
+            } else if let Some(parent) = &out_parent
+                && parent.join(p).is_file()
+            {
+                Some(parent.join(p))
+            } else {
+                Some(p.to_path_buf())
+            };
             let script_src = if p.is_absolute() || world.project_root.is_none() {
-                fs::read_to_string(p)
+                let target = resolved_script.as_deref().unwrap_or(p);
+                fs::read_to_string(target)
                     .map_err(|e| format!("Could not read script_file '{sf}': {e}"))?
             } else {
                 world
                     .read_project_string(sf)
                     .map_err(|e| format!("Could not read script_file '{sf}': {e}"))?
             };
-            let disk = if p.is_absolute() {
-                Some(p.to_path_buf())
-            } else {
-                world.project_root.as_ref().map(|r| r.join(p))
-            };
-            let sources: Vec<PathBuf> = disk
+            let script_parent = resolved_script
+                .as_ref()
+                .and_then(|d| fs::canonicalize(d).ok())
+                .and_then(|d| d.parent().map(std::path::Path::to_path_buf));
+            let sources: Vec<PathBuf> = resolved_script
                 .and_then(|d| fs::canonicalize(d).ok())
                 .into_iter()
                 .collect();
+            let eff_root = world
+                .project_root
+                .as_deref()
+                .or(script_parent.as_deref())
+                .or(out_parent.as_deref());
             let (compiled, spec) = flopr_mesh::compile_rhai_to_glb_with_options(
                 &script_src,
-                world.project_root.as_deref(),
+                eff_root,
                 target_triangles_ov,
                 character_ov,
             )
             .map_err(|e| e.to_string())?;
             (spec, compiled, sources, true)
         } else if let Some(script_src) = args.get("script").and_then(|v| v.as_str()) {
+            let eff_root = world.project_root.as_deref().or(out_parent.as_deref());
             let (compiled, spec) = flopr_mesh::compile_rhai_to_glb_with_options(
                 script_src,
-                world.project_root.as_deref(),
+                eff_root,
                 target_triangles_ov,
                 character_ov,
             )
@@ -870,12 +877,12 @@ pub(crate) fn execute_generate_model3d(
             inline_rhai_script = Some(script_src.to_string());
             (spec, compiled, Vec::new(), true)
         } else {
-            let (mut spec, source_paths) = if let Some(files) = args.get("spec_files") {
-                model_sources::load(world, args, files)?
+            let (mut spec, source_paths, standalone_base) = if let Some(files) = args.get("spec_files") {
+                model_sources::load(world, args, files, out_parent.as_deref())?
             } else if let Some(ron_str) = args.get("spec_ron").and_then(|v| v.as_str()) {
                 let spec =
                     Model3DSpec::from_ron(ron_str).map_err(|e| format!("Invalid spec_ron: {e}"))?;
-                (spec, Vec::new())
+                (spec, Vec::new(), None)
             } else {
                 let mut norm = normalize_model3d_args(args, rel);
                 if args["role"] != "environment" && args.get("resolution").is_none() {
@@ -883,12 +890,17 @@ pub(crate) fn execute_generate_model3d(
                 }
                 let spec = serde_json::from_value(norm)
                     .map_err(|e| format!("Invalid model3d spec: {e}"))?;
-                (spec, Vec::new())
+                (spec, Vec::new(), None)
             };
             if let Some(character) = character_ov {
                 spec.character = character;
             }
-            let compiled = flopr_mesh::compile_spec_with_root(&spec, world.project_root.as_deref())
+            let eff_root = world
+                .project_root
+                .as_deref()
+                .or(standalone_base.as_deref())
+                .or(out_parent.as_deref());
+            let compiled = flopr_mesh::compile_spec_with_root(&spec, eff_root)
                 .map_err(|e| e.to_string())?;
             (spec, compiled, source_paths, false)
         };
@@ -947,7 +959,7 @@ pub(crate) fn execute_generate_model3d(
     let save_spec = args
         .get("save_spec")
         .and_then(|v| v.as_bool())
-        .unwrap_or(check_character);
+        .unwrap_or(check_character && world.project_root.is_some());
     let want_preview = match args.get("preview").and_then(|v| v.as_bool()) {
         Some(true) => true,
         Some(false) => args.get("preview_path").is_some() || preview_anim.is_some(),
@@ -1227,6 +1239,68 @@ mod tests {
         assert!(conflict.error.unwrap().contains("would overwrite a model source"));
         assert_eq!(fs::read(dir.join("hero.glb")).unwrap(), original_glb);
         assert_eq!(fs::read_to_string(dir.join("hero.model3d.ron")).unwrap(), flat);
+    }
+
+    #[test]
+    fn mcp_3d_standalone_spec_files_resolve_fragments_and_skip_save_spec_by_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "flopr_mcp_standalone_spec_files_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut runtime = EngineRuntime::new_headless();
+        assert!(runtime.world.project_root.is_none());
+
+        let base = r#"(
+            character: true,
+            world_coords: true,
+            name: "StandaloneHero",
+            parts: [(name: "body", geometry: Sdf(Sphere(radius: 0.45)))],
+        )"#;
+        let head = r##"(
+            materials: {"skin": (color: "#d4a684")},
+            parts: [(
+                name: "head",
+                parent: Some("body"),
+                position: (0.0, 0.55, 0.0),
+                material: "skin",
+                geometry: Sdf(Sphere(radius: 0.2)),
+            )],
+        )"##;
+        fs::write(dir.join("base.ron"), base).unwrap();
+        fs::write(dir.join("head.ron"), head).unwrap();
+
+        let res = runtime.execute_tool(
+            "generate_model3d",
+            &json!({
+                "path": "hero.glb",
+                "output_dir": dir.display().to_string(),
+                "spec_files": ["base.ron", "head.ron"]
+            }),
+            None,
+        );
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(res.result["standalone"], true);
+        assert_eq!(res.result["part_count"], 2);
+        assert!(res.result["spec_path"].is_null());
+        assert!(dir.join("hero.glb").is_file());
+        assert!(!dir.join("hero.model3d.ron").exists());
+
+        let explicit = runtime.execute_tool(
+            "generate_model3d",
+            &json!({
+                "path": "hero_saved.glb",
+                "output_dir": dir.display().to_string(),
+                "spec_files": ["base.ron", "head.ron"],
+                "save_spec": true
+            }),
+            None,
+        );
+        assert!(explicit.ok, "{:?}", explicit.error);
+        assert!(dir.join("hero_saved.model3d.ron").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1534,7 +1608,7 @@ mod tests {
         assert!(gen_res.result["warnings"].is_array());
         assert!(gen_res.screenshot_png_base64.is_some());
 
-        let api_res = rt.execute_tool("get_engine_api", &json!({}), None);
+        let api_res = rt.execute_tool("get_engine_api", &json!({ "section": "all" }), None);
         assert!(api_res.ok);
         let api_str = api_res.result.to_string();
         assert!(api_str.contains("SubdMesh"));
@@ -1771,6 +1845,109 @@ mod tests {
         assert!(spot_lgt.cast_shadows);
         assert!((spot_lgt.shadow_bias - 0.002).abs() < 1e-5);
         assert!((spot_lgt.volumetric - 0.9).abs() < 1e-4);
+
+        let ortho_res = rt.execute_tool(
+            "spawn_entity",
+            &json!({
+                "name": "IsoCam",
+                "position": [8.0, 8.0, 8.0],
+                "camera": {
+                    "mode": "ortho3d",
+                    "ortho_height": 7.5,
+                    "target": [0.0, 0.5, 0.0],
+                    "active": true
+                }
+            }),
+            None,
+        );
+        assert!(ortho_res.ok, "{:?}", ortho_res.error);
+        let ortho_id = ortho_res.result["id"].as_u64().unwrap();
+        let ortho_cam = rt.world.get_entity_data(ortho_id).unwrap().camera.unwrap();
+        assert_eq!(
+            ortho_cam.mode,
+            flopr_core::CameraMode::Ortho3D {
+                ortho_height: 7.5,
+                target: [0.0, 0.5, 0.0],
+            }
+        );
+
+        let standee_res = rt.execute_tool(
+            "spawn_entity",
+            &json!({
+                "name": "PaperCutout",
+                "position": [1.0, 0.0, 2.0],
+                "billboard3d": {
+                    "size": [1.5, 2.0],
+                    "pivot": [0.5, 0.0],
+                    "facing": "fixed",
+                    "sheet_grid": [4, 2],
+                    "frame": 3,
+                    "flip_x": true,
+                    "unlit": false,
+                    "cast_shadows": true,
+                    "receive_shadows": true,
+                    "alpha_cutoff": 0.45
+                }
+            }),
+            None,
+        );
+        assert!(standee_res.ok, "{:?}", standee_res.error);
+        let standee_id = standee_res.result["id"].as_u64().unwrap();
+        let bb = rt
+            .world
+            .get_entity_data(standee_id)
+            .unwrap()
+            .billboard3d
+            .unwrap();
+        assert_eq!(bb.resolved_facing(), flopr_core::BillboardFacing3D::Fixed);
+        assert_eq!(bb.pivot, [0.5, 0.0]);
+        assert_eq!(bb.sheet_grid, [4, 2]);
+        assert_eq!(bb.frame, 3);
+        assert!(bb.flip_x);
+        assert!(!bb.unlit);
+        assert!(bb.cast_shadows);
+        assert!((bb.alpha_cutoff - 0.45).abs() < 1e-4);
+
+        let rt_cam_res = rt.execute_tool(
+            "spawn_entity",
+            &json!({
+                "name": "MonitorCam",
+                "position": [20.0, 2.0, 5.0],
+                "camera": {
+                    "mode": "perspective3d",
+                    "fov_deg": 50.0,
+                    "target": [20.0, 0.0, 0.0],
+                    "render_target": "security",
+                    "render_target_size": [320, 180],
+                    "active": true
+                }
+            }),
+            None,
+        );
+        assert!(rt_cam_res.ok, "{:?}", rt_cam_res.error);
+        let rt_cam_id = rt_cam_res.result["id"].as_u64().unwrap();
+        let rt_cam = rt.world.get_entity_data(rt_cam_id).unwrap().camera.unwrap();
+        assert_eq!(rt_cam.normalized_render_target().as_deref(), Some("rt:security"));
+        assert_eq!(rt_cam.render_target_size, [320, 180]);
+
+        let sh_res = rt.execute_tool(
+            "spawn_entity",
+            &json!({
+                "name": "HoloStand",
+                "mesh": { "kind": "cube" },
+                "material3d": {
+                    "shader": "builtin:hologram",
+                    "shader_params": [12.0, 1.5, 2.0, 0.8],
+                    "alpha_mode": "blend"
+                }
+            }),
+            None,
+        );
+        assert!(sh_res.ok, "{:?}", sh_res.error);
+        let sh_id = sh_res.result["id"].as_u64().unwrap();
+        let sh_mat = rt.world.get_entity_data(sh_id).unwrap().material3d.unwrap();
+        assert_eq!(sh_mat.shader.as_deref(), Some("builtin:hologram"));
+        assert_eq!(sh_mat.shader_params, [12.0, 1.5, 2.0, 0.8]);
 
         let _ = fs::remove_dir_all(&dir);
     }

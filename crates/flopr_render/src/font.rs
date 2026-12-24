@@ -249,22 +249,57 @@ impl TtfFontAtlas {
         glyph
     }
 
-    pub fn measure_text(&mut self, text: &str, px_size: f32) -> [f32; 2] {
+    pub fn digit_advance(&mut self, px_size: f32) -> f32 {
         let qpx = px_size.round().clamp(8.0, 128.0);
+        let scaled = self.font.as_scaled(PxScale::from(qpx));
+        let mut max_adv = 0.0f32;
+        for ch in '0'..='9' {
+            let gid = scaled.glyph_id(ch);
+            max_adv = max_adv.max(scaled.h_advance(gid));
+        }
+        max_adv
+    }
+
+    pub fn measure_text(&mut self, text: &str, px_size: f32) -> [f32; 2] {
+        self.measure_text_styled(text, px_size, 0.0, false)
+    }
+
+    pub fn measure_text_styled(
+        &mut self,
+        text: &str,
+        px_size: f32,
+        letter_spacing: f32,
+        tabular_nums: bool,
+    ) -> [f32; 2] {
+        let qpx = px_size.round().clamp(8.0, 128.0);
+        let tab_adv = tabular_nums.then(|| self.digit_advance(qpx));
         let scaled = self.font.as_scaled(PxScale::from(qpx));
         let line_h = (scaled.ascent() - scaled.descent() + scaled.line_gap()).max(qpx);
         let mut max_w = 0.0f32;
         let mut cur_w = 0.0f32;
+        let mut count = 0usize;
         let mut lines = 1u32;
         for ch in text.chars() {
             if ch == '\n' {
+                if count > 1 {
+                    cur_w += letter_spacing * (count - 1) as f32;
+                }
                 max_w = max_w.max(cur_w);
                 cur_w = 0.0;
+                count = 0;
                 lines += 1;
             } else {
                 let g = self.ensure_glyph(ch, qpx);
-                cur_w += g.advance;
+                cur_w += if ch.is_ascii_digit() {
+                    tab_adv.unwrap_or(g.advance)
+                } else {
+                    g.advance
+                };
+                count += 1;
             }
+        }
+        if count > 1 {
+            cur_w += letter_spacing * (count - 1) as f32;
         }
         max_w = max_w.max(cur_w);
         [max_w, lines as f32 * line_h]
@@ -296,7 +331,36 @@ impl TtfFontAtlas {
         wrap: bool,
         visible_chars: Option<u32>,
     ) -> Vec<PositionedGlyph> {
+        self.layout_text_styled(
+            text,
+            px_size,
+            x,
+            y,
+            max_width,
+            align,
+            wrap,
+            visible_chars,
+            0.0,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_text_styled(
+        &mut self,
+        text: &str,
+        px_size: f32,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        align: flopr_core::UiTextAlign,
+        wrap: bool,
+        visible_chars: Option<u32>,
+        letter_spacing: f32,
+        tabular_nums: bool,
+    ) -> Vec<PositionedGlyph> {
         let qpx = px_size.round().clamp(8.0, 128.0);
+        let tab_adv = tabular_nums.then(|| self.digit_advance(qpx));
         let (ascent, line_h) = {
             let scaled = self.font.as_scaled(PxScale::from(qpx));
             let asc = scaled.ascent();
@@ -304,19 +368,43 @@ impl TtfFontAtlas {
             (asc, lh)
         };
         let space_adv = self.ensure_glyph(' ', qpx).advance;
+        let char_adv = |atlas: &mut Self, ch: char| -> f32 {
+            let raw = atlas.ensure_glyph(ch, qpx).advance;
+            if ch.is_ascii_digit() {
+                tab_adv.unwrap_or(raw)
+            } else {
+                raw
+            }
+        };
+        let str_width = |atlas: &mut Self, s: &str| -> f32 {
+            let mut w = 0.0f32;
+            let mut n = 0usize;
+            for ch in s.chars() {
+                w += char_adv(atlas, ch);
+                n += 1;
+            }
+            if n > 1 {
+                w += letter_spacing * (n - 1) as f32;
+            }
+            w
+        };
         let mut lines: Vec<(String, f32)> = Vec::new();
         for paragraph in text.split('\n') {
             if !wrap || max_width <= 0.0 {
-                let w: f32 = paragraph.chars().map(|ch| self.ensure_glyph(ch, qpx).advance).sum();
+                let w = str_width(self, paragraph);
                 lines.push((paragraph.to_string(), w));
                 continue;
             }
             let mut cur_line = String::new();
             let mut cur_w = 0.0f32;
             for (word_idx, word) in paragraph.split(' ').enumerate() {
-                let word_w: f32 = word.chars().map(|ch| self.ensure_glyph(ch, qpx).advance).sum();
+                let word_w = str_width(self, word);
                 let need_space = word_idx > 0 && !cur_line.is_empty();
-                let extra = if need_space { space_adv + word_w } else { word_w };
+                let extra = if need_space {
+                    letter_spacing + space_adv + letter_spacing + word_w
+                } else {
+                    word_w
+                };
                 if !cur_line.is_empty() && cur_w + extra > max_width {
                     lines.push((cur_line, cur_w));
                     cur_line = String::new();
@@ -324,19 +412,28 @@ impl TtfFontAtlas {
                 }
                 if word_w > max_width && cur_line.is_empty() {
                     for ch in word.chars() {
-                        let cw = self.ensure_glyph(ch, qpx).advance;
-                        if !cur_line.is_empty() && cur_w + cw > max_width {
+                        let cw = char_adv(self, ch);
+                        let step = if cur_line.is_empty() {
+                            cw
+                        } else {
+                            letter_spacing + cw
+                        };
+                        if !cur_line.is_empty() && cur_w + step > max_width {
                             lines.push((cur_line, cur_w));
                             cur_line = String::new();
                             cur_w = 0.0;
                         }
+                        cur_w += if cur_line.is_empty() {
+                            cw
+                        } else {
+                            letter_spacing + cw
+                        };
                         cur_line.push(ch);
-                        cur_w += cw;
                     }
                 } else {
                     if !cur_line.is_empty() {
                         cur_line.push(' ');
-                        cur_w += space_adv;
+                        cur_w += letter_spacing + space_adv + letter_spacing;
                     }
                     cur_line.push_str(word);
                     cur_w += word_w;
@@ -366,23 +463,29 @@ impl TtfFontAtlas {
                     *rem -= 1;
                 }
                 let g = self.ensure_glyph(ch, qpx);
+                let cell_adv = if ch.is_ascii_digit() {
+                    tab_adv.unwrap_or(g.advance)
+                } else {
+                    g.advance
+                };
+                let digit_pad = (cell_adv - g.advance) * 0.5;
                 if g.size[0] > 0.0 && g.size[1] > 0.0 {
                     out.push(PositionedGlyph {
-                        x: cx + g.offset[0],
+                        x: cx + digit_pad + g.offset[0],
                         y: baseline_y + g.offset[1],
                         w: g.size[0],
                         h: g.size[1],
                         uv: g.uv,
                     });
                 }
-                cx += g.advance;
+                cx += cell_adv + letter_spacing;
             }
             baseline_y += line_h;
         }
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn layout_rich_spans_aligned(
         &mut self,
         spans: &[flopr_core::RichTextSpan],
@@ -394,7 +497,36 @@ impl TtfFontAtlas {
         wrap: bool,
         visible_chars: Option<u32>,
     ) -> Vec<(PositionedGlyph, [f32; 4])> {
+        self.layout_rich_spans_styled(
+            spans,
+            px_size,
+            x,
+            y,
+            max_width,
+            align,
+            wrap,
+            visible_chars,
+            0.0,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_rich_spans_styled(
+        &mut self,
+        spans: &[flopr_core::RichTextSpan],
+        px_size: f32,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        align: flopr_core::UiTextAlign,
+        wrap: bool,
+        visible_chars: Option<u32>,
+        letter_spacing: f32,
+        tabular_nums: bool,
+    ) -> Vec<(PositionedGlyph, [f32; 4])> {
         let qpx = px_size.round().clamp(8.0, 128.0);
+        let tab_adv = tabular_nums.then(|| self.digit_advance(qpx));
         let (ascent, line_h) = {
             let scaled = self.font.as_scaled(PxScale::from(qpx));
             let asc = scaled.ascent();
@@ -402,6 +534,24 @@ impl TtfFontAtlas {
             (asc, lh)
         };
         let space_adv = self.ensure_glyph(' ', qpx).advance;
+        let char_adv = |atlas: &mut Self, ch: char| -> f32 {
+            let raw = atlas.ensure_glyph(ch, qpx).advance;
+            if ch.is_ascii_digit() {
+                tab_adv.unwrap_or(raw)
+            } else {
+                raw
+            }
+        };
+        let slice_width = |atlas: &mut Self, items: &[(char, [f32; 4])]| -> f32 {
+            let mut w = 0.0f32;
+            for &(ch, _) in items {
+                w += char_adv(atlas, ch);
+            }
+            if items.len() > 1 {
+                w += letter_spacing * (items.len() - 1) as f32;
+            }
+            w
+        };
 
         let mut paragraphs: Vec<Vec<(char, [f32; 4])>> = vec![Vec::new()];
         for span in spans {
@@ -417,22 +567,20 @@ impl TtfFontAtlas {
         let mut lines: Vec<(Vec<(char, [f32; 4])>, f32)> = Vec::new();
         for para in paragraphs {
             if !wrap || max_width <= 0.0 {
-                let w: f32 = para
-                    .iter()
-                    .map(|&(ch, _)| self.ensure_glyph(ch, qpx).advance)
-                    .sum();
+                let w = slice_width(self, &para);
                 lines.push((para, w));
                 continue;
             }
             let mut cur_line: Vec<(char, [f32; 4])> = Vec::new();
             let mut cur_w = 0.0f32;
             for (word_idx, word) in para.split(|&(ch, _)| ch == ' ').enumerate() {
-                let word_w: f32 = word
-                    .iter()
-                    .map(|&(ch, _)| self.ensure_glyph(ch, qpx).advance)
-                    .sum();
+                let word_w = slice_width(self, word);
                 let need_space = word_idx > 0 && !cur_line.is_empty();
-                let extra = if need_space { space_adv + word_w } else { word_w };
+                let extra = if need_space {
+                    letter_spacing + space_adv + letter_spacing + word_w
+                } else {
+                    word_w
+                };
                 if !cur_line.is_empty() && cur_w + extra > max_width {
                     lines.push((cur_line, cur_w));
                     cur_line = Vec::new();
@@ -440,19 +588,28 @@ impl TtfFontAtlas {
                 }
                 if word_w > max_width && cur_line.is_empty() {
                     for &(ch, col) in word {
-                        let cw = self.ensure_glyph(ch, qpx).advance;
-                        if !cur_line.is_empty() && cur_w + cw > max_width {
+                        let cw = char_adv(self, ch);
+                        let step = if cur_line.is_empty() {
+                            cw
+                        } else {
+                            letter_spacing + cw
+                        };
+                        if !cur_line.is_empty() && cur_w + step > max_width {
                             lines.push((cur_line, cur_w));
                             cur_line = Vec::new();
                             cur_w = 0.0;
                         }
+                        cur_w += if cur_line.is_empty() {
+                            cw
+                        } else {
+                            letter_spacing + cw
+                        };
                         cur_line.push((ch, col));
-                        cur_w += cw;
                     }
                 } else {
                     if !cur_line.is_empty() {
                         cur_line.push((' ', [1.0; 4]));
-                        cur_w += space_adv;
+                        cur_w += letter_spacing + space_adv + letter_spacing;
                     }
                     cur_line.extend_from_slice(word);
                     cur_w += word_w;
@@ -482,10 +639,16 @@ impl TtfFontAtlas {
                     *rem -= 1;
                 }
                 let g = self.ensure_glyph(ch, qpx);
+                let cell_adv = if ch.is_ascii_digit() {
+                    tab_adv.unwrap_or(g.advance)
+                } else {
+                    g.advance
+                };
+                let digit_pad = (cell_adv - g.advance) * 0.5;
                 if g.size[0] > 0.0 && g.size[1] > 0.0 {
                     out.push((
                         PositionedGlyph {
-                            x: cx + g.offset[0],
+                            x: cx + digit_pad + g.offset[0],
                             y: baseline_y + g.offset[1],
                             w: g.size[0],
                             h: g.size[1],
@@ -494,7 +657,7 @@ impl TtfFontAtlas {
                         col,
                     ));
                 }
-                cx += g.advance;
+                cx += cell_adv + letter_spacing;
             }
             baseline_y += line_h;
         }

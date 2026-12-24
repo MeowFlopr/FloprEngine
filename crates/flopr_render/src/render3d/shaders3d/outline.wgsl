@@ -22,6 +22,7 @@ struct Object3DGpu {
     normal_mat: mat4x4<f32>,
     tint_linear: vec4<f32>,
     flags: vec4<u32>,
+    uv_metric_scale: vec4<f32>,
 };
 
 struct Material3DUniform {
@@ -36,6 +37,8 @@ struct Material3DUniform {
     clay_params: vec4<f32>,
     surface_params: vec4<f32>,
     subsurface_color_linear: vec4<f32>,
+    tile_params: vec4<f32>,
+    shader_params: vec4<f32>,
 };
 
 @group(0) @binding(0)

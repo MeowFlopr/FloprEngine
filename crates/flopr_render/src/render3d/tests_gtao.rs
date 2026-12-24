@@ -56,7 +56,7 @@ fn gtao_prepass_darkens_concave_floor_corner_without_crushing_open_floor() {
         roughness: 0.85,
         ..Default::default()
     });
-    world.spawn_from_data(block);
+    let block_id = world.spawn_from_data(block);
 
     let png = renderer
         .render_to_png(&device, &queue, &world, 192, 192, RenderOptions::default())
@@ -72,4 +72,32 @@ fn gtao_prepass_darkens_concave_floor_corner_without_crushing_open_floor() {
         min_corner > 45,
         "GTAO must not crush corners to black: min_corner={min_corner}"
     );
+
+    let mut block = world.get_entity_data(block_id).unwrap();
+    block.material3d.as_mut().unwrap().alpha_mode = flopr_core::AlphaMode3D::Mask { cutoff: 0.5 };
+    world.update_entity_data(block.clone()).unwrap();
+    let mut render = |w: &EngineWorld| {
+        let png = renderer
+            .render_to_png(&device, &queue, w, 192, 192, RenderOptions::default())
+            .unwrap();
+        image::load_from_memory(&png).unwrap().to_rgba8()
+    };
+    let max_delta = |a: &image::RgbaImage, b: &image::RgbaImage| {
+        a.pixels()
+            .zip(b.pixels())
+            .map(|(x, y)| x[0].abs_diff(y[0]))
+            .max()
+            .unwrap()
+    };
+    let opaque_mask = render(&world);
+    let solid_delta = max_delta(&img, &opaque_mask);
+    block.material3d.as_mut().unwrap().base_color[3] = 0.1;
+    world.update_entity_data(block).unwrap();
+    let open_mask = render(&world);
+    world.set_entity_active(block_id, false);
+    let no_wall = render(&world);
+    let hole_delta = max_delta(&open_mask, &no_wall);
+    eprintln!("GTAO masked wall: opaque delta={solid_delta}, cutout delta={hole_delta}");
+    assert!(solid_delta <= 3, "solid mask lost its contact shadow: {solid_delta}");
+    assert!(hole_delta <= 3, "invisible cutout left a phantom shadow: {hole_delta}");
 }

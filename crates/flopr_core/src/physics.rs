@@ -4,11 +4,41 @@ use crate::components::{
     ParticleEmitter2D, PointLight2D, RigidBody2D, Sprite2D, SpriteAnimation, TileMap2D, Transform,
     UiElement, UiKind, Velocity,
 };
-use crate::scene3d::{Animator3D, ParticleEmitter3D};
+use crate::scene3d::{Animator3D, Billboard3D, ParticleEmitter3D};
 use crate::world::EngineWorld;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+mod broadphase;
+mod tile_contacts;
+
+#[cfg(test)]
+mod tests;
+
+fn step_sprite_frame(anim: &mut SpriteAnimation, frame: &mut u32, dt: f32) {
+    let (start, end_raw, fps, looping) = anim.active_params();
+    let end = end_raw.max(start);
+    if *frame < start || *frame > end {
+        *frame = start;
+    }
+    if end == start || fps <= 0.0 {
+        return;
+    }
+    let frame_duration = 1.0 / fps;
+    anim.timer += dt;
+    while anim.timer >= frame_duration {
+        anim.timer -= frame_duration;
+        if *frame < end {
+            *frame += 1;
+        } else if looping {
+            *frame = start;
+        } else {
+            anim.playing = false;
+            break;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct CollisionEvent {
@@ -106,11 +136,15 @@ impl EngineWorld {
 
         self.elapsed += scaled_dt as f64;
 
-        let mut pre_step_pos = HashMap::new();
+        // Keep the previous frame for platforms moved by scripts. New
+        // colliders need a baseline before animations and controllers run.
         for (meta, _) in self.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
-            if self.is_entity_active_in_hierarchy(meta.id) {
+            if !self.prev_collider2d_pos.contains_key(&meta.id)
+                && self.is_entity_active_in_hierarchy(meta.id)
+            {
                 let wt = self.world_transform(meta.id);
-                pre_step_pos.insert(meta.id, [wt.position[0], wt.position[1]]);
+                self.prev_collider2d_pos
+                    .insert(meta.id, [wt.position[0], wt.position[1]]);
             }
         }
 
@@ -121,68 +155,22 @@ impl EngineWorld {
         self.reset_rigidbody_grounded();
 
         let (max_steps, fast_ids) = self.compute_ccd_fast_bodies(scaled_dt);
-
-        let mut frame_collisions: Vec<CollisionEvent> = Vec::new();
-        let mut frame_triggers: Vec<TriggerEvent> = Vec::new();
-
+        let one_way = self.ecs.query::<&Collider2D>().iter().any(|c| {
+            c.is_one_way && (c.is_static || c.is_kinematic) && !c.is_trigger
+        });
+        let mut previous_y = HashMap::new();
         if fast_ids.is_empty() || max_steps <= 1 {
-            let mut prev_world_pos = HashMap::new();
-            for (meta, _) in self.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
-                if self.is_entity_active_in_hierarchy(meta.id) {
-                    let wt = self.world_transform(meta.id);
-                    prev_world_pos.insert(meta.id, [wt.position[0], wt.position[1]]);
-                }
-            }
-
-            self.apply_rigidbody_forces(scaled_dt, None);
-            self.integrate_velocities(scaled_dt, None);
-
-            self.collision_events.clear();
-            self.trigger_events.clear();
-            self.resolve_2d_collisions(&prev_world_pos, None);
-            frame_collisions.extend(self.collision_events.iter().copied());
-            frame_triggers.extend(self.trigger_events.iter().copied());
+            self.step_contacts_2d(scaled_dt, None, one_way, &mut previous_y);
         } else {
-            {
-                let mut prev_world_pos = HashMap::new();
-                for (meta, _) in self.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
-                    if self.is_entity_active_in_hierarchy(meta.id) {
-                        let wt = self.world_transform(meta.id);
-                        prev_world_pos.insert(meta.id, [wt.position[0], wt.position[1]]);
-                    }
-                }
-                self.apply_rigidbody_forces(scaled_dt, Some((&fast_ids, false)));
-                self.integrate_velocities(scaled_dt, Some((&fast_ids, false)));
-                self.collision_events.clear();
-                self.trigger_events.clear();
-                self.resolve_2d_collisions(&prev_world_pos, Some((&fast_ids, false)));
-                frame_collisions.extend(self.collision_events.iter().copied());
-                frame_triggers.extend(self.trigger_events.iter().copied());
-            }
-
+            self.step_contacts_2d(scaled_dt, Some((&fast_ids, false)), one_way, &mut previous_y);
             let sub_dt = scaled_dt / max_steps as f32;
             for _ in 0..max_steps {
-                let mut prev_world_pos = HashMap::new();
-                for (meta, _) in self.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
-                    if self.is_entity_active_in_hierarchy(meta.id) {
-                        let wt = self.world_transform(meta.id);
-                        prev_world_pos.insert(meta.id, [wt.position[0], wt.position[1]]);
-                    }
-                }
-                self.apply_rigidbody_forces(sub_dt, Some((&fast_ids, true)));
-                self.integrate_velocities(sub_dt, Some((&fast_ids, true)));
-                self.collision_events.clear();
-                self.trigger_events.clear();
-                self.resolve_2d_collisions(&prev_world_pos, Some((&fast_ids, true)));
-                frame_collisions.extend(self.collision_events.iter().copied());
-                frame_triggers.extend(self.trigger_events.iter().copied());
+                self.step_contacts_2d(sub_dt, Some((&fast_ids, true)), one_way, &mut previous_y);
             }
         }
 
-        self.collision_events = frame_collisions;
-        self.trigger_events = frame_triggers;
         self.finalize_collision_enter_exit();
-        self.carry_moving_platform_riders(&pre_step_pos);
+        self.carry_moving_platform_riders();
         crate::controllers::step_controllers_2d_post(self);
 
         self.step_tweens(scaled_dt);
@@ -199,6 +187,31 @@ impl EngineWorld {
         crate::narrative::step_narrative(self, scaled_dt);
         self.step_ui_motion(dt);
         self.snapshot_prev_collider2d_pos();
+    }
+
+    fn step_contacts_2d(
+        &mut self,
+        dt: f32,
+        fast_filter: Option<(&HashSet<u64>, bool)>,
+        one_way: bool,
+        previous_y: &mut HashMap<u64, f32>,
+    ) {
+        // Only one-way platforms inspect the previous dynamic body's height.
+        // Capture every substep, including bodies moved by a parent.
+        if one_way {
+            previous_y.clear();
+            for (meta, col) in self.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
+                if !col.is_static && !col.is_kinematic && !col.is_trigger
+                    && self.is_entity_active_in_hierarchy(meta.id)
+                {
+                    previous_y.insert(meta.id, self.world_transform(meta.id).position[1]);
+                }
+            }
+        }
+        self.apply_rigidbody_forces(dt, fast_filter);
+        self.integrate_velocities(dt, fast_filter);
+        // Substeps append directly. Enter/exit is computed once per frame.
+        self.resolve_2d_collisions(previous_y, fast_filter);
     }
 
     fn snapshot_prev_collider2d_pos(&mut self) {
@@ -960,35 +973,16 @@ impl EngineWorld {
             let Some(&ent) = self.id_to_entity.get(&id) else {
                 continue;
             };
-            let Ok(mut sprite) = self.ecs.get::<&mut Sprite2D>(ent) else {
-                continue;
-            };
             let Ok(mut anim) = self.ecs.get::<&mut SpriteAnimation>(ent) else {
                 continue;
             };
             if !anim.playing {
                 continue;
             }
-            let (start, end_raw, fps, looping) = anim.active_params();
-            let end = end_raw.max(start);
-            if sprite.frame < start || sprite.frame > end {
-                sprite.frame = start;
-            }
-            if end == start || fps <= 0.0 {
-                continue;
-            }
-            let frame_duration = 1.0 / fps;
-            anim.timer += dt;
-            while anim.timer >= frame_duration {
-                anim.timer -= frame_duration;
-                if sprite.frame < end {
-                    sprite.frame += 1;
-                } else if looping {
-                    sprite.frame = start;
-                } else {
-                    anim.playing = false;
-                    break;
-                }
+            if let Ok(mut sprite) = self.ecs.get::<&mut Sprite2D>(ent) {
+                step_sprite_frame(&mut anim, &mut sprite.frame, dt);
+            } else if let Ok(mut bb) = self.ecs.get::<&mut Billboard3D>(ent) {
+                step_sprite_frame(&mut anim, &mut bb.frame, dt);
             }
         }
     }
@@ -1065,7 +1059,7 @@ impl EngineWorld {
 
     fn resolve_2d_collisions(
         &mut self,
-        prev_world_pos: &HashMap<u64, [f32; 2]>,
+        previous_y: &HashMap<u64, f32>,
         fast_filter: Option<(&HashSet<u64>, bool)>,
     ) {
         let mut bodies: Vec<ColliderBody> = Vec::new();
@@ -1143,80 +1137,9 @@ impl EngineWorld {
         }
         tilemaps.sort_by_key(|t| t.id);
 
-        let len = bodies.len();
-        if len > 1 {
-            let mut sum_ext = 0.0f32;
-            for b in &bodies {
-                let he = b.aabb_half_extents();
-                sum_ext += he[0].max(he[1]);
-            }
-            let cell_size = ((sum_ext / len as f32) * 2.5).clamp(32.0, 256.0);
-            let inv_cell = 1.0 / cell_size;
-            let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(len * 2);
-            let mut large_bodies: Vec<usize> = Vec::new();
-            for (idx, b) in bodies.iter().enumerate() {
-                let c = b.center();
-                let he = b.aabb_half_extents();
-                let min_cx = ((c[0] - he[0]) * inv_cell).floor() as i32;
-                let max_cx = ((c[0] + he[0]) * inv_cell).floor() as i32;
-                let min_cy = ((c[1] - he[1]) * inv_cell).floor() as i32;
-                let max_cy = ((c[1] + he[1]) * inv_cell).floor() as i32;
-                let span_x = (max_cx - min_cx).saturating_add(1) as i64;
-                let span_y = (max_cy - min_cy).saturating_add(1) as i64;
-                if span_x * span_y > 64 {
-                    large_bodies.push(idx);
-                    continue;
-                }
-                for cx in min_cx..=max_cx {
-                    for cy in min_cy..=max_cy {
-                        grid.entry((cx, cy)).or_default().push(idx);
-                    }
-                }
-            }
-
-            let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(len * 2);
-            for bucket in grid.values() {
-                if bucket.len() < 2 {
-                    continue;
-                }
-                for a_idx in 0..bucket.len() {
-                    for b_idx in (a_idx + 1)..bucket.len() {
-                        let ia = bucket[a_idx];
-                        let ib = bucket[b_idx];
-                        if ia != ib {
-                            pairs.push((ia.min(ib), ia.max(ib)));
-                        }
-                    }
-                }
-            }
-            for &li in &large_bodies {
-                for other in 0..len {
-                    if other != li {
-                        pairs.push((li.min(other), li.max(other)));
-                    }
-                }
-            }
-            pairs.sort_unstable();
-            pairs.dedup();
-
-            for (i, j) in pairs {
-                if let Some((fast_ids, include_fast)) = fast_filter {
-                    let any_fast =
-                        fast_ids.contains(&bodies[i].id) || fast_ids.contains(&bodies[j].id);
-                    if any_fast != include_fast {
-                        continue;
-                    }
-                }
-                let layer_ok = (bodies[i].layer & bodies[j].mask) != 0
-                    && (bodies[j].layer & bodies[i].mask) != 0;
-                if !layer_ok {
-                    continue;
-                }
+        if bodies.len() > 1 {
+            for (i, j) in broadphase::contact_pairs(&bodies, fast_filter) {
                 let either_trigger = bodies[i].is_trigger || bodies[j].is_trigger;
-                if bodies[i].is_static && bodies[j].is_static && !either_trigger {
-                    continue;
-                }
-
                 let ca = bodies[i].center();
                 let cb = bodies[j].center();
                 let Some((normal, depth)) = collide_bodies(&bodies[i], &bodies[j]) else {
@@ -1244,9 +1167,9 @@ impl EngineWorld {
                         continue;
                     }
                     let plat_top = ca[1] + a_he[1];
-                    let prev_y = prev_world_pos
+                    let prev_y = previous_y
                         .get(&id_b)
-                        .map(|p| p[1])
+                        .copied()
                         .unwrap_or(bodies[j].pos[1]);
                     let dyn_prev_bottom = prev_y + bodies[j].offset[1] - b_he[1];
                     let dyn_vy = self.entity_linear_vy(id_b);
@@ -1258,9 +1181,9 @@ impl EngineWorld {
                         continue;
                     }
                     let plat_top = cb[1] + b_he[1];
-                    let prev_y = prev_world_pos
+                    let prev_y = previous_y
                         .get(&id_a)
-                        .map(|p| p[1])
+                        .copied()
                         .unwrap_or(bodies[i].pos[1]);
                     let dyn_prev_bottom = prev_y + bodies[i].offset[1] - a_he[1];
                     let dyn_vy = self.entity_linear_vy(id_a);
@@ -1321,6 +1244,7 @@ impl EngineWorld {
             }
         }
 
+        let mut candidates = Vec::new();
         for body in &mut bodies {
             if body.is_static || body.is_trigger {
                 continue;
@@ -1336,34 +1260,31 @@ impl EngineWorld {
                 let th = tm.tile_size[1];
                 let hw = tw * 0.5;
                 let hh = th * 0.5;
-                let center = body.center();
-                let min_col =
-                    ((center[0] - body_he[0] - tm.origin[0]) / tw).floor() as i32 - 1;
-                let max_col =
-                    ((center[0] + body_he[0] - tm.origin[0]) / tw).floor() as i32 + 1;
-                let min_row =
-                    ((center[1] - body_he[1] - tm.origin[1]) / th).floor() as i32 - 1;
-                let max_row =
-                    ((center[1] + body_he[1] - tm.origin[1]) / th).floor() as i32 + 1;
-
-                let mut candidates: Vec<(f32, i32, i32, [f32; 2])> = Vec::new();
-                for col in min_col..=max_col {
-                    for row in min_row..=max_row {
-                        if !self.is_tilemap_cell_solid(tm.ent, col, row) {
-                            continue;
-                        }
-                        let tx = tm.origin[0] + (col as f32 + 0.5) * tw;
-                        let ty = tm.origin[1] + (row as f32 + 0.5) * th;
-                        let dx = center[0] - tx;
-                        let dy = center[1] - ty;
-                        if dx.abs() < body_he[0] + hw && dy.abs() < body_he[1] + hh {
-                            candidates.push((dx * dx + dy * dy, col, row, [tx, ty]));
-                        }
-                    }
+                if let Ok(map) = self.ecs.get::<&TileMap2D>(tm.ent) {
+                    tile_contacts::candidates(
+                        &map,
+                        tm.origin,
+                        tm.tile_size,
+                        body.center(),
+                        body_he,
+                        &mut candidates,
+                    );
+                } else {
+                    continue;
                 }
-                candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-                for (_, col, row, [tx, ty]) in candidates {
+                for &(_, col, row, [tx, ty]) in &candidates {
+                    let blocked = |dx: i32, dy: i32| {
+                        col.checked_add(dx)
+                            .zip(row.checked_add(dy))
+                            .is_some_and(|(x, y)| self.is_tilemap_cell_solid(tm.ent, x, y))
+                    };
+                    let internal_face = |n: [f32; 2]| {
+                        (n[0] > 0.9 && blocked(1, 0))
+                            || (n[0] < -0.9 && blocked(-1, 0))
+                            || (n[1] > 0.9 && blocked(0, 1))
+                            || (n[1] < -0.9 && blocked(0, -1))
+                    };
                     let cb = body.center();
                     let (normal, depth) = match body.shape {
                         ColliderShape2D::Box if body.is_rotated => {
@@ -1379,20 +1300,7 @@ impl EngineWorld {
                             ) else {
                                 continue;
                             };
-                            if n[0].abs() > 0.9
-                                && ((n[0] > 0.0
-                                    && self.is_tilemap_cell_solid(tm.ent, col + 1, row))
-                                    || (n[0] < 0.0
-                                        && self.is_tilemap_cell_solid(tm.ent, col - 1, row)))
-                            {
-                                continue;
-                            }
-                            if n[1].abs() > 0.9
-                                && ((n[1] > 0.0
-                                    && self.is_tilemap_cell_solid(tm.ent, col, row + 1))
-                                    || (n[1] < 0.0
-                                        && self.is_tilemap_cell_solid(tm.ent, col, row - 1)))
-                            {
+                            if internal_face(n) {
                                 continue;
                             }
                             (n, d)
@@ -1405,14 +1313,8 @@ impl EngineWorld {
                             if px <= 0.0 || py <= 0.0 {
                                 continue;
                             }
-                            let horiz_blocked = (dx >= 0.0
-                                && self.is_tilemap_cell_solid(tm.ent, col + 1, row))
-                                || (dx < 0.0
-                                    && self.is_tilemap_cell_solid(tm.ent, col - 1, row));
-                            let vert_blocked = (dy >= 0.0
-                                && self.is_tilemap_cell_solid(tm.ent, col, row + 1))
-                                || (dy < 0.0
-                                    && self.is_tilemap_cell_solid(tm.ent, col, row - 1));
+                            let horiz_blocked = blocked(if dx >= 0.0 { 1 } else { -1 }, 0);
+                            let vert_blocked = blocked(0, if dy >= 0.0 { 1 } else { -1 });
                             if horiz_blocked && vert_blocked {
                                 continue;
                             }
@@ -1433,20 +1335,7 @@ impl EngineWorld {
                             else {
                                 continue;
                             };
-                            if n[0].abs() > 0.9
-                                && ((n[0] > 0.0
-                                    && self.is_tilemap_cell_solid(tm.ent, col + 1, row))
-                                    || (n[0] < 0.0
-                                        && self.is_tilemap_cell_solid(tm.ent, col - 1, row)))
-                            {
-                                continue;
-                            }
-                            if n[1].abs() > 0.9
-                                && ((n[1] > 0.0
-                                    && self.is_tilemap_cell_solid(tm.ent, col, row + 1))
-                                    || (n[1] < 0.0
-                                        && self.is_tilemap_cell_solid(tm.ent, col, row - 1)))
-                            {
+                            if internal_face(n) {
                                 continue;
                             }
                             (n, d)
@@ -1474,13 +1363,10 @@ impl EngineWorld {
     }
 
     fn finalize_collision_enter_exit(&mut self) {
-
         let mut curr_cols = BTreeSet::new();
-        let mut seen_enter_cols = BTreeSet::new();
         for ev in &self.collision_events {
             let pair = (ev.entity_a.min(ev.entity_b), ev.entity_a.max(ev.entity_b));
-            curr_cols.insert(pair);
-            if !self.prev_collisions.contains(&pair) && seen_enter_cols.insert(pair) {
+            if curr_cols.insert(pair) && !self.prev_collisions.contains(&pair) {
                 self.collision_enter_events.push(*ev);
             }
         }
@@ -1492,11 +1378,9 @@ impl EngineWorld {
         self.prev_collisions = curr_cols;
 
         let mut curr_trigs = BTreeSet::new();
-        let mut seen_enter_trigs = BTreeSet::new();
         for ev in &self.trigger_events {
             let pair = (ev.entity_a.min(ev.entity_b), ev.entity_a.max(ev.entity_b));
-            curr_trigs.insert(pair);
-            if !self.prev_triggers.contains(&pair) && seen_enter_trigs.insert(pair) {
+            if curr_trigs.insert(pair) && !self.prev_triggers.contains(&pair) {
                 self.trigger_enter_events.push(*ev);
             }
         }
@@ -1575,10 +1459,10 @@ impl EngineWorld {
         }
     }
 
-    fn carry_moving_platform_riders(&mut self, pre_step_pos: &HashMap<u64, [f32; 2]>) {
+    fn carry_moving_platform_riders(&mut self) {
         let mut carried = HashSet::new();
-        let events = self.collision_events.clone();
-        for ev in events {
+        for index in 0..self.collision_events.len() {
+            let ev = self.collision_events[index];
             let Some(&ent_a) = self.id_to_entity.get(&ev.entity_a) else {
                 continue;
             };
@@ -1603,34 +1487,32 @@ impl EngineWorld {
             if carried.contains(&rider_id) {
                 continue;
             }
-            let Some(prev) = self
-                .prev_collider2d_pos
-                .get(&plat_id)
-                .copied()
-                .or_else(|| pre_step_pos.get(&plat_id).copied())
-            else {
+            let Some(&prev) = self.prev_collider2d_pos.get(&plat_id) else {
                 continue;
             };
             let curr_wt = self.world_transform(plat_id);
             let dx = curr_wt.position[0] - prev[0];
             let dy = curr_wt.position[1] - prev[1];
             if dx.abs() > 1e-5 || dy.abs() > 1e-5 {
-                self.apply_world_delta_2d(rider_id, [dx, dy]);
+                // The solver already aligned the rider with the new surface.
+                // Applying normal motion again launches riders off rising lifts.
+                let [nx, ny] = ev.normal;
+                let along_normal = dx * nx + dy * ny;
+                self.apply_world_delta_2d(rider_id, [dx - nx * along_normal, dy - ny * along_normal]);
                 carried.insert(rider_id);
             }
         }
 
-        let mut down_plats: Vec<(u64, [f32; 2], [f32; 2], f32, u32, u32)> = Vec::new();
+        if self.ecs.query::<(&Collider2D, &RigidBody2D, &Velocity)>().iter().next().is_none() {
+            return;
+        }
+
+        let mut down_plats: Vec<(bool, [f32; 2], [f32; 2], f32, u32, u32)> = Vec::new();
         for (meta, col) in self.ecs.query::<(&EntityMeta, &Collider2D)>().iter() {
             if !(col.is_static || col.is_kinematic) || col.is_trigger || !self.is_entity_active_in_hierarchy(meta.id) {
                 continue;
             }
-            let Some(prev) = self
-                .prev_collider2d_pos
-                .get(&meta.id)
-                .copied()
-                .or_else(|| pre_step_pos.get(&meta.id).copied())
-            else {
+            let Some(&prev) = self.prev_collider2d_pos.get(&meta.id) else {
                 continue;
             };
             let curr_wt = self.world_transform(meta.id);
@@ -1651,7 +1533,7 @@ impl EngineWorld {
                 };
                 let prev_cx = prev[0] + col.offset[0] * curr_wt.scale[0];
                 let prev_top = prev[1] + col.offset[1] * curr_wt.scale[1] + hh;
-                down_plats.push((meta.id, [dx, dy], [prev_cx, prev_top], hw, col.layer, col.mask));
+                down_plats.push((col.is_one_way, [dx, dy], [prev_cx, prev_top], hw, col.layer, col.mask));
             }
         }
         if !down_plats.is_empty() {
@@ -1664,13 +1546,16 @@ impl EngineWorld {
                 if col.is_static
                     || col.is_kinematic
                     || col.is_trigger
+                    || rb.is_grounded
                     || carried.contains(&meta.id)
                     || vel.linear[1] > 1.0
                     || !self.is_entity_active_in_hierarchy(meta.id)
                 {
                     continue;
                 }
-                let _ = rb;
+                let Some(&prev) = self.prev_collider2d_pos.get(&meta.id) else {
+                    continue;
+                };
                 let wt = self.world_transform(meta.id);
                 let (rhw, rhh) = match col.shape {
                     ColliderShape2D::Box => (
@@ -1684,46 +1569,50 @@ impl EngineWorld {
                 };
                 let rcx = wt.position[0] + col.offset[0] * wt.scale[0];
                 let r_bot = wt.position[1] + col.offset[1] * wt.scale[1] - rhh;
-                for &(_, delta, [pcx, prev_top], phw, p_layer, p_mask) in &down_plats {
+                let prev_bot = prev[1] + col.offset[1] * wt.scale[1] - rhh;
+                for &(one_way, [dx, dy], [pcx, prev_top], phw, p_layer, p_mask) in &down_plats {
                     if (col.layer & p_mask) == 0 || (p_layer & col.mask) == 0 {
                         continue;
                     }
-                    let gap = r_bot - prev_top;
-                    if (rcx - pcx).abs() < phw + rhw && (-4.0..=2.5).contains(&gap) {
-                        candidates.push((meta.id, delta));
-                        break;
+                    // A descending surface can move out from under a grounded
+                    // rider before the solver sees a contact. Match the old
+                    // support, then include gravity already integrated this tick.
+                    if (prev_bot - prev_top).abs() > 0.1 || (rcx - pcx).abs() >= phw + rhw {
+                        continue;
                     }
+                    if one_way && crate::controllers::is_entity_dropping_through_one_way(self, meta.id) {
+                        continue;
+                    }
+                    candidates.push((meta.id, [dx, prev_top + dy - r_bot]));
+                    break;
                 }
             }
             for (rider_id, delta) in candidates {
                 self.apply_world_delta_2d(rider_id, delta);
-                if let Some(&ent) = self.id_to_entity.get(&rider_id)
-                    && let Ok(mut rb) = self.ecs.get::<&mut RigidBody2D>(ent)
-                {
-                    rb.is_grounded = true;
+                if let Some(&ent) = self.id_to_entity.get(&rider_id) {
+                    if let Ok(mut rb) = self.ecs.get::<&mut RigidBody2D>(ent) {
+                        rb.is_grounded = true;
+                    }
+                    if let Ok(mut vel) = self.ecs.get::<&mut Velocity>(ent) {
+                        vel.linear[1] = vel.linear[1].max(0.0);
+                    }
                 }
-                carried.insert(rider_id);
             }
         }
     }
 
     fn step_camera_2d(&mut self, dt: f32, cinematic: bool) {
-        let cam_info = self
-            .ecs
-            .query::<(&EntityMeta, &Camera)>()
-            .iter()
-            .find_map(|(meta, cam)| {
-                (cam.active && self.is_entity_active_in_hierarchy(meta.id)).then(|| {
-                    (
-                        meta.id,
-                        cam.mode,
-                        cam.follow_target.clone(),
-                        cam.follow_smooth,
-                        cam.bounds_min,
-                        cam.bounds_max,
-                    )
-                })
-            });
+        let cam_info = self.active_camera_id().and_then(|id| {
+            let cam = self.ecs.get::<&Camera>(*self.id_to_entity.get(&id)?).ok()?;
+            Some((
+                id,
+                cam.mode,
+                cam.follow_target.clone(),
+                cam.follow_smooth,
+                cam.bounds_min,
+                cam.bounds_max,
+            ))
+        });
 
         if let Some((cam_id, CameraMode::Ortho2D { .. }, follow_target, smooth, bmin, bmax)) =
             cam_info
@@ -1839,8 +1728,10 @@ impl EngineWorld {
         ignore_id: Option<u64>,
         include_triggers: bool,
     ) -> Option<RaycastHit2D> {
-        let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
-        if len < 1e-6 || max_dist <= 0.0 {
+        let len = dir[0].hypot(dir[1]);
+        if !len.is_finite() || len < 1e-6 || max_dist.is_nan() || max_dist <= 0.0
+            || !origin.into_iter().all(f32::is_finite)
+        {
             return None;
         }
         let d = [dir[0] / len, dir[1] / len];
@@ -2601,11 +2492,12 @@ pub fn intersect_ray_aabb_2d(
             let inv = 1.0 / dir[axis];
             let mut t1 = (min_b[axis] - origin[axis]) * inv;
             let mut t2 = (max_b[axis] - origin[axis]) * inv;
+            // The sign of the ray already selects the entering face; swapping
+            // distances for a negative direction must not flip it again.
             let mut n = [0.0_f32, 0.0_f32];
             n[axis] = if inv >= 0.0 { -1.0 } else { 1.0 };
             if t1 > t2 {
                 std::mem::swap(&mut t1, &mut t2);
-                n[axis] = -n[axis];
             }
             if t1 > tmin {
                 tmin = t1;
@@ -2673,8 +2565,10 @@ pub fn raycast_tilemap_dda(
     if tw <= 0.01 || th <= 0.01 {
         return None;
     }
-    let dlen = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
-    if dlen < 1e-6 {
+    let dlen = dir[0].hypot(dir[1]);
+    if !dlen.is_finite() || dlen < 1e-6 || max_dist.is_nan()
+        || !origin.into_iter().chain(tm_origin).chain(tile_size).all(f32::is_finite)
+    {
         return None;
     }
     let d = [dir[0] / dlen, dir[1] / dlen];
@@ -2721,7 +2615,7 @@ pub fn raycast_tilemap_dda(
     };
 
     let mut t_max_x = if step_x > 0 {
-        let next_x = tm_origin[0] + (col + 1) as f32 * tw;
+        let next_x = tm_origin[0] + (i64::from(col) + 1) as f32 * tw;
         (next_x - origin[0]) / d[0]
     } else if step_x < 0 {
         let next_x = tm_origin[0] + col as f32 * tw;
@@ -2731,7 +2625,7 @@ pub fn raycast_tilemap_dda(
     };
 
     let mut t_max_y = if step_y > 0 {
-        let next_y = tm_origin[1] + (row + 1) as f32 * th;
+        let next_y = tm_origin[1] + (i64::from(row) + 1) as f32 * th;
         (next_y - origin[1]) / d[1]
     } else if step_y < 0 {
         let next_y = tm_origin[1] + row as f32 * th;
@@ -2740,28 +2634,43 @@ pub fn raycast_tilemap_dda(
         f32::INFINITY
     };
 
-    let max_steps = ((max_dist / tw.min(th)).ceil() as usize + 8).clamp(16, 16384);
-
-    for _ in 0..max_steps {
+    // A diagonal can cross two cell boundaries per tile, so distance /
+    // minimum tile size is not a valid traversal bound. Stop by ray distance.
+    for _ in 0..16_384 {
         let (t_curr, last_normal) = if t_max_x < t_max_y {
             let t = t_max_x;
             t_max_x += t_delta_x;
-            col += step_x;
+            col = col.checked_add(step_x)?;
             (t, [-(step_x as f32), 0.0])
         } else {
             let t = t_max_y;
             t_max_y += t_delta_y;
-            row += step_y;
+            row = row.checked_add(step_y)?;
             (t, [0.0, -(step_y as f32)])
         };
-        if t_curr > max_dist {
-            break;
+        if !t_curr.is_finite() || t_curr > max_dist {
+            return None;
         }
         if t_curr >= 0.0 && is_solid(col, row) {
             return Some((t_curr, last_normal));
         }
     }
-    None
+    // Bound empty-space traversal for very long rays, without silently
+    // discarding hits beyond the DDA budget on sparse or infinite maps.
+    let mut best = None;
+    let mut limit = max_dist;
+    for (&(c, r), &id) in tiles {
+        if !solid_tiles.is_empty() && !solid_tiles.contains(&id) {
+            continue;
+        }
+        let x = tm_origin[0] + c as f32 * tw;
+        let y = tm_origin[1] + r as f32 * th;
+        if let Some(hit) = intersect_ray_aabb_2d(origin, d, [x, y], [x + tw, y + th], limit) {
+            limit = hit.0;
+            best = Some(hit);
+        }
+    }
+    best
 }
 
 fn eval_anim_track(track: &AnimTrack, time: f32) -> Option<KeyframeValue> {

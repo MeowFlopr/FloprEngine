@@ -1,9 +1,10 @@
 use crate::bvh::TriMeshBvh;
 use crate::narrowphase::{collide_convex_pair, collide_shape_vs_trimesh};
 use crate::shapes::{
-    Aabb3D, BodyState3D, CharacterController3D, ColliderShape3D, Contact3D, layers_match,
+    Aabb3D, BodyState3D, CharacterController3D, CharacterPush3D, ColliderShape3D, Contact3D,
 };
 use glam::{Quat, Vec3, Vec3Swizzles};
+use std::sync::Arc;
 
 fn capsule_contact_at(
     pos: Vec3,
@@ -13,8 +14,8 @@ fn capsule_contact_at(
     self_layer: u32,
     self_mask: u32,
     bodies: &[BodyState3D],
-    trimeshes: &[TriMeshBvh],
-) -> Vec<(u64, Contact3D)> {
+    trimeshes: &[Arc<TriMeshBvh>],
+) -> Vec<(u64, bool, Contact3D)> {
     let shape = ColliderShape3D::Capsule {
         radius,
         half_height,
@@ -36,29 +37,66 @@ fn capsule_contact_at(
         }
         let contact = if b.collider.shape == ColliderShape3D::TriMesh {
             b.trimesh_idx.and_then(|ti| trimeshes.get(ti)).and_then(|tm| {
-                collide_shape_vs_trimesh(shape, pos, Quat::IDENTITY, aabb, tm, b.pos, b.rot, b.scale)
+                collide_shape_vs_trimesh(&shape, pos, Quat::IDENTITY, aabb, tm, b.pos, b.rot, b.scale)
             })
         } else {
+            let b_shape = b.scaled_shape();
             collide_convex_pair(
-                shape,
+                &shape,
                 pos,
                 Quat::IDENTITY,
-                b.scaled_shape(),
+                &b_shape,
                 b.world_center(),
                 b.rot,
             )
         };
         if let Some(c) = contact {
-            hits.push((b.id, c));
+            hits.push((b.id, b.is_dynamic, c));
         }
     }
-    let _ = layers_match;
     hits
+}
+
+fn record_push(
+    out_pushes: &mut Vec<CharacterPush3D>,
+    entity_id: u64,
+    vel: Vec3,
+    contact: Contact3D,
+    push_force: f32,
+    dt: f32,
+) {
+    if push_force <= 0.0 {
+        return;
+    }
+    let dir = contact.normal.normalize_or_zero();
+    // Avoid pushing dynamic ground straight down through the floor.
+    if dir.y < -0.7 || dir.length_squared() < 1e-6 {
+        return;
+    }
+    let approach = vel.dot(dir).max(0.0);
+    let mag = (approach.max(0.5) * push_force * dt).min(push_force * 0.5);
+    if mag <= 1e-5 {
+        return;
+    }
+    let impulse = dir * mag;
+    if let Some(existing) = out_pushes.iter_mut().find(|p| p.entity_id == entity_id) {
+        if impulse.length_squared() > existing.impulse.length_squared() {
+            existing.impulse = impulse;
+            existing.point = contact.point;
+        }
+    } else {
+        out_pushes.push(CharacterPush3D {
+            entity_id,
+            impulse,
+            point: contact.point,
+        });
+    }
 }
 
 /// Sweeps a capsule character controller with horizontal slide, stair step-up, and vertical settle.
 ///
 /// NOTE: `Contact3D.normal` points from the capsule toward the obstacle, so `-c.normal` pushes out.
+#[allow(clippy::too_many_arguments)]
 pub fn move_and_slide_3d(
     start_pos: Vec3,
     velocity: Vec3,
@@ -67,9 +105,38 @@ pub fn move_and_slide_3d(
     layer: u32,
     mask: u32,
     bodies: &[BodyState3D],
-    trimeshes: &[TriMeshBvh],
+    trimeshes: &[Arc<TriMeshBvh>],
     dt: f32,
 ) -> (Vec3, Vec3) {
+    let mut pushes = Vec::new();
+    move_and_slide_3d_with_pushes(
+        start_pos,
+        velocity,
+        ctrl,
+        self_id,
+        layer,
+        mask,
+        bodies,
+        trimeshes,
+        dt,
+        &mut pushes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn move_and_slide_3d_with_pushes(
+    start_pos: Vec3,
+    velocity: Vec3,
+    ctrl: &mut CharacterController3D,
+    self_id: u64,
+    layer: u32,
+    mask: u32,
+    bodies: &[BodyState3D],
+    trimeshes: &[Arc<TriMeshBvh>],
+    dt: f32,
+    out_pushes: &mut Vec<CharacterPush3D>,
+) -> (Vec3, Vec3) {
+    out_pushes.clear();
     if !ctrl.enabled || dt <= 1e-6 {
         return (start_pos, velocity);
     }
@@ -81,8 +148,27 @@ pub fn move_and_slide_3d(
     let mut pos = start_pos;
     let mut vel = velocity;
     let was_grounded = ctrl.is_grounded;
+    let prev_ground_id = ctrl.ground_entity_id;
+
+    // Inherit moving kinematic ground displacement before sweeping character motion.
+    if was_grounded && let Some(gid) = prev_ground_id {
+        if let Some(g) = bodies.iter().find(|b| b.id == gid) {
+            if g.is_kinematic && g.vel.length_squared() > 1e-8 {
+                pos += g.vel * dt;
+                ctrl.platform_velocity = g.vel.to_array();
+            } else {
+                ctrl.platform_velocity = [0.0, 0.0, 0.0];
+            }
+        } else {
+            ctrl.platform_velocity = [0.0, 0.0, 0.0];
+        }
+    } else {
+        ctrl.platform_velocity = [0.0, 0.0, 0.0];
+    }
+
     ctrl.is_grounded = false;
     ctrl.ground_normal = [0.0, 1.0, 0.0];
+    ctrl.ground_entity_id = None;
 
     let horiz_len = Vec3::new(vel.x, 0.0, vel.z).length() * dt;
     let vert_len = (vel.y * dt).abs();
@@ -90,6 +176,7 @@ pub fn move_and_slide_3d(
     let substeps = ((horiz_len.max(vert_len) / max_step).ceil() as u32).clamp(1, 16);
     let sub_dt = dt / substeps as f32;
     let mut any_grounded = false;
+    let mut last_ground_id = None;
 
     for _ in 0..substeps {
         let step_was_grounded = was_grounded || any_grounded;
@@ -107,11 +194,16 @@ pub fn move_and_slide_3d(
                 break;
             }
             let mut moved = false;
-            for &(_, c) in &contacts {
+            for &(bid, is_dyn, c) in &contacts {
                 let push_dir = -c.normal.normalize_or_zero();
+                if is_dyn {
+                    record_push(out_pushes, bid, vel, c, ctrl.push_force, sub_dt);
+                }
                 if push_dir.y >= min_ground_ny && vel.y <= 0.05 {
                     ctrl.is_grounded = true;
                     ctrl.ground_normal = push_dir.to_array();
+                    ctrl.ground_entity_id = Some(bid);
+                    last_ground_id = Some(bid);
                 } else if push_dir.y < min_ground_ny {
                     blocked_horiz = true;
                 }
@@ -146,7 +238,7 @@ pub fn move_and_slide_3d(
                     if sc.is_empty() {
                         break;
                     }
-                    for &(_, c) in &sc {
+                    for &(_, _, c) in &sc {
                         stepped += (-c.normal.normalize_or_zero()) * c.depth;
                     }
                 }
@@ -163,13 +255,15 @@ pub fn move_and_slide_3d(
                     }
                     let mut settled = probe;
                     let mut hit_ground = false;
-                    for (_, c) in down_hits {
+                    for (bid, _, c) in down_hits {
                         let push_dir = -c.normal.normalize_or_zero();
                         settled += push_dir * c.depth;
                         if push_dir.y >= min_ground_ny && vel.y <= 0.05 {
                             hit_ground = true;
                             ctrl.is_grounded = true;
                             ctrl.ground_normal = push_dir.to_array();
+                            ctrl.ground_entity_id = Some(bid);
+                            last_ground_id = Some(bid);
                         }
                     }
                     grounded_step = settled;
@@ -189,6 +283,7 @@ pub fn move_and_slide_3d(
 
         if vel.y > 0.05 {
             ctrl.is_grounded = false;
+            ctrl.ground_entity_id = None;
         }
         pos = target + vert_disp;
         for _ in 0..4 {
@@ -197,11 +292,16 @@ pub fn move_and_slide_3d(
                 break;
             }
             let mut moved = false;
-            for &(_, c) in &contacts {
+            for &(bid, is_dyn, c) in &contacts {
                 let push_dir = -c.normal.normalize_or_zero();
+                if is_dyn {
+                    record_push(out_pushes, bid, vel, c, ctrl.push_force, sub_dt);
+                }
                 if push_dir.y >= min_ground_ny {
                     ctrl.is_grounded = true;
                     ctrl.ground_normal = push_dir.to_array();
+                    ctrl.ground_entity_id = Some(bid);
+                    last_ground_id = Some(bid);
                 }
                 if c.depth > 1e-4 {
                     pos += push_dir * c.depth;
@@ -222,16 +322,34 @@ pub fn move_and_slide_3d(
     if !ctrl.is_grounded && (was_grounded || any_grounded) && vel.y <= 0.05 && ctrl.ground_snap > 0.005 {
         let snap_probe = pos - Vec3::Y * ctrl.ground_snap;
         let contacts = capsule_contact_at(snap_probe, r, hh, self_id, layer, mask, bodies, trimeshes);
-        for (_, c) in contacts {
+        for (bid, _, c) in contacts {
             let push_dir = -c.normal.normalize_or_zero();
             if push_dir.y >= min_ground_ny {
                 pos = snap_probe + push_dir * c.depth;
                 vel.y = 0.0;
                 ctrl.is_grounded = true;
                 ctrl.ground_normal = push_dir.to_array();
+                ctrl.ground_entity_id = Some(bid);
+                last_ground_id = Some(bid);
                 break;
             }
         }
+    }
+
+    if ctrl.is_grounded {
+        ctrl.ground_entity_id = ctrl.ground_entity_id.or(last_ground_id);
+        if let Some(gid) = ctrl.ground_entity_id
+            && let Some(g) = bodies.iter().find(|b| b.id == gid)
+        {
+            ctrl.platform_velocity = if g.is_kinematic {
+                g.vel.to_array()
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+        }
+    } else {
+        ctrl.ground_entity_id = None;
+        ctrl.platform_velocity = [0.0, 0.0, 0.0];
     }
 
     (pos, vel)

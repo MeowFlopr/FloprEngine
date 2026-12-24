@@ -1,0 +1,9 @@
+(
+    api_version: 1,
+    id: "marker_tools",
+    name: "Marker Tools",
+    version: "1.0.0",
+    description: "A 2D waypoint prefab and small Rhai helper.",
+    prefabs: {"waypoint": "waypoint.ron"},
+    modules: {"labels": "labels.rhai"},
+)

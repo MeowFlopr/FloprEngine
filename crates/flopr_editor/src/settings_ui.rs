@@ -1,5 +1,6 @@
 use crate::config::{
-    AccentPreset, EditorSettings, UiThemeStyle, open_in_file_manager, pick_folder_dialog,
+    AccentPreset, EditorSettings, ExperienceMode, UiThemeStyle, open_in_file_manager,
+    pick_folder_dialog,
 };
 use crate::icon::Icon;
 use crate::locale::{Language, tr};
@@ -8,7 +9,7 @@ use crate::theme::{
     paint_glass_sheen, spring_scalar, with_alpha,
 };
 use egui::{Color32, CornerRadius, Rect, RichText, Stroke, StrokeKind, Vec2};
-use flopr_core::{ProjectConfig, StartupLogoMode, ViewMode};
+use flopr_core::{ProjectConfig, StartupAnimationStyle, StartupLogoMode, ViewMode};
 use flopr_mcp::EngineRuntime;
 use std::path::PathBuf;
 
@@ -79,16 +80,16 @@ impl Default for ExportModalState {
 fn settings_section_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     let p = theme::palette();
     egui::Frame::new()
-        .fill(p.panel)
+        .fill(p.content_surface)
         .stroke(Stroke::new(
             1.0,
-            if p.is_glass() {
-                p.glass_rim
+            if p.is_pro_studio() {
+                p.border
             } else {
-                with_alpha(p.border, 115)
+                with_alpha(p.border, 125)
             },
         ))
-        .corner_radius(if p.is_glass() { 18 } else { 16 })
+        .corner_radius(if p.is_pro_studio() { 8 } else { 16 })
         .inner_margin(15)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -146,26 +147,72 @@ fn draw_theme_style_card(
         match style {
             UiThemeStyle::Material3Expressive => {
                 ui.painter()
-                    .rect_filled(preview, CornerRadius::same(10), Color32::from_rgb(18, 20, 24));
-                let rail = Rect::from_min_size(preview.min + Vec2::new(4.0, 4.0), Vec2::new(28.0, 40.0));
+                    .rect_filled(preview, CornerRadius::same(10), Color32::from_rgb(13, 15, 20));
+                let rail = Rect::from_min_size(preview.min + Vec2::new(4.0, 4.0), Vec2::new(24.0, 40.0));
                 ui.painter()
-                    .rect_filled(rail, CornerRadius::same(7), Color32::from_rgb(31, 35, 42));
-                let pill = Rect::from_min_size(rail.min + Vec2::new(4.0, 6.0), Vec2::new(20.0, 8.0));
+                    .rect_filled(rail, CornerRadius::same(8), Color32::from_rgb(24, 28, 36));
+                let pill = Rect::from_min_size(rail.min + Vec2::new(3.5, 6.0), Vec2::new(17.0, 8.0));
                 ui.painter().rect_filled(pill, CornerRadius::same(4), accent);
-                let main = Rect::from_min_size(
-                    egui::pos2(rail.right() + 5.0, preview.top() + 4.0),
-                    Vec2::new(preview.width() - 41.0, 40.0),
-                );
-                ui.painter()
-                    .rect_filled(main, CornerRadius::same(8), Color32::from_rgb(28, 31, 38));
+                let g_x = rail.right() + 5.0;
+                let g_w = (preview.width() - 37.0).max(20.0);
+                for idx in 0..2 {
+                    let r = Rect::from_min_size(
+                        egui::pos2(g_x, preview.top() + 5.0 + idx as f32 * 13.0),
+                        Vec2::new(g_w, 11.0),
+                    );
+                    let cr = if idx == 0 {
+                        CornerRadius { nw: 7, ne: 7, sw: 2, se: 2 }
+                    } else {
+                        CornerRadius { nw: 2, ne: 2, sw: 7, se: 7 }
+                    };
+                    ui.painter().rect_filled(r, cr, Color32::from_rgb(31, 36, 46));
+                }
                 let cta = Rect::from_min_size(
-                    main.max - Vec2::new(34.0, 14.0),
-                    Vec2::new(28.0, 10.0),
+                    preview.max - Vec2::new(32.0, 14.0),
+                    Vec2::new(26.0, 9.0),
                 );
-                ui.painter().rect_filled(cta, CornerRadius::same(5), accent);
+                ui.painter().rect_filled(cta, CornerRadius::same(4), accent);
             }
             UiThemeStyle::LiquidGlass => {
                 crate::glass::paint_preview(ui.painter(), preview, accent);
+            }
+            UiThemeStyle::ProStudio => {
+                ui.painter()
+                    .rect_filled(preview, CornerRadius::same(5), Color32::from_rgb(9, 10, 12));
+                let side = Rect::from_min_size(preview.min + Vec2::new(3.0, 3.0), Vec2::new(24.0, 42.0));
+                ui.painter().rect(
+                    side,
+                    CornerRadius::same(3),
+                    Color32::from_rgb(16, 18, 21),
+                    Stroke::new(1.0, Color32::from_rgb(42, 46, 56)),
+                    StrokeKind::Inside,
+                );
+                let main = Rect::from_min_size(
+                    egui::pos2(side.right() + 3.0, preview.top() + 3.0),
+                    Vec2::new((preview.width() - 33.0).max(20.0), 42.0),
+                );
+                ui.painter().rect(
+                    main,
+                    CornerRadius::same(3),
+                    Color32::from_rgb(22, 24, 29),
+                    Stroke::new(1.0, Color32::from_rgb(42, 46, 56)),
+                    StrokeKind::Inside,
+                );
+                let hdr = Rect::from_min_size(main.min, Vec2::new(main.width(), 10.0));
+                ui.painter()
+                    .rect_filled(hdr, CornerRadius::same(2), Color32::from_rgb(29, 32, 39));
+                let accent_bar = Rect::from_min_size(
+                    main.min + Vec2::new(4.0, 15.0),
+                    Vec2::new(22.0, 3.0),
+                );
+                ui.painter().rect_filled(accent_bar, CornerRadius::same(1), lerp_color(accent, Color32::from_rgb(104, 156, 224), 0.35));
+                for row in 0..2 {
+                    let line = Rect::from_min_size(
+                        main.min + Vec2::new(4.0, 23.0 + row as f32 * 7.0),
+                        Vec2::new((main.width() - 10.0).max(10.0), 2.5),
+                    );
+                    ui.painter().rect_filled(line, CornerRadius::same(1), Color32::from_rgb(56, 62, 74));
+                }
             }
         }
         paint_glass_sheen(ui.painter(), rect, 14);
@@ -221,25 +268,44 @@ pub fn draw_editor_settings_body(ui: &mut egui::Ui, settings: &mut EditorSetting
     });
     ui.add_space(10.0);
 
+    settings_section_card(ui, tr("Workspace"), |ui| {
+        ui.label(RichText::new(tr("Experience Mode")).small().color(p.muted));
+        ui.add_space(4.0);
+        let mode_items = ExperienceMode::ALL.map(|m| (m, m.label()));
+        changed |= theme::draw_segmented_group(
+            ui,
+            "editor_experience_mode_pick",
+            &mut settings.experience_mode,
+            &mode_items,
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(settings.experience_mode.subtitle()))
+                .small()
+                .color(p.muted),
+        );
+    });
+    ui.add_space(10.0);
+
     settings_section_card(ui, tr("Appearance & Theme"), |ui| {
         ui.label(RichText::new(tr("Design Style")).small().color(p.muted));
         ui.add_space(4.0);
-        let gap = 10.0;
-        let card_w = ((ui.available_width() - gap) * 0.5).max(175.0);
+        let gap = 8.0;
+        let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(122.0);
         let accent_col = Color32::from_rgb(
             settings.resolved_accent()[0],
             settings.resolved_accent()[1],
             settings.resolved_accent()[2],
         );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
             for style in UiThemeStyle::ALL {
                 if draw_theme_style_card(
                     ui,
                     style,
                     settings.ui_theme == style,
                     accent_col,
-                    Vec2::new(card_w, 118.0),
+                    Vec2::new(card_w, 124.0),
                 ) {
                     settings.ui_theme = style;
                     changed = true;
@@ -352,58 +418,71 @@ pub fn draw_editor_settings_body(ui: &mut egui::Ui, settings: &mut EditorSetting
 
     ui.add_space(10.0);
     settings_section_card(ui, tr("Editor Behavior"), |ui| {
-        changed |= draw_pill_switch(
-            ui,
-            &mut settings.startup_animation,
-            "Show startup & loading animations",
-        )
-        .changed();
-        ui.add_space(4.0);
-        changed |= draw_pill_switch(
-            ui,
-            &mut settings.mcp_notifications,
-            "Show AI agent project notifications",
-        )
-        .changed();
-        ui.add_space(4.0);
-        changed |= draw_pill_switch(
-            ui,
-            &mut settings.auto_save_on_play,
-            "Auto-save scene before Play",
-        )
-        .changed();
-        ui.add_space(4.0);
-        changed |= draw_pill_switch(
-            ui,
-            &mut settings.default_show_grid,
-            "Show scene grid by default",
-        )
-        .changed();
-        ui.add_space(4.0);
-        changed |= draw_pill_switch(
-            ui,
-            &mut settings.default_show_colliders,
-            "Show 2D colliders by default",
-        )
-        .changed();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            changed |= draw_pill_switch(
-                ui,
-                &mut settings.default_snap,
-                "Snap to grid by default",
-            )
-            .changed();
-            ui.add_space(8.0);
-            changed |= ui
-                .add(
-                    egui::DragValue::new(&mut settings.default_snap_size)
-                        .speed(1.0)
-                        .range(1.0..=256.0)
-                        .prefix(tr("Step ")),
-                )
-                .changed();
-        });
+        let row_changed = std::cell::Cell::new(false);
+        let mut s_anim = settings.startup_animation;
+        let mut s_mcp = settings.mcp_notifications;
+        let mut s_autosave = settings.auto_save_on_play;
+        let mut s_grid = settings.default_show_grid;
+        let mut s_col = settings.default_show_colliders;
+        let mut s_snap = settings.default_snap;
+        let mut s_snap_sz = settings.default_snap_size;
+        {
+            let mut rows: Vec<Box<dyn FnOnce(&mut egui::Ui) + '_>> = vec![
+                Box::new(|ui| {
+                    if draw_pill_switch(ui, &mut s_anim, "Show startup & loading animations").changed() {
+                        row_changed.set(true);
+                    }
+                }),
+                Box::new(|ui| {
+                    if draw_pill_switch(ui, &mut s_mcp, "Show AI agent project notifications").changed() {
+                        row_changed.set(true);
+                    }
+                }),
+                Box::new(|ui| {
+                    if draw_pill_switch(ui, &mut s_autosave, "Auto-save scene before Play").changed() {
+                        row_changed.set(true);
+                    }
+                }),
+                Box::new(|ui| {
+                    if draw_pill_switch(ui, &mut s_grid, "Show scene grid by default").changed() {
+                        row_changed.set(true);
+                    }
+                }),
+                Box::new(|ui| {
+                    if draw_pill_switch(ui, &mut s_col, "Show 2D colliders by default").changed() {
+                        row_changed.set(true);
+                    }
+                }),
+                Box::new(|ui| {
+                    ui.horizontal(|ui| {
+                        if draw_pill_switch(ui, &mut s_snap, "Snap to grid by default").changed() {
+                            row_changed.set(true);
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut s_snap_sz)
+                                    .speed(1.0)
+                                    .range(1.0..=256.0)
+                                    .prefix(tr("Step ")),
+                            )
+                            .changed()
+                        {
+                            row_changed.set(true);
+                        }
+                    });
+                }),
+            ];
+            theme::containment_group(ui, "editor_behavior_group", &mut rows);
+        }
+        changed |= row_changed.get();
+        settings.startup_animation = s_anim;
+        settings.mcp_notifications = s_mcp;
+        settings.auto_save_on_play = s_autosave;
+        settings.default_show_grid = s_grid;
+        settings.default_show_colliders = s_col;
+        settings.default_snap = s_snap;
+        settings.default_snap_size = s_snap_sz;
     });
 
     ui.add_space(10.0);
@@ -487,6 +566,19 @@ pub fn draw_project_settings_window(
                 ui.horizontal(|ui| {
                     ui.label(tr("Project Name:"));
                     ui.text_edit_singleline(&mut config.name);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("App Icon:");
+                    let mut icon_str = config.icon_path.clone().unwrap_or_default();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut icon_str)
+                                .hint_text("optional assets/textures/icon.png"),
+                        )
+                        .changed()
+                    {
+                        config.icon_path = (!icon_str.trim().is_empty()).then_some(icon_str);
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label(tr("Start Scene:"));
@@ -652,6 +744,29 @@ pub fn draw_project_settings_window(
                         &mut config.startup.logo_mode,
                         StartupLogoMode::None,
                         "None",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("Animation:"));
+                    ui.selectable_value(
+                        &mut config.startup.animation_style,
+                        StartupAnimationStyle::MorphingEmblem,
+                        tr("Morphing Emblem"),
+                    );
+                    ui.selectable_value(
+                        &mut config.startup.animation_style,
+                        StartupAnimationStyle::MinimalSweep,
+                        tr("Minimal Sweep"),
+                    );
+                    ui.selectable_value(
+                        &mut config.startup.animation_style,
+                        StartupAnimationStyle::CinematicFade,
+                        tr("Cinematic Fade"),
+                    );
+                    ui.selectable_value(
+                        &mut config.startup.animation_style,
+                        StartupAnimationStyle::None,
+                        tr("None"),
                     );
                 });
                 if config.startup.logo_mode == StartupLogoMode::CustomImage {
@@ -914,6 +1029,13 @@ pub fn draw_export_window(
                         let packed = res.result["packed"].as_bool().unwrap_or(false);
                         let out_target = res.result["target"].as_str().unwrap_or("native");
                         state.last_exported_path = Some(PathBuf::from(&exported_dir));
+                        if out_target == "native" && !bundled {
+                            let reason = res.result["player_message"].as_str()
+                                .unwrap_or("Game data only. Player unavailable.");
+                            state.last_result = None;
+                            state.last_error = Some(format!("{reason} Data saved to {exported_dir}"));
+                            return;
+                        }
                         state.last_error = None;
                         state.last_result = Some(if out_target == "android" {
                             let bytes = res.result["pack_bytes"].as_u64().unwrap_or(0);
@@ -935,20 +1057,32 @@ pub fn draw_export_window(
                             }
                         } else if out_target == "wasm" {
                             let bytes = res.result["pack_bytes"].as_u64().unwrap_or(0);
-                            format!(
-                                "[OK] Exported WASM web bundle ({files_copied} packed files, {bytes} bytes game.fpk + index.html + wasm_loader.js) at {exported_dir}"
-                            )
+                            if bundled {
+                                format!(
+                                    "[OK] Exported playable WASM web bundle ({files_copied} packed files, {bytes} bytes game.fpk + index.html + flopr_player.js + wasm) at {exported_dir}"
+                                )
+                            } else {
+                                let note = res.result["player_message"]
+                                    .as_str()
+                                    .unwrap_or("WASM player runtime unavailable");
+                                format!(
+                                    "[OK] Exported WASM data bundle ({files_copied} packed files, {bytes} bytes game.fpk) at {exported_dir} - {note}"
+                                )
+                            }
                         } else if packed {
                             let bytes = res.result["pack_bytes"].as_u64().unwrap_or(0);
+                            let exe = res.result["exe_name"].as_str().unwrap_or("flopr_player");
                             format!(
-                                "[OK] Packed {files_copied} files into game.fpk ({bytes} bytes) at {exported_dir} (flopr_player bundled: {bundled})"
+                                "[OK] Packed {files_copied} files into game.fpk ({bytes} bytes) at {exported_dir} ({exe} bundled: {bundled})"
                             )
                         } else {
+                            let exe = res.result["exe_name"].as_str().unwrap_or("flopr_player");
                             format!(
-                                "[OK] Exported {files_copied} files to {exported_dir} (flopr_player bundled: {bundled})"
+                                "[OK] Exported {files_copied} files to {exported_dir} ({exe} bundled: {bundled})"
                             )
                         });
                     } else {
+                        state.last_exported_path = None;
                         state.last_result = None;
                         state.last_error = res.error;
                     }

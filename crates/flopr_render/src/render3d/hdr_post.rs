@@ -1,5 +1,6 @@
 use crate::render3d::dof::DofPass;
 use crate::render3d::outline::MSAA_SAMPLE_COUNT;
+use crate::render3d::post_aa::FxaaPass;
 use crate::types::srgb_rgba_to_linear;
 use bytemuck::{Pod, Zeroable};
 use flopr_core::{Environment3D, PostProcessSettings, TonemapMode3D};
@@ -90,6 +91,7 @@ pub(crate) struct HdrPostPass {
     tonemap_pipe: wgpu::RenderPipeline,
     tonemap_uniform: wgpu::Buffer,
     dof_pass: DofPass,
+    fxaa_pass: FxaaPass,
 }
 
 impl HdrPostPass {
@@ -310,6 +312,7 @@ impl HdrPostPass {
             tonemap_pipe,
             tonemap_uniform,
             dof_pass: DofPass::new(device),
+            fxaa_pass: FxaaPass::new(device, target_format),
         }
     }
 
@@ -632,8 +635,124 @@ impl HdrPostPass {
             ],
         });
 
+        let tonemap_dest = if env.fxaa_enabled {
+            self.fxaa_pass.ensure_intermediate(device, w, h)
+        } else {
+            target_view
+        };
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("flopr_3d_tonemap_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: tonemap_dest,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            rpass.set_pipeline(&self.tonemap_pipe);
+            rpass.set_bind_group(0, &tm_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        if env.fxaa_enabled {
+            self.fxaa_pass.render(queue, encoder, target_view, w, h);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_simple_tonemap(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        env: &Environment3D,
+        time_sec: f32,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let tm_mode = match env.tonemap {
+            TonemapMode3D::Aces => 0.0,
+            TonemapMode3D::Reinhard => 1.0,
+            TonemapMode3D::None => 2.0,
+            TonemapMode3D::AgX => 3.0,
+            TonemapMode3D::Neutral => 4.0,
+        };
+        let tm_u = TonemapUniform {
+            texel_size: [1.0 / w as f32, 1.0 / h as f32],
+            bloom_intensity: 0.0,
+            vignette: 0.0,
+            chromatic_aberration: 0.0,
+            exposure: env.exposure.max(0.05),
+            tonemap_mode: tm_mode,
+            _pad: 0.0,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            grade_params: [
+                env.grade_temperature.clamp(-1.0, 1.0),
+                env.grade_tint.clamp(-1.0, 1.0),
+                env.grade_saturation.clamp(0.0, 3.0),
+                env.grade_contrast.clamp(0.2, 3.0),
+            ],
+            grade_lift: [
+                env.grade_lift[0].clamp(-0.5, 0.5),
+                env.grade_lift[1].clamp(-0.5, 0.5),
+                env.grade_lift[2].clamp(-0.5, 0.5),
+                0.0,
+            ],
+            grade_gamma: [
+                env.grade_gamma[0].clamp(0.2, 3.0),
+                env.grade_gamma[1].clamp(0.2, 3.0),
+                env.grade_gamma[2].clamp(0.2, 3.0),
+                time_sec,
+            ],
+            grade_gain: [
+                env.grade_gain[0].clamp(0.0, 3.0),
+                env.grade_gain[1].clamp(0.0, 3.0),
+                env.grade_gain[2].clamp(0.0, 3.0),
+                0.0,
+            ],
+        };
+        queue.write_buffer(&self.tonemap_uniform, 0, bytemuck::bytes_of(&tm_u));
+
+        let tm_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flopr_rtt_tonemap_bg"),
+            layout: &self.tonemap_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.tonemap_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(hdr_view),
+                },
+            ],
+        });
+
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("flopr_3d_tonemap_pass"),
+            label: Some("flopr_3d_rtt_tonemap_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
                 depth_slice: None,

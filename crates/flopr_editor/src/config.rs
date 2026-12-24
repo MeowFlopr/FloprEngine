@@ -36,26 +36,61 @@ fn default_custom_accent() -> [u8; 3] {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum UiThemeStyle {
+pub enum ExperienceMode {
+    VibeCoder,
     #[default]
-    Material3Expressive,
-    LiquidGlass,
+    Standard,
+    Expert,
 }
 
-impl UiThemeStyle {
-    pub const ALL: [Self; 2] = [Self::Material3Expressive, Self::LiquidGlass];
+impl ExperienceMode {
+    pub const ALL: [Self; 3] = [Self::VibeCoder, Self::Standard, Self::Expert];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Material3Expressive => "Material 3 Expressive",
-            Self::LiquidGlass => "Liquid Glass",
+            Self::VibeCoder => "Vibe Coder",
+            Self::Standard => "Standard",
+            Self::Expert => "Expert",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Material3Expressive => "Tonal surfaces, pill controls & spring shape morphing",
-            Self::LiquidGlass => "Translucent frosted panels, specular rims & floating pills",
+            Self::VibeCoder => "Focused viewport, essential controls & AI-first workflow",
+            Self::Standard => "Balanced indie workspace with collapsible advanced settings",
+            Self::Expert => "Full IDE with all technical panels and low-level parameters",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiThemeStyle {
+    #[default]
+    Material3Expressive,
+    LiquidGlass,
+    ProStudio,
+}
+
+impl UiThemeStyle {
+    pub const ALL: [Self; 3] = [
+        Self::Material3Expressive,
+        Self::LiquidGlass,
+        Self::ProStudio,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Material3Expressive => "Material 3 Expressive",
+            Self::LiquidGlass => "Liquid Glass",
+            Self::ProStudio => "Pro Studio",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Material3Expressive => "Tonal surfaces, containment groups & spring morphing",
+            Self::LiquidGlass => "Solid content layers with refractive floating navigation",
+            Self::ProStudio => "Neutral precision dark ladder with crisp hairline borders",
         }
     }
 }
@@ -134,6 +169,8 @@ pub struct EditorSettings {
     #[serde(default)]
     pub ui_theme: UiThemeStyle,
     #[serde(default)]
+    pub experience_mode: ExperienceMode,
+    #[serde(default)]
     pub accent_preset: AccentPreset,
     #[serde(default = "default_custom_accent")]
     pub custom_accent: [u8; 3],
@@ -144,6 +181,8 @@ pub struct EditorSettings {
     #[cfg(windows)]
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    #[serde(skip)]
+    removed_recents: BTreeSet<String>,
 }
 
 impl Default for EditorSettings {
@@ -161,12 +200,14 @@ impl Default for EditorSettings {
             startup_animation: true,
             mcp_notifications: true,
             ui_theme: UiThemeStyle::Material3Expressive,
+            experience_mode: ExperienceMode::Standard,
             accent_preset: AccentPreset::MineralTeal,
             custom_accent: default_custom_accent(),
             playful_motion: true,
             language: Language::default(),
             #[cfg(windows)]
             check_updates: true,
+            removed_recents: BTreeSet::new(),
         }
     }
 }
@@ -238,6 +279,14 @@ impl EditorSettings {
         PathBuf::from(".flopr_editor_settings.json")
     }
 
+    pub fn preview_cache_dir() -> PathBuf {
+        Self::settings_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("cache")
+            .join("project_previews")
+    }
+
     fn legacy_settings_path() -> Option<PathBuf> {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             return Some(
@@ -281,18 +330,38 @@ impl EditorSettings {
     }
 
     pub fn save(&self) {
-        let path = Self::settings_path();
+        self.save_to_path(&Self::settings_path());
+    }
+
+    pub(crate) fn save_to_path(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(encoded) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, encoded);
+        let disk_recents = fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .map(|s| s.recent_projects)
+            .unwrap_or_default();
+        let mut to_write = self.clone();
+        to_write.recent_projects =
+            merge_recent_projects(&self.recent_projects, &disk_recents, &self.removed_recents, 12);
+        let Ok(encoded) = serde_json::to_string_pretty(&to_write) else {
+            return;
+        };
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!("editor_settings.{}.tmp", std::process::id()));
+        if fs::write(&tmp, encoded).is_err() {
+            return;
+        }
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 
     pub fn record_recent(&mut self, name: String, path: &Path) {
         let norm = normalize_path(path);
         let key = path_dedup_key(&norm);
+        self.removed_recents.remove(&key);
         self.recent_projects
             .retain(|r| path_dedup_key(Path::new(&r.path)) != key);
         self.recent_projects.insert(
@@ -322,6 +391,7 @@ impl EditorSettings {
 
     pub fn remove_recent(&mut self, path: &str) {
         let key = path_dedup_key(Path::new(path));
+        self.removed_recents.insert(key.clone());
         self.recent_projects
             .retain(|r| path_dedup_key(Path::new(&r.path)) != key);
         self.save();
@@ -375,6 +445,32 @@ impl EditorSettings {
 
         out
     }
+}
+
+fn merge_recent_projects(
+    caller: &[RecentProject],
+    disk: &[RecentProject],
+    removed: &BTreeSet<String>,
+    max_len: usize,
+) -> Vec<RecentProject> {
+    let mut out = Vec::with_capacity(caller.len().saturating_add(disk.len()));
+    let mut seen = BTreeSet::new();
+    for item in caller {
+        let key = path_dedup_key(Path::new(&item.path));
+        if seen.insert(key) {
+            out.push(item.clone());
+        }
+    }
+    for item in disk {
+        let key = path_dedup_key(Path::new(&item.path));
+        if !removed.contains(&key) && seen.insert(key) {
+            out.push(item.clone());
+        }
+    }
+    if out.len() > max_len {
+        out.truncate(max_len);
+    }
+    out
 }
 
 fn read_project_entry(dir: &Path, is_recent: bool) -> Option<DiscoveredProject> {
@@ -451,9 +547,6 @@ pub fn save_file_dialog(
     filter_name: &str,
     extensions: &[&str],
 ) -> Option<PathBuf> {
-    if !default_dir.as_os_str().is_empty() && !default_dir.exists() {
-        let _ = fs::create_dir_all(default_dir);
-    }
     let mut dlg = rfd::FileDialog::new().set_file_name(default_name);
     if default_dir.is_dir() {
         dlg = dlg.set_directory(default_dir);
@@ -520,8 +613,67 @@ mod tests {
         let legacy: EditorSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.mcp_notifications);
         assert_eq!(legacy.ui_theme, UiThemeStyle::Material3Expressive);
+        assert_eq!(legacy.experience_mode, ExperienceMode::Standard);
         assert_eq!(legacy.accent_preset, AccentPreset::MineralTeal);
         assert!(legacy.playful_motion);
         assert_eq!(legacy.resolved_accent(), [78, 205, 196]);
+    }
+
+    #[test]
+    fn experience_mode_and_pro_studio_round_trip() {
+        let mut settings = EditorSettings::default();
+        settings.ui_theme = UiThemeStyle::ProStudio;
+        settings.experience_mode = ExperienceMode::VibeCoder;
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let decoded: EditorSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.ui_theme, UiThemeStyle::ProStudio);
+        assert_eq!(decoded.experience_mode, ExperienceMode::VibeCoder);
+
+        settings.experience_mode = ExperienceMode::Expert;
+        let encoded_expert = serde_json::to_string(&settings).unwrap();
+        let decoded_expert: EditorSettings = serde_json::from_str(&encoded_expert).unwrap();
+        assert_eq!(decoded_expert.experience_mode, ExperienceMode::Expert);
+
+        let legacy_no_mode = r#"{"ui_theme":"LiquidGlass","ui_scale":1.1}"#;
+        let parsed: EditorSettings = serde_json::from_str(legacy_no_mode).unwrap();
+        assert_eq!(parsed.ui_theme, UiThemeStyle::LiquidGlass);
+        assert_eq!(parsed.experience_mode, ExperienceMode::Standard);
+    }
+
+    #[test]
+    fn atomic_save_merges_concurrent_recents_and_honors_removals() {
+        let dir = std::env::temp_dir().join(format!(
+            "flopr_editor_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("editor_settings.json");
+
+        let mut win_a = EditorSettings::default();
+        win_a.recent_projects.push(RecentProject {
+            name: String::from("Alpha"),
+            path: String::from("C:/Games/Alpha"),
+        });
+        win_a.recent_projects.push(RecentProject {
+            name: String::from("OldRemoved"),
+            path: String::from("C:/Games/OldRemoved"),
+        });
+        win_a.save_to_path(&path);
+
+        let mut win_b = EditorSettings::default();
+        win_b.recent_projects.push(RecentProject {
+            name: String::from("Beta"),
+            path: String::from("C:/Games/Beta"),
+        });
+        win_b.removed_recents.insert(path_dedup_key(Path::new("C:/Games/OldRemoved")));
+        win_b.save_to_path(&path);
+
+        let loaded: EditorSettings =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let names: Vec<&str> = loaded.recent_projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Beta", "Alpha"]);
+        assert!(!dir.join(format!("editor_settings.{}.tmp", std::process::id())).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

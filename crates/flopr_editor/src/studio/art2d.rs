@@ -1,8 +1,8 @@
 use crate::config::{EditorSettings, save_file_dialog};
 use crate::icon::Icon;
 use crate::locale::tr;
-use crate::theme::{self, draw_primary_button, draw_tonal_button, heading, with_alpha};
-use egui::{Color32, ColorImage, CornerRadius, Rect, RichText, Stroke, TextureHandle, Vec2};
+use crate::theme::{self, draw_primary_button, draw_tonal_button, heading};
+use egui::{Color32, ColorImage, CornerRadius, Rect, RichText, TextureHandle, Vec2};
 use flopr_art::{
     ArtLayer, ArtSpec, BlendMode, ColorStop, CornerRadii, DropShadowSpec, FillStyle, InnerAoSpec,
     OutlineSpec, SdfNode, SdfShape, ShadingMode, SurfaceTexture, render_spec,
@@ -255,58 +255,43 @@ pub fn draw(ui: &mut egui::Ui, state: &mut Art2DStudioState, settings: &EditorSe
     });
 
     ui.add_space(10.0);
-    let avail = ui.available_size();
-    let preview_side = (avail.x * 0.42).clamp(240.0, 420.0);
-    ui.horizontal_top(|ui| {
-        egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, with_alpha(p.border, 120)))
-            .corner_radius(14)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(preview_side);
-                ui.label(heading(tr("Preview"), 14.0));
-                ui.add_space(6.0);
-                let box_sz = preview_side - 24.0;
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::splat(box_sz), egui::Sense::hover());
-                paint_checkerboard(ui.painter(), rect);
-                if let Some(tex) = &state.preview {
-                    let sz = tex.size_vec2();
-                    let scale = (rect.width() / sz.x.max(1.0)).min(rect.height() / sz.y.max(1.0));
-                    let draw_sz = sz * scale;
-                    let draw_rect = Rect::from_center_size(rect.center(), draw_sz);
-                    ui.painter().image(
-                        tex.id(),
-                        draw_rect,
-                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-            });
+    super::preview_layout(ui, |ui, preview_side| {
+        super::preview_panel(ui, Some(preview_side), |ui| {
+            ui.label(heading(tr("Preview"), 14.0));
+            ui.add_space(6.0);
+            let box_sz = ui.available_width();
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::splat(box_sz), egui::Sense::hover());
+            paint_checkerboard(ui.painter(), rect);
+            if let Some(tex) = &state.preview {
+                let sz = tex.size_vec2();
+                let scale = (rect.width() / sz.x.max(1.0)).min(rect.height() / sz.y.max(1.0));
+                let draw_sz = sz * scale;
+                let draw_rect = Rect::from_center_size(rect.center(), draw_sz);
+                ui.painter().image(
+                    tex.id(),
+                    draw_rect,
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        });
 
-        ui.add_space(8.0);
-        egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, with_alpha(p.border, 120)))
-            .corner_radius(14)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_min_width((avail.x - preview_side - 44.0).max(260.0));
-                ui.label(heading(tr("ArtSpec (RON / JSON)"), 14.0));
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("studio_art_spec_scroll")
-                    .max_height((avail.y - 40.0).max(280.0))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut state.spec_text)
-                                .code_editor()
-                                .desired_rows(18)
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
-            });
+        super::preview_panel(ui, None, |ui| {
+            ui.label(heading(tr("ArtSpec (RON / JSON)"), 14.0));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("studio_art_spec_scroll")
+                .max_height(preview_side.max(320.0))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.spec_text)
+                            .code_editor()
+                            .desired_rows(18)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+        });
     });
 }
 

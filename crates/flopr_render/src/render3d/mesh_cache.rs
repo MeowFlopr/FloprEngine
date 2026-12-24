@@ -6,6 +6,8 @@ use flopr_core::{
 };
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
+use std::path::Path;
+use std::time::SystemTime;
 use wgpu::util::DeviceExt;
 
 pub(crate) struct GpuSubmesh {
@@ -37,10 +39,33 @@ pub(crate) struct GpuGltfAsset {
     pub has_node_animations: bool,
 }
 
+type DiskAssetStamp = (Option<SystemTime>, u64);
+
+struct CachedGltfAsset {
+    asset: Option<GpuGltfAsset>,
+    stamp: Option<DiskAssetStamp>,
+    proc_version: Option<u64>,
+}
+
+fn disk_asset_stamp(world: &EngineWorld, key: &str) -> Option<DiskAssetStamp> {
+    if world.asset_pack.is_some() {
+        return None;
+    }
+    let p = Path::new(key);
+    let target = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        world.project_root.as_ref()?.join(p)
+    };
+    let meta = std::fs::metadata(target).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 pub(crate) struct Mesh3DCache {
     primitives: HashMap<u8, GpuSubmesh>,
-    assets: HashMap<String, Option<GpuGltfAsset>>,
+    assets: HashMap<String, CachedGltfAsset>,
     terrains: HashMap<u64, GpuSubmesh>,
+    billboard_quad: Option<GpuSubmesh>,
 }
 
 impl Default for Mesh3DCache {
@@ -49,6 +74,7 @@ impl Default for Mesh3DCache {
             primitives: HashMap::new(),
             assets: HashMap::new(),
             terrains: HashMap::new(),
+            billboard_quad: None,
         }
     }
 }
@@ -210,21 +236,107 @@ impl Mesh3DCache {
         self.primitives.get(&key)
     }
 
+    pub fn get_or_build_billboard_quad(&mut self, device: &wgpu::Device) -> &GpuSubmesh {
+        self.billboard_quad.get_or_insert_with(|| {
+            let v = |position: [f32; 3], uv: [f32; 2]| Vertex3DGpu {
+                position,
+                normal: [0.0, 0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                uv,
+                color: [1.0, 1.0, 1.0, 1.0],
+                joints: [0; 4],
+                weights: [0.0; 4],
+                outline_normal: [0.0, 0.0, 1.0],
+            };
+            let verts = [
+                v([-0.5, -0.5, 0.0], [0.0, 1.0]),
+                v([0.5, -0.5, 0.0], [1.0, 1.0]),
+                v([0.5, 0.5, 0.0], [1.0, 0.0]),
+                v([-0.5, 0.5, 0.0], [0.0, 0.0]),
+            ];
+            let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("billboard_quad_vb"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("billboard_quad_ib"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            GpuSubmesh {
+                vertex_buffer,
+                index_buffer,
+                index_count: 6,
+                aabb_min: [-0.5, -0.5, -0.01],
+                aabb_max: [0.5, 0.5, 0.01],
+                material_index: None,
+            }
+        })
+    }
+
+    pub fn get_billboard_quad(&self) -> Option<&GpuSubmesh> {
+        self.billboard_quad.as_ref()
+    }
+
+    /// Loads or reloads a `.glb`/`.gltf` asset from `world` when missing or changed on disk.
+    ///
+    /// Returns `true` when an existing cached entry was replaced or invalidated so callers
+    /// can drop dependent embedded textures and bind groups.
     pub fn ensure_asset_loaded(
         &mut self,
         device: &wgpu::Device,
         world: &EngineWorld,
         asset_path: &str,
-    ) {
+    ) -> bool {
         let key = asset_path.trim().to_string();
-        if key.is_empty() || self.assets.contains_key(&key) {
-            return;
+        if key.is_empty() {
+            return false;
         }
-        let Ok(bytes) = world.read_project_bytes(&key) else {
-            self.assets.insert(key, None);
-            return;
+        if let Some(proc_key) = key.strip_prefix("proc:") {
+            let proc_version = world.proc_mesh_version_for(proc_key);
+            if let Some(cached) = self.assets.get(&key)
+                && cached.proc_version == proc_version
+            {
+                return false;
+            }
+            let was_present = self.assets.contains_key(&key);
+            let asset = world
+                .get_proc_mesh_3d(proc_key)
+                .filter(|data| !data.vertices.is_empty() && !data.indices.is_empty())
+                .map(|data| upload_proc_mesh_asset(device, data, &key));
+            self.assets.insert(
+                key,
+                CachedGltfAsset {
+                    asset,
+                    stamp: None,
+                    proc_version,
+                },
+            );
+            return was_present;
+        }
+        let stamp = disk_asset_stamp(world, &key);
+        let was_present = if let Some(cached) = self.assets.get(&key) {
+            if world.asset_pack.is_some() || cached.stamp == stamp {
+                return false;
+            }
+            true
+        } else {
+            false
         };
-        let parent_rel = std::path::Path::new(&key)
+        let Ok(bytes) = world.read_project_bytes(&key) else {
+            self.assets.insert(
+                key,
+                CachedGltfAsset {
+                    asset: None,
+                    stamp,
+                    proc_version: None,
+                },
+            );
+            return was_present;
+        };
+        let parent_rel = Path::new(&key)
             .parent()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
@@ -237,15 +349,51 @@ impl Mesh3DCache {
             world.read_project_bytes(&rel).ok()
         };
         let Ok(parsed) = parse_gltf_bytes(&bytes, Some(&resolver)) else {
-            self.assets.insert(key, None);
-            return;
+            self.assets.insert(
+                key,
+                CachedGltfAsset {
+                    asset: None,
+                    stamp,
+                    proc_version: None,
+                },
+            );
+            return was_present;
         };
         let gpu_asset = upload_gltf_asset(device, parsed, &key);
-        self.assets.insert(key, Some(gpu_asset));
+        self.assets.insert(
+            key,
+            CachedGltfAsset {
+                asset: Some(gpu_asset),
+                stamp,
+                proc_version: None,
+            },
+        );
+        was_present
     }
 
     pub fn get_asset(&self, asset_path: &str) -> Option<&GpuGltfAsset> {
-        self.assets.get(asset_path.trim()).and_then(|o| o.as_ref())
+        self.assets.get(asset_path.trim()).and_then(|o| o.asset.as_ref())
+    }
+}
+
+fn upload_proc_mesh_asset(device: &wgpu::Device, data: &MeshData3D, label: &str) -> GpuGltfAsset {
+    let sub = upload_mesh_data(device, data, None, label);
+    GpuGltfAsset {
+        submeshes: vec![vec![sub]],
+        materials: Vec::new(),
+        textures: Vec::new(),
+        skeletons: Vec::new(),
+        animations: Vec::new(),
+        node_draws: vec![GpuGltfNodeDraw {
+            mesh_index: 0,
+            node_index: None,
+            local_matrix: Mat4::IDENTITY,
+            skin_index: None,
+        }],
+        node_rest_poses: Vec::new(),
+        node_names: Vec::new(),
+        rest_node_globals: Vec::new(),
+        has_node_animations: false,
     }
 }
 

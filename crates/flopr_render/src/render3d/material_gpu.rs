@@ -3,11 +3,46 @@ use crate::render3d::types::Material3DUniform;
 use crate::types::srgb_rgba_to_linear;
 use flopr_core::{
     AlphaMode3D, AssetPack, GltfMaterialEntry, GltfTextureBytes, Material3D, MaterialPattern3D,
+    generate_surface_preset_maps,
+    resolve_asset_submesh_material_indexed as core_resolve_asset_submesh_material_indexed,
 };
+#[cfg(test)]
+use flopr_core::merge_gltf_material as core_merge_gltf_material;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use wgpu::util::DeviceExt;
+
+const EMBEDDED_TEXTURE_POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct EmbeddedTexturePool {
+    variants: [HashMap<Box<[u8]>, wgpu::TextureView>; 4],
+    bytes: usize,
+}
+
+impl EmbeddedTexturePool {
+    fn get_or_upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bytes: &[u8],
+        srgb: bool,
+        is_normal: bool,
+        label: &str,
+    ) -> Option<wgpu::TextureView> {
+        let variants = &mut self.variants[usize::from(srgb) | (usize::from(is_normal) << 1)];
+        if let Some(view) = variants.get(bytes) {
+            return Some(view.clone());
+        }
+        let view = upload_texture_bytes(device, queue, bytes, srgb, is_normal, label)?;
+        if bytes.len() <= EMBEDDED_TEXTURE_POOL_MAX_BYTES - self.bytes {
+            variants.insert(bytes.into(), view.clone());
+            self.bytes += bytes.len();
+        }
+        Some(view)
+    }
+}
 
 pub(crate) struct MaterialGpuCache {
     pub bind_group_layout: wgpu::BindGroupLayout,
@@ -18,6 +53,7 @@ pub(crate) struct MaterialGpuCache {
     white_linear_view: wgpu::TextureView,
     black_srgb_view: wgpu::TextureView,
     loaded_textures: HashMap<(String, bool, bool), Option<wgpu::TextureView>>,
+    embedded_texture_pool: EmbeddedTexturePool,
     bind_group_cache: HashMap<u64, wgpu::BindGroup>,
     default_bind_group: Option<wgpu::BindGroup>,
 }
@@ -64,6 +100,22 @@ fn hash_material_key(
     fnv1a_bytes(&mut h, mat.pattern.as_str().as_bytes());
     fnv1a_bytes(&mut h, &mat.pattern_scale.to_bits().to_le_bytes());
     fnv1a_bytes(&mut h, &mat.pattern_strength.to_bits().to_le_bytes());
+    if let Some([tw, th]) = mat.tile_size_m {
+        fnv1a_bytes(&mut h, &[1]);
+        fnv1a_bytes(&mut h, &tw.to_bits().to_le_bytes());
+        fnv1a_bytes(&mut h, &th.to_bits().to_le_bytes());
+    } else {
+        fnv1a_bytes(&mut h, &[0]);
+    }
+    fnv1a_bytes(&mut h, &[mat.triplanar as u8]);
+    if let Some(ref sp) = mat.surface_preset {
+        fnv1a_bytes(&mut h, &[1]);
+        fnv1a_bytes(&mut h, sp.trim().as_bytes());
+    } else {
+        fnv1a_bytes(&mut h, &[0]);
+    }
+    fnv1a_bytes(&mut h, &((mat.wetness.clamp(0.0, 1.0) * 100.0).round() as u32).to_le_bytes());
+    fnv1a_bytes(&mut h, &mat.variation_seed.to_le_bytes());
     fnv1a_bytes(&mut h, &mat.diffuse_wrap.to_bits().to_le_bytes());
     fnv1a_bytes(&mut h, &mat.rim_strength.to_bits().to_le_bytes());
     for f in mat.rim_color {
@@ -109,6 +161,15 @@ fn hash_material_key(
         } else {
             fnv1a_bytes(&mut h, &[0]);
         }
+    }
+    if let Some(ref s) = mat.shader {
+        fnv1a_bytes(&mut h, &[1]);
+        fnv1a_bytes(&mut h, s.trim().as_bytes());
+    } else {
+        fnv1a_bytes(&mut h, &[0]);
+    }
+    for f in mat.shader_params {
+        fnv1a_bytes(&mut h, &f.to_bits().to_le_bytes());
     }
     if let Some(ak) = asset_key {
         fnv1a_bytes(&mut h, ak.as_bytes());
@@ -438,6 +499,7 @@ impl MaterialGpuCache {
             white_linear_view,
             black_srgb_view,
             loaded_textures: HashMap::new(),
+            embedded_texture_pool: EmbeddedTexturePool::default(),
             bind_group_cache: HashMap::new(),
             default_bind_group: None,
         };
@@ -457,12 +519,16 @@ impl MaterialGpuCache {
 
     pub fn clear(&mut self) {
         self.loaded_textures.clear();
+        self.embedded_texture_pool = EmbeddedTexturePool::default();
         self.bind_group_cache.clear();
     }
 
     pub fn invalidate(&mut self, path: &str) {
         let trimmed = path.trim();
-        self.loaded_textures.retain(|k, _| k.0 != trimmed);
+        let gltf_prefix = format!("__gltf__:{trimmed}:");
+        self.loaded_textures
+            .retain(|k, _| k.0 != trimmed && !k.0.starts_with(&gltf_prefix));
+        self.embedded_texture_pool = EmbeddedTexturePool::default();
         self.bind_group_cache.clear();
     }
 
@@ -501,6 +567,23 @@ impl MaterialGpuCache {
             .unwrap_or_else(|| self.default_bind_group.as_ref().unwrap())
     }
 
+    pub fn register_virtual_texture(&mut self, key: &str, view: wgpu::TextureView, rebuilt: bool) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let tex_key = (trimmed.to_string(), true, false);
+        let existed = self
+            .loaded_textures
+            .get(&tex_key)
+            .and_then(|o| o.as_ref())
+            .is_some();
+        if !existed || rebuilt {
+            self.loaded_textures.insert(tex_key, Some(view));
+            self.bind_group_cache.clear();
+        }
+    }
+
     fn resolve_project_texture(
         &mut self,
         device: &wgpu::Device,
@@ -514,6 +597,10 @@ impl MaterialGpuCache {
         let trimmed = rel.trim();
         if trimmed.is_empty() {
             return None;
+        }
+        if trimmed.starts_with("rt:") {
+            let key = (trimmed.to_string(), true, false);
+            return self.loaded_textures.get(&key).and_then(|o| o.as_ref());
         }
         let key = (trimmed.to_string(), srgb, is_normal);
         if !self.loaded_textures.contains_key(&key) {
@@ -556,7 +643,9 @@ impl MaterialGpuCache {
                 .get(tex_idx)
                 .filter(|t| !t.bytes.is_empty())
                 .and_then(|t| {
-                    upload_texture_bytes(device, queue, &t.bytes, srgb, is_normal, &key_str)
+                    self.embedded_texture_pool.get_or_upload(
+                        device, queue, &t.bytes, srgb, is_normal, &key_str,
+                    )
                 });
             self.loaded_textures.insert(key.clone(), view);
         }
@@ -618,6 +707,75 @@ impl MaterialGpuCache {
         Some([alb_k, nrm_k, mr_k])
     }
 
+    fn ensure_surface_preset(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset_id: Option<&str>,
+        wetness: f32,
+        seed: u32,
+    ) -> Option<[(String, bool, bool); 4]> {
+        let id = preset_id.map(str::trim).filter(|s| !s.is_empty())?;
+        let wq = (wetness.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let tag = format!("__preset__:{id}:w{wq}:s{seed}");
+        let alb_k = (format!("{tag}:albedo"), true, false);
+        let nrm_k = (format!("{tag}:normal"), false, true);
+        let mr_k = (format!("{tag}:mr"), false, false);
+        let ao_k = (format!("{tag}:ao"), false, false);
+        if !self.loaded_textures.contains_key(&alb_k)
+            || !self.loaded_textures.contains_key(&nrm_k)
+            || !self.loaded_textures.contains_key(&mr_k)
+            || !self.loaded_textures.contains_key(&ao_k)
+        {
+            let set = generate_surface_preset_maps(id, wetness, seed, 256)?;
+            let alb_v = upload_rgba_texture(
+                device,
+                queue,
+                &set.albedo_rgba,
+                set.size,
+                set.size,
+                true,
+                false,
+                &alb_k.0,
+            );
+            let nrm_v = upload_rgba_texture(
+                device,
+                queue,
+                &set.normal_rgba,
+                set.size,
+                set.size,
+                false,
+                true,
+                &nrm_k.0,
+            );
+            let mr_v = upload_rgba_texture(
+                device,
+                queue,
+                &set.mr_rgba,
+                set.size,
+                set.size,
+                false,
+                false,
+                &mr_k.0,
+            );
+            let ao_v = upload_rgba_texture(
+                device,
+                queue,
+                &set.ao_rgba,
+                set.size,
+                set.size,
+                false,
+                false,
+                &ao_k.0,
+            );
+            self.loaded_textures.insert(alb_k.clone(), alb_v);
+            self.loaded_textures.insert(nrm_k.clone(), nrm_v);
+            self.loaded_textures.insert(mr_k.clone(), mr_v);
+            self.loaded_textures.insert(ao_k.clone(), ao_v);
+        }
+        Some([alb_k, nrm_k, mr_k, ao_k])
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_bind_group(
         &mut self,
@@ -660,10 +818,21 @@ impl MaterialGpuCache {
             false,
             false,
         );
-        let has_ao = resolve(mat.ao_texture.as_deref(), embedded_indices[3], false, false);
+        let mut has_ao = resolve(mat.ao_texture.as_deref(), embedded_indices[3], false, false);
         let has_em = resolve(mat.emissive_texture.as_deref(), embedded_indices[4], true, false);
 
-        let proc_keys = self.ensure_procedural_pattern(device, queue, mat.pattern);
+        let preset_keys = self.ensure_surface_preset(
+            device,
+            queue,
+            mat.surface_preset.as_deref(),
+            mat.wetness,
+            mat.variation_seed,
+        );
+        let proc_keys = if preset_keys.is_none() {
+            self.ensure_procedural_pattern(device, queue, mat.pattern)
+        } else {
+            None
+        };
 
         let mut albedo_key = mat
             .albedo_texture
@@ -696,7 +865,34 @@ impl MaterialGpuCache {
                     .map(|(a, i)| (format!("__gltf__:{a}:{i}"), false, false))
             });
 
-        if let Some([p_alb, p_nrm, p_mr]) = proc_keys {
+        let mut ao_key = mat
+            .ao_texture
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| (s.trim().to_string(), false, false))
+            .or_else(|| {
+                asset_key
+                    .zip(embedded_indices[3])
+                    .map(|(a, i)| (format!("__gltf__:{a}:{i}"), false, false))
+            });
+        if let Some([p_alb, p_nrm, p_mr, p_ao]) = preset_keys {
+            if !has_albedo {
+                albedo_key = Some(p_alb);
+                has_albedo = true;
+            }
+            if !has_normal {
+                normal_key = Some(p_nrm);
+                has_normal = true;
+            }
+            if !has_mr {
+                mr_key = Some(p_mr);
+                has_mr = true;
+            }
+            if !has_ao {
+                ao_key = Some(p_ao);
+                has_ao = true;
+            }
+        } else if let Some([p_alb, p_nrm, p_mr]) = proc_keys {
             if !has_albedo {
                 albedo_key = Some(p_alb);
                 has_albedo = true;
@@ -710,16 +906,6 @@ impl MaterialGpuCache {
                 has_mr = true;
             }
         }
-        let ao_key = mat
-            .ao_texture
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| (s.trim().to_string(), false, false))
-            .or_else(|| {
-                asset_key
-                    .zip(embedded_indices[3])
-                    .map(|(a, i)| (format!("__gltf__:{a}:{i}"), false, false))
-            });
         let em_key = mat
             .emissive_texture
             .as_deref()
@@ -795,6 +981,20 @@ impl MaterialGpuCache {
         } else {
             mat.normal_scale
         };
+        let (tile_w, tile_h) = match mat.tile_size_m {
+            Some([tw, th]) => (tw.max(0.01), th.max(0.01)),
+            None => (0.0, 0.0),
+        };
+        let eff_clearcoat = if mat.surface_preset.is_some() {
+            mat.clearcoat.max(mat.wetness.clamp(0.0, 1.0) * 0.42)
+        } else {
+            mat.clearcoat
+        };
+        let eff_cc_rough = if mat.surface_preset.is_some() && mat.wetness > 0.25 {
+            mat.clearcoat_roughness.min(0.08)
+        } else {
+            mat.clearcoat_roughness
+        };
         let uniform = Material3DUniform {
             base_color_linear: srgb_rgba_to_linear(mat.base_color),
             emissive_linear_strength: [em_lin[0], em_lin[1], em_lin[2], mat.emissive_strength],
@@ -824,14 +1024,21 @@ impl MaterialGpuCache {
                 outline_lin[2],
                 mat.outline_width.max(0.0),
             ],
-            clay_params: [eff_wrap, if is_clay { 1.0 } else { 0.0 }, 0.0, 0.0],
+            clay_params: [
+                eff_wrap,
+                if is_clay { 1.0 } else { 0.0 },
+                mat.wetness.clamp(0.0, 1.0),
+                0.0,
+            ],
             surface_params: [
-                mat.clearcoat.clamp(0.0, 1.0),
-                mat.clearcoat_roughness.clamp(0.045, 1.0),
+                eff_clearcoat.clamp(0.0, 1.0),
+                eff_cc_rough.clamp(0.045, 1.0),
                 mat.subsurface.clamp(0.0, 1.0),
                 mat.sheen.clamp(0.0, 1.0),
             ],
             subsurface_color_linear: [sss_lin[0], sss_lin[1], sss_lin[2], 0.0],
+            tile_params: [tile_w, tile_h, if mat.triplanar { 1.0 } else { 0.0 }, 4.0],
+            shader_params: mat.shader_params,
         };
         let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("flopr_mat3d_u"),
@@ -880,161 +1087,99 @@ impl MaterialGpuCache {
     }
 }
 
-fn approx_eq(a: f32, b: f32) -> bool {
-    (a - b).abs() < 1e-4
-}
-
-fn is_default_white_rgba(c: [f32; 4]) -> bool {
-    approx_eq(c[0], 1.0) && approx_eq(c[1], 1.0) && approx_eq(c[2], 1.0) && approx_eq(c[3], 1.0)
-}
-
+#[cfg(test)]
 pub(crate) fn merge_gltf_material(
     embedded: &GltfMaterialEntry,
     override_mat: &Material3D,
 ) -> (Material3D, [Option<usize>; 5]) {
-    let has_custom_albedo_tex = override_mat
-        .albedo_texture
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if has_custom_albedo_tex || !is_default_white_rgba(override_mat.base_color) {
-        return (override_mat.clone(), [None; 5]);
-    }
-
-    let def = Material3D::default();
-    let mut merged = embedded.material.clone();
-    let mut emb = [
-        embedded.albedo_tex_index,
-        embedded.normal_tex_index,
-        embedded.mr_tex_index,
-        embedded.ao_tex_index,
-        embedded.emissive_tex_index,
-    ];
-
-    if let Some(ref nt) = override_mat.normal_texture
-        && !nt.trim().is_empty()
-    {
-        merged.normal_texture = Some(nt.clone());
-        emb[1] = None;
-    }
-    if let Some(ref mrt) = override_mat.metallic_roughness_texture
-        && !mrt.trim().is_empty()
-    {
-        merged.metallic_roughness_texture = Some(mrt.clone());
-        emb[2] = None;
-    }
-    if let Some(ref aot) = override_mat.ao_texture
-        && !aot.trim().is_empty()
-    {
-        merged.ao_texture = Some(aot.clone());
-        emb[3] = None;
-    }
-    if let Some(ref emt) = override_mat.emissive_texture
-        && !emt.trim().is_empty()
-    {
-        merged.emissive_texture = Some(emt.clone());
-        emb[4] = None;
-    }
-
-    if !approx_eq(override_mat.metallic, def.metallic) {
-        merged.metallic = override_mat.metallic;
-    }
-    if !approx_eq(override_mat.roughness, def.roughness) {
-        merged.roughness = override_mat.roughness;
-    }
-    if !approx_eq(override_mat.normal_scale, def.normal_scale) {
-        merged.normal_scale = override_mat.normal_scale;
-    }
-    if !approx_eq(override_mat.ao_strength, def.ao_strength) {
-        merged.ao_strength = override_mat.ao_strength;
-    }
-    if !approx_eq(override_mat.emissive[0], def.emissive[0])
-        || !approx_eq(override_mat.emissive[1], def.emissive[1])
-        || !approx_eq(override_mat.emissive[2], def.emissive[2])
-    {
-        merged.emissive = override_mat.emissive;
-    }
-    if !approx_eq(override_mat.emissive_strength, def.emissive_strength) {
-        merged.emissive_strength = override_mat.emissive_strength;
-    }
-    if !matches!(override_mat.alpha_mode, AlphaMode3D::Opaque) {
-        merged.alpha_mode = override_mat.alpha_mode;
-    }
-    merged.double_sided = merged.double_sided || override_mat.double_sided;
-    if override_mat.unlit {
-        merged.unlit = true;
-    }
-    if !approx_eq(override_mat.uv_scale[0], def.uv_scale[0])
-        || !approx_eq(override_mat.uv_scale[1], def.uv_scale[1])
-    {
-        merged.uv_scale = override_mat.uv_scale;
-    }
-    if !approx_eq(override_mat.uv_offset[0], def.uv_offset[0])
-        || !approx_eq(override_mat.uv_offset[1], def.uv_offset[1])
-    {
-        merged.uv_offset = override_mat.uv_offset;
-    }
-    if override_mat.toon_steps > 0 {
-        merged.toon_steps = override_mat.toon_steps;
-    }
-    if override_mat.diffuse_wrap > 0.0 {
-        merged.diffuse_wrap = override_mat.diffuse_wrap;
-    }
-    if override_mat.rim_strength > 0.0 {
-        merged.rim_strength = override_mat.rim_strength;
-        merged.rim_color = override_mat.rim_color;
-    }
-    if override_mat.shadow_color.is_some() {
-        merged.shadow_color = override_mat.shadow_color;
-    }
-    if override_mat.outline_width > 0.0 {
-        merged.outline_width = override_mat.outline_width;
-        merged.outline_color = override_mat.outline_color;
-    }
-    if override_mat.clearcoat > 0.0 {
-        merged.clearcoat = override_mat.clearcoat;
-        merged.clearcoat_roughness = override_mat.clearcoat_roughness;
-    }
-    if override_mat.subsurface > 0.0 {
-        merged.subsurface = override_mat.subsurface;
-        merged.subsurface_color = override_mat.subsurface_color;
-    }
-    if override_mat.sheen > 0.0 {
-        merged.sheen = override_mat.sheen;
-    }
-    if override_mat.pixel_art {
-        merged.pixel_art = true;
-    }
-    if override_mat.pattern != MaterialPattern3D::None {
-        merged.pattern = override_mat.pattern;
-        merged.pattern_scale = override_mat.pattern_scale;
-        merged.pattern_strength = override_mat.pattern_strength;
-    }
-
-    (merged, emb)
+    core_merge_gltf_material(embedded, override_mat)
 }
 
+pub(crate) fn resolve_asset_submesh_material_indexed(
+    override_mat: Option<&Material3D>,
+    asset_materials: &[GltfMaterialEntry],
+    material_index: Option<usize>,
+    mesh_unlit: bool,
+) -> (Material3D, [Option<usize>; 5]) {
+    let (mat, emb, _) = core_resolve_asset_submesh_material_indexed(
+        override_mat,
+        asset_materials,
+        material_index,
+        mesh_unlit,
+    );
+    (mat, emb)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_asset_submesh_material(
     override_mat: Option<&Material3D>,
     embedded: Option<&GltfMaterialEntry>,
     mesh_unlit: bool,
 ) -> (Material3D, [Option<usize>; 5]) {
-    let (mut mat, emb) = match (override_mat, embedded) {
-        (Some(ov), Some(gm)) => merge_gltf_material(gm, ov),
-        (Some(ov), None) => (ov.clone(), [None; 5]),
-        (None, Some(gm)) => (
-            gm.material.clone(),
-            [
-                gm.albedo_tex_index,
-                gm.normal_tex_index,
-                gm.mr_tex_index,
-                gm.ao_tex_index,
-                gm.emissive_tex_index,
-            ],
+    match embedded {
+        Some(gm) => resolve_asset_submesh_material_indexed(
+            override_mat,
+            std::slice::from_ref(gm),
+            Some(0),
+            mesh_unlit,
         ),
-        (None, None) => (Material3D::default(), [None; 5]),
-    };
-    if mesh_unlit {
-        mat.unlit = true;
+        None => resolve_asset_submesh_material_indexed(override_mat, &[], None, mesh_unlit),
     }
-    (mat, emb)
+}
+
+
+#[cfg(test)]
+mod embedded_texture_tests {
+    use super::*;
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    fn rgba_png(color: [u8; 4]) -> GltfTextureBytes {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(&color.repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .expect("encode material test texture");
+        GltfTextureBytes {
+            mime_type: String::from("image/png"),
+            bytes,
+        }
+    }
+
+    #[test]
+    fn embedded_textures_share_identical_bytes_across_assets_and_keep_color_roles() {
+        let Ok((device, queue, _)) = crate::SceneRenderer::new_headless() else {
+            return;
+        };
+        let mut cache = MaterialGpuCache::new(&device, &queue);
+        let same_bytes = [rgba_png([64, 128, 192, 255])];
+        let new_bytes = [rgba_png([192, 128, 64, 255])];
+        let first = cache
+            .resolve_embedded_texture(&device, &queue, "first.glb", 0, &same_bytes, true, false)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            cache.resolve_embedded_texture(&device, &queue, "second.glb", 0, &same_bytes, true, false),
+            Some(&first)
+        );
+
+        let linear = cache
+            .resolve_embedded_texture(&device, &queue, "first.glb", 0, &same_bytes, false, false)
+            .unwrap()
+            .clone();
+        assert_ne!(first, linear);
+        assert_ne!(
+            cache.resolve_embedded_texture(&device, &queue, "first.glb", 0, &same_bytes, false, true),
+            Some(&linear)
+        );
+        assert_eq!(cache.embedded_texture_pool.bytes, 3 * same_bytes[0].bytes.len());
+
+        cache.invalidate("first.glb");
+        assert_ne!(
+            cache.resolve_embedded_texture(&device, &queue, "first.glb", 0, &new_bytes, true, false),
+            Some(&first)
+        );
+        assert_eq!(
+            cache.resolve_embedded_texture(&device, &queue, "second.glb", 0, &same_bytes, true, false),
+            Some(&first)
+        );
+    }
 }

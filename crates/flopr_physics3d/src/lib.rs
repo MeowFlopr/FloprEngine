@@ -5,25 +5,41 @@
 pub mod broadphase;
 pub mod bvh;
 pub mod character;
+pub mod convex_hull;
 pub mod gjk_epa;
+pub mod joints;
 pub mod narrowphase;
 pub mod queries;
 pub mod shapes;
 pub mod solver;
 
+pub use broadphase::{BroadphaseScratch, broadphase_pairs, broadphase_pairs_for_dynamic, broadphase_pairs_with_scratch};
 pub use bvh::TriMeshBvh;
-pub use character::move_and_slide_3d;
-pub use queries::{overlap_sphere_3d, raycast_3d, sphere_cast_3d};
-pub use shapes::{
-    Aabb3D, BodyState3D, BodyType3D, CharacterController3D, Collider3D, ColliderShape3D,
-    CollisionEvent3D, Contact3D, RaycastHit3D, RigidBody3D, TriggerEvent3D,
+pub use character::{move_and_slide_3d, move_and_slide_3d_with_pushes};
+pub use convex_hull::{ConvexHullData, build_convex_hull, compute_local_inv_inertia, world_inv_inertia_tensor};
+pub use joints::{Joint3D, JointConstraint3D, JointKind3D};
+pub use queries::{
+    box_cast_3d, capsule_cast_3d, overlap_sphere_3d, overlap_sphere_with_meshes_3d, raycast_3d,
+    raycast_all_3d, sphere_cast_3d,
 };
-pub use solver::{StepResult3D, step_physics_3d};
+pub use shapes::{
+    Aabb3D, BodyState3D, BodyType3D, CharacterController3D, CharacterPush3D, Collider3D,
+    ColliderShape3D, CollisionEvent3D, Contact3D, MAX_COMPOUND_DEPTH, RaycastHit3D, RigidBody3D,
+    SubCollider3D, TriggerEvent3D,
+};
+pub use solver::{
+    ContactManifold, ManifoldPoint, Physics3DSolverScratch, StepResult3D, step_physics_3d,
+    step_physics_3d_with_joints, step_physics_3d_with_scratch,
+};
+
+#[cfg(test)]
+mod tests_phase4b;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+    use std::sync::Arc;
 
     fn make_body(id: u64, pos: Vec3, shape: ColliderShape3D, is_dynamic: bool) -> BodyState3D {
         let mut b = BodyState3D {
@@ -39,18 +55,52 @@ mod tests {
                 ..Default::default()
             },
             inv_mass: if is_dynamic { 1.0 } else { 0.0 },
+            inv_inertia_local: Vec3::ZERO,
+            inv_inertia_world: glam::Mat3::ZERO,
             gravity_scale: 1.0,
             damping: 0.0,
+            angular_damping: 0.1,
             max_speed: 0.0,
             lock_rotation: [false; 3],
+            allow_sleep: true,
+            is_sleeping: false,
+            sleep_timer: 0.0,
             is_dynamic,
             is_kinematic: false,
             is_grounded: false,
             trimesh_idx: None,
             aabb: Aabb3D::from_center_half(pos, Vec3::ONE),
         };
+        b.refresh_inertia();
         b.recompute_aabb(None);
         b
+    }
+
+    #[test]
+    fn sphere_inside_a_room_only_hits_its_mesh_near_the_walls() {
+        let mesh = Arc::new(TriMeshBvh::build(vec![
+            [Vec3::new(-1.0, -1.0, -1.0), Vec3::new(-1.0, 1.0, -1.0), Vec3::new(-1.0, 0.0, 1.0)],
+            [Vec3::new(1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, -1.0), Vec3::new(1.0, 0.0, 1.0)],
+        ]));
+        let mut room = make_body(7, Vec3::new(5.0, 1.0, 1.0), ColliderShape3D::TriMesh, false);
+        room.rot = Quat::from_rotation_y(0.7);
+        room.scale = Vec3::new(4.0, 2.5, 3.0);
+        room.trimesh_idx = Some(0);
+        room.recompute_aabb(Some(mesh.bounds));
+        let probe = |x| {
+            overlap_sphere_with_meshes_3d(
+                std::slice::from_ref(&room),
+                std::slice::from_ref(&mesh),
+                room.pos + room.rot * Vec3::new(x, 0.0, 0.0),
+                0.2,
+                u32::MAX,
+                false,
+            )
+        };
+        assert!(probe(0.0).is_empty());
+        assert!(probe(3.5).is_empty());
+        assert_eq!(probe(3.9), [7]);
+        assert_eq!(probe(-3.9), [7]);
     }
 
     #[test]
@@ -86,7 +136,7 @@ mod tests {
 
     #[test]
     fn rotated_obb_trimesh_and_ccd_work() {
-        let floor_mesh = TriMeshBvh::build(vec![
+        let floor_mesh = Arc::new(TriMeshBvh::build(vec![
             [
                 Vec3::new(-5.0, 0.0, 5.0),
                 Vec3::new(5.0, 0.0, 5.0),
@@ -97,7 +147,7 @@ mod tests {
                 Vec3::new(5.0, 0.0, -5.0),
                 Vec3::new(-5.0, 0.0, -5.0),
             ],
-        ]);
+        ]));
         let mut floor_body = make_body(1, Vec3::ZERO, ColliderShape3D::TriMesh, false);
         floor_body.trimesh_idx = Some(0);
         floor_body.recompute_aabb(Some(floor_mesh.bounds));
@@ -115,7 +165,7 @@ mod tests {
 
         let mut bodies = vec![floor_body, obb];
         for _ in 0..60 {
-            step_physics_3d(&mut bodies, &[floor_mesh.clone()], Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+            step_physics_3d(&mut bodies, &[Arc::clone(&floor_mesh)], Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
         }
         assert!(bodies[1].pos.y > 0.35 && bodies[1].pos.y < 1.0);
         assert!(bodies[1].is_grounded);
@@ -187,7 +237,7 @@ mod tests {
 
     #[test]
     fn character_does_not_tunnel_through_zero_thickness_trimesh_plane() {
-        let plane_mesh = TriMeshBvh::build(vec![
+        let plane_mesh = Arc::new(TriMeshBvh::build(vec![
             [
                 Vec3::new(-0.5, 0.0, 0.5),
                 Vec3::new(0.5, 0.0, 0.5),
@@ -198,7 +248,7 @@ mod tests {
                 Vec3::new(0.5, 0.0, -0.5),
                 Vec3::new(-0.5, 0.0, -0.5),
             ],
-        ]);
+        ]));
         let mut floor = make_body(1, Vec3::ZERO, ColliderShape3D::TriMesh, false);
         floor.scale = Vec3::new(44.0, 1.0, 44.0);
         floor.trimesh_idx = Some(0);
@@ -234,7 +284,7 @@ mod tests {
 
     #[test]
     fn embedded_capsule_on_plane_pushes_upward() {
-        let plane_mesh = TriMeshBvh::build(vec![
+        let plane_mesh = Arc::new(TriMeshBvh::build(vec![
             [
                 Vec3::new(-10.0, 0.0, 10.0),
                 Vec3::new(10.0, 0.0, 10.0),
@@ -245,7 +295,7 @@ mod tests {
                 Vec3::new(10.0, 0.0, -10.0),
                 Vec3::new(-10.0, 0.0, -10.0),
             ],
-        ]);
+        ]));
         let mut floor = make_body(1, Vec3::ZERO, ColliderShape3D::TriMesh, false);
         floor.trimesh_idx = Some(0);
         floor.recompute_aabb(Some(plane_mesh.bounds));
@@ -303,5 +353,119 @@ mod tests {
         );
         assert!(pos.y > 0.75, "expected takeoff upward, got pos={pos:?}");
         assert!(!ctrl.is_grounded, "is_grounded stayed true on jump takeoff");
+    }
+
+    #[test]
+    fn capsule_vs_upright_cylinder_side_hit_has_horizontal_normal() {
+        for cyl_hh in [1.5_f32, 0.35_f32] {
+            let contact = narrowphase::collide_convex_pair(
+                &ColliderShape3D::Capsule {
+                    radius: 0.34,
+                    half_height: 0.58,
+                },
+                Vec3::new(0.55, 0.92, 0.0),
+                Quat::IDENTITY,
+                &ColliderShape3D::Cylinder {
+                    radius: 0.30,
+                    half_height: cyl_hh,
+                },
+                Vec3::new(0.0, cyl_hh, 0.0),
+                Quat::IDENTITY,
+            )
+            .expect("expected capsule-cylinder contact");
+            assert!(
+                contact.normal.y.abs() < 1e-4,
+                "expected horizontal normal for cyl_hh={cyl_hh}, got {:?}",
+                contact.normal
+            );
+            assert!(
+                contact.normal.x < -0.99,
+                "expected normal pointing toward cylinder (-X), got {:?}",
+                contact.normal
+            );
+        }
+    }
+
+    #[test]
+    fn capsule_standing_on_cylinder_top_is_grounded() {
+        let contact = narrowphase::collide_convex_pair(
+            &ColliderShape3D::Capsule {
+                radius: 0.34,
+                half_height: 0.58,
+            },
+            Vec3::new(0.0, 1.90, 0.0),
+            Quat::IDENTITY,
+            &ColliderShape3D::Cylinder {
+                radius: 0.6,
+                half_height: 0.5,
+            },
+            Vec3::new(0.0, 0.5, 0.0),
+            Quat::IDENTITY,
+        )
+        .expect("expected top-cap contact");
+        assert!(
+            contact.normal.y < -0.99,
+            "expected downward contact normal (-Y), got {:?}",
+            contact.normal
+        );
+    }
+
+    #[test]
+    fn move_and_slide_against_static_cylinder_does_not_launch_upward() {
+        let mut floor = make_body(
+            1,
+            Vec3::new(0.0, -0.5, 0.0),
+            ColliderShape3D::Box {
+                half_extents: [15.0, 0.5, 15.0],
+            },
+            false,
+        );
+        floor.recompute_aabb(None);
+        let mut trunk = make_body(
+            2,
+            Vec3::new(0.0, 1.5, -1.6),
+            ColliderShape3D::Cylinder {
+                radius: 0.35,
+                half_height: 1.5,
+            },
+            false,
+        );
+        trunk.recompute_aabb(None);
+        let bodies = vec![floor, trunk];
+
+        let mut ctrl = CharacterController3D {
+            radius: 0.31,
+            half_height: 0.58,
+            skin_width: 0.03,
+            step_height: 0.24,
+            is_grounded: true,
+            ..Default::default()
+        };
+        let start_y = 0.92;
+        let mut pos = Vec3::new(0.0, start_y, 0.0);
+        for _ in 0..40 {
+            let vel;
+            (pos, vel) = move_and_slide_3d(
+                pos,
+                Vec3::new(0.0, -0.65, -4.5),
+                &mut ctrl,
+                99,
+                1,
+                u32::MAX,
+                &bodies,
+                &[],
+                1.0 / 60.0,
+            );
+            assert!(
+                (pos.y - start_y).abs() <= 0.02,
+                "character launched vertically against cylinder: pos={pos:?}, vel={vel:?}"
+            );
+        }
+        let min_sep = 0.35 + 0.31;
+        let dist_xz = Vec3::new(pos.x, 0.0, pos.z + 1.6).length();
+        assert!(
+            dist_xz >= min_sep - 0.01,
+            "character penetrated cylinder trunk: dist_xz={dist_xz}, min_sep={min_sep}"
+        );
     }
 }

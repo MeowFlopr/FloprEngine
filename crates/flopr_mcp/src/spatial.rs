@@ -358,6 +358,7 @@ pub(crate) fn inspect_scene_layout_data(
             id: u64,
             name: String,
             is_surface: bool,
+            is_wall: bool,
             is_trigger: bool,
             is_static: bool,
             has_mesh: bool,
@@ -383,7 +384,7 @@ pub(crate) fn inspect_scene_layout_data(
             if mesh.is_none() && col.is_none() {
                 continue;
             }
-            raw_ids.push((meta.id, meta.name.clone(), meta.tag.clone(), mesh.cloned(), col.copied()));
+            raw_ids.push((meta.id, meta.name.clone(), meta.tag.clone(), mesh.cloned(), col.cloned()));
         }
 
         for (id, name, tag, mesh, col) in raw_ids {
@@ -393,14 +394,15 @@ pub(crate) fn inspect_scene_layout_data(
             };
             let is_surface = is_surface_or_overhead_tag(&tag)
                 || mesh.as_ref().is_some_and(|m| m.kind == MeshKind::Plane);
-            let is_trigger = col.is_some_and(|c| c.is_trigger);
-            let is_static = col.map(|c| c.is_static).unwrap_or(true);
+            let is_trigger = col.as_ref().is_some_and(|c| c.is_trigger);
+            let is_static = col.as_ref().map(|c| c.is_static).unwrap_or(true);
             let has_mesh = mesh.is_some();
             let has_non_plane_mesh = mesh.as_ref().is_some_and(|m| m.kind != MeshKind::Plane);
             list.push(Ent3DInfo {
                 id,
                 name,
                 is_surface,
+                is_wall: tag.trim().eq_ignore_ascii_case("wall"),
                 is_trigger,
                 is_static,
                 has_mesh,
@@ -432,7 +434,27 @@ pub(crate) fn inspect_scene_layout_data(
                     .raycast_static_surface_3d(cx, e.wmax[1] + 0.05, cz, &ignore)
                     .unwrap_or(0.0);
                 let gap = e.wmin[1] - surface_y;
-                if gap > 0.15 {
+                let wall_supported = gap > 0.15
+                    && list.iter().any(|other| {
+                        other.id != e.id
+                            && other.has_mesh
+                            && other.is_static
+                            && !is_ancestor(&parent_map, e.id, other.id)
+                            && !is_ancestor(&parent_map, other.id, e.id)
+                            && other.is_wall
+                            && !other.is_trigger
+                            && other.wmin[1] < e.wmax[1]
+                            && other.wmax[1] > e.wmin[1]
+                            && [0, 2].into_iter().any(|axis| {
+                                let tangent = 2 - axis;
+                                let gap = (other.wmin[axis] - e.wmax[axis])
+                                    .max(e.wmin[axis] - other.wmax[axis]);
+                                gap.abs() <= 0.05
+                                    && other.wmin[tangent] < e.wmax[tangent]
+                                    && other.wmax[tangent] > e.wmin[tangent]
+                            })
+                    });
+                if gap > 0.15 && !wall_supported {
                     push_capped(
                         &mut floating,
                         json!({
@@ -773,25 +795,25 @@ pub(crate) fn execute_inspect_scene_layout(
 pub(crate) fn tool_definition_scatter_entities() -> Value {
     json!({
         "name": "scatter_entities",
-        "description": "Deterministically scatter prefab or template entities inside 2D/3D bounds with Poisson-like minimum spacing, obstacle overlap avoidance, optional yaw/scale randomization, and optional 3D surface snapping.",
+        "description": "Scatter prefab/template entities inside bounds with min_spacing and surface snap.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prefab_path": { "type": "string" },
-                "template": { "type": "object", "description": "spawn_entity-compatible template object" },
+                "template": {},
                 "count": { "type": "integer" },
-                "bounds_min": { "type": "array", "items": { "type": "number" }, "description": "[min_x, min_z] in 3D or [min_x, min_y] in 2D" },
-                "bounds_max": { "type": "array", "items": { "type": "number" }, "description": "[max_x, max_z] in 3D or [max_x, max_y] in 2D" },
+                "bounds_min": { "type": "array" },
+                "bounds_max": { "type": "array" },
                 "min_spacing": { "type": "number" },
                 "seed": { "type": "integer" },
                 "name_prefix": { "type": "string" },
-                "parent": { "type": ["integer", "string", "null"] },
-                "yaw_range": { "type": "array", "items": { "type": "number" } },
-                "scale_range": { "type": "array", "items": { "type": "number" } },
+                "parent": {},
+                "yaw_range": { "type": "array" },
+                "scale_range": { "type": "array" },
                 "snap_to_surface": { "type": "boolean" },
                 "surface_offset": { "type": "number" },
                 "avoid_overlap": { "type": "boolean" },
-                "auto_collider3d": { "type": ["boolean", "string"] }
+                "auto_collider3d": {}
             },
             "required": ["bounds_min", "bounds_max"]
         }
@@ -801,13 +823,10 @@ pub(crate) fn tool_definition_scatter_entities() -> Value {
 pub(crate) fn tool_definition_inspect_scene_layout() -> Value {
     json!({
         "name": "inspect_scene_layout",
-        "description": "Inspect spatial placement quality in 2D or 3D: detects floating/sunken 3D meshes, overlapping 3D/2D solids, collider-to-mesh/sprite size mismatches, 2D y_sort misconfigurations, and optional off-grid props.",
+        "description": "Detect floating/sunken 3D meshes, solid overlaps, collider mismatches, and 2D y_sort issues.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "grid_size": { "type": "number", "description": "Optional grid spacing in meters/pixels to check static prop alignment" },
-                "max_issues": { "type": "integer" }
-            }
+            "properties": { "grid_size": { "type": "number" }, "max_issues": { "type": "integer" } }
         }
     })
 }
@@ -817,6 +836,26 @@ mod tests {
     use crate::EngineRuntime;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn wall_supported_requires_a_wall_and_contact() {
+        let mut rt = EngineRuntime::new_headless();
+        let built = rt.execute_tool("build_scene_blueprint", &json!({
+            "view_mode":"3d", "clear_scene":true, "entities":[
+                {"name":"Partition","tag":"wall","position":[0,1.5,0],"scale":[4,3,0.2],"mesh":{"kind":"cube"}},
+                {"name":"Lamp","position":[0,2,0.2],"scale":[0.2,0.2,0.2],"mesh":{"kind":"cube"}},
+                {"name":"Loose","position":[1,2,0.31],"scale":[0.2,0.2,0.2],"mesh":{"kind":"cube"}},
+                {"name":"Crate","position":[5,1.5,0],"scale":[1,3,1],"mesh":{"kind":"cube"}},
+                {"name":"Prop","position":[5,2,0.62],"scale":[0.2,0.2,0.2],"mesh":{"kind":"cube"}}
+            ]
+        }), None);
+        assert!(built.ok, "{:?}", built.error);
+        let audit = rt.execute_tool("inspect_scene_layout", &json!({}), None);
+        let mut names: Vec<_> = audit.result["floating_entities"].as_array().unwrap()
+            .iter().map(|e| e["name"].as_str().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["Loose", "Prop"]);
+    }
 
     #[test]
     fn spawn_snap_auto_collider_scatter_and_layout_audit_work() {

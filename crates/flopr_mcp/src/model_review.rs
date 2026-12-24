@@ -52,14 +52,6 @@ pub(crate) fn validate(plan: &[ModelPlan]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn schema() -> Value {
-    json!({"type":"array","description":"Plan visible actors and interactive props by mesh entity name before generating assets. Optional scene is project-relative.","items":{"type":"object","required":["entity","role"],"properties":{
-        "entity":{"type":"string"},"scene":{"type":"string"},"role":{"enum":["character","key_prop","environment","technical"]},
-        "silhouette":{"type":"string"},"stylization":{"type":"string","description":"For intentionally simple geometry only, explain its function together with silhouette."},
-        "grounded":{"type":"boolean","description":"Require contact with a static collider."},"clips":{"type":"array","items":{"type":"string"}}
-    }}})
-}
-
 pub(crate) fn generation(spec: &Model3DSpec, role: &str) -> Value {
     let mut tasks = Vec::new();
     let materials: HashSet<_> = spec.parts.iter().map(|p| &p.material).collect();
@@ -154,7 +146,7 @@ pub(crate) fn review(w: &mut EngineWorld, plans: &[ModelPlan], size: [u32; 2]) -
     }
     r.gameplay_camera = w
         .active_camera()
-        .is_some_and(|(_, c)| matches!(c.mode, CameraMode::Perspective3D { .. }));
+        .is_some_and(|(_, c)| matches!(c.mode, CameraMode::Perspective3D { .. } | CameraMode::Ortho3D { .. }));
     let scene = w
         .active_scene_path
         .as_ref()
@@ -264,7 +256,7 @@ pub(crate) fn review(w: &mut EngineWorld, plans: &[ModelPlan], size: [u32; 2]) -
                         .unwrap()
                         .tag
                         .as_str(),
-                    "floor" | "ground" | "terrain"
+                    "floor" | "ground" | "terrain" | "wall" | "ceiling" | "architecture"
                 )
             {
                 notes.push("Large primitive in frame. Review whether this is a key prop.".into());
@@ -352,9 +344,106 @@ pub(crate) fn review(w: &mut EngineWorld, plans: &[ModelPlan], size: [u32; 2]) -
 }
 
 pub(crate) fn tool() -> Value {
-    json!({"name":"inspect_models","description":"Inspect deployed 3D meshes, actor and key prop placeholders, screen bounds, surface contact and changing clips. Returns a gameplay PNG and per-object pixel differences when GPU is available.","inputSchema":{"type":"object","properties":{
-        "width":{"type":"integer"},"height":{"type":"integer"},"entity":{"type":"string","description":"Focus silhouette comparison on a mesh entity."},"screenshot_path":{"type":"string"}
-    }}})
+    json!({"name":"inspect_models","description":"Inspect 3D scene meshes (or standalone .glb via path): bounds, contact, clips, render.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"entity":{"type":"string"},"screenshot_path":{"type":"string"}}}})
+}
+
+fn inspect_standalone_glb(
+    w: &EngineWorld,
+    raw_path: &str,
+    args: &Value,
+    gpu: Option<(&wgpu::Device, &wgpu::Queue, &mut SceneRenderer)>,
+) -> Result<(Value, Option<String>), String> {
+    let p = std::path::PathBuf::from(raw_path.trim());
+    let resolved = if p.is_absolute() {
+        p
+    } else if let Some(root) = &w.project_root {
+        root.join(&p)
+    } else {
+        p
+    };
+    let bytes = std::fs::read(&resolved)
+        .map_err(|e| format!("Cannot read GLB '{}': {e}", resolved.display()))?;
+    let asset_key = resolved.to_string_lossy().into_owned();
+    let asset = flopr_core::parse_gltf_bytes(&bytes, None)
+        .map_err(|e| format!("Invalid GLB '{}': {e}", resolved.display()))?;
+    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    let mut vertex_count = 0usize;
+    let mut triangle_count = 0usize;
+    let mut part_names = Vec::new();
+    for m in &asset.meshes {
+        part_names.push(m.name.clone());
+        for prim in &m.primitives {
+            vertex_count += prim.mesh.vertices.len();
+            triangle_count += prim.mesh.indices.len() / 3;
+            for v in &prim.mesh.vertices {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v.position[k]);
+                    hi[k] = hi[k].max(v.position[k]);
+                }
+            }
+        }
+    }
+    if !lo[0].is_finite() {
+        lo = [-0.5, 0.0, -0.5];
+        hi = [0.5, 1.0, 0.5];
+    }
+    let clips: Vec<String> = asset.animations.iter().map(|c| c.name.clone()).collect();
+    let is_humanoid = crate::character_quality::has_humanoid_parts(
+        part_names
+            .iter()
+            .map(String::as_str)
+            .chain(asset.nodes.iter().map(|n| n.name.as_str())),
+    );
+    let char_report = is_humanoid.then(|| crate::character_quality::inspect(&asset));
+    let proportions = crate::character_quality::compute_proportions(&asset, lo, hi);
+    let preview_mode = args
+        .get("preview_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("turnaround");
+    let png = if let Some((d, q, ren)) = gpu {
+        let model_name = resolved
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("StandaloneModel");
+        let (png_bytes, _) = crate::preview3d::render_model3d_preview(
+            w,
+            &asset_key,
+            model_name,
+            lo,
+            hi,
+            preview_mode,
+            None,
+            None,
+            crate::preview3d::PreviewOptions3D::default(),
+            Some((d, q, ren)),
+        )?;
+        Some(crate::encode_base64(&png_bytes))
+    } else {
+        None
+    };
+    let blockers = char_report
+        .as_ref()
+        .map(|r| r.findings())
+        .unwrap_or_default();
+    Ok((
+        json!({
+            "passed": blockers.is_empty(),
+            "standalone": true,
+            "path": resolved.display().to_string(),
+            "vertex_count": vertex_count,
+            "triangle_count": triangle_count,
+            "part_count": asset.meshes.len(),
+            "parts": part_names,
+            "animation_clips": clips,
+            "aabb_min": lo,
+            "aabb_max": hi,
+            "proportions": proportions,
+            "character_quality": char_report,
+            "blockers": blockers,
+            "rendered": png.is_some(),
+        }),
+        png,
+    ))
 }
 
 pub(crate) fn execute(
@@ -362,6 +451,13 @@ pub(crate) fn execute(
     args: &Value,
     gpu: Option<(&wgpu::Device, &wgpu::Queue, &mut SceneRenderer)>,
 ) -> Result<(Value, Option<String>), String> {
+    if let Some(raw_path) = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return inspect_standalone_glb(w, raw_path, args, gpu);
+    }
     if w.view_mode != ViewMode::Mode3D {
         return Err("inspect_models needs a 3D scene".into());
     }
@@ -458,6 +554,19 @@ mod tests {
     }
 
     #[test]
+    fn architecture_tag_keeps_interactive_placeholder_warning() {
+        let mut rt = scene();
+        let added = rt.execute_tool("spawn_entity", &json!({
+            "name":"Panel", "tag":"architecture", "mesh":{"kind":"cube"},
+            "interactable":{"enabled":true}
+        }), None);
+        assert!(added.ok, "{:?}", added.error);
+        let report = review(&mut rt.world, &[], [640, 360]);
+        assert!(report.blockers.iter().any(|e| e.contains("Panel: Single primitive")),
+            "{:?}", report.blockers);
+    }
+
+    #[test]
     fn legacy_contract_and_intentional_geometry() {
         let old: ArtDirectionSpec =
             ron::from_str("(motion_budget:(require_character_animations:false))").unwrap();
@@ -495,7 +604,7 @@ mod tests {
     #[test]
     fn mesh_schema_and_inspection_are_consistent() {
         let mut rt = scene();
-        let api = rt.execute_tool("get_engine_api", &json!({}), None).result;
+        let api = rt.execute_tool("get_engine_api", &json!({ "section": "all" }), None).result;
         assert_eq!(
             api["spawn_entity_fields"]["mesh"],
             api["spawn_entity_3d_fields"]["mesh"]
@@ -533,5 +642,36 @@ mod tests {
                 > 50
         );
         assert_eq!(before, rt.world.to_scene_data());
+    }
+
+    #[test]
+    fn inspect_models_supports_standalone_glb_without_open_project() {
+        let dir = std::env::temp_dir().join(format!(
+            "flopr_inspect_standalone_glb_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec: flopr_mesh::spec::Model3DSpec = serde_json::from_value(json!({
+            "name": "Crate",
+            "parts": [{ "name": "box", "geometry": { "SubdivBox": { "size": [1.0, 1.0, 1.0], "subdivisions": 1 } } }]
+        }))
+        .unwrap();
+        let compiled = flopr_mesh::compile_spec(&spec).unwrap();
+        let glb = dir.join("crate.glb");
+        std::fs::write(&glb, &compiled.glb_bytes).unwrap();
+
+        let mut rt = EngineRuntime::new_headless();
+        assert!(rt.world.project_root.is_none());
+        let res = rt.execute_tool(
+            "inspect_models",
+            &json!({ "path": glb.display().to_string() }),
+            None,
+        );
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(res.result["standalone"], true);
+        assert_eq!(res.result["part_count"], 1);
+        assert!(res.result["triangle_count"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
